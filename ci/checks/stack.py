@@ -29,8 +29,11 @@ LOOPBACK = re.compile(r"(127\.0\.0\.1|localhost):\d+")
 FORBIDDEN_ENV = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN")
 
 REQUIRED_PROXY_ENV = ("WEB_CONTEXT_SEARCH_API_KEY",)
+ALLOWED_WEB_CONTEXT_SEARCH_URLS = (
+    "${WEB_CONTEXT_SEARCH_URL}",
+    "https://api.search.brave.com/res/v1/llm/context",
+)
 REQUIRED_PROD_PROXY_ENV = {
-    "WEB_CONTEXT_SEARCH_URL": "https://api.search.brave.com/res/v1/llm/context",
     "VLLM_PROXY_INLINE_MEDIA": "${VLLM_PROXY_INLINE_MEDIA:-1}",
     "VLLM_PROXY_REJECTED_CONTENT_PART_TYPES": "${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}",
 }
@@ -350,6 +353,8 @@ def check_proxy_env(path, services, out):
                                    f'{path}: services.{name}.environment {var} {problem}, expected "{expected}"',
                                    key=f"{name}:{var}"))
         missing = [v for v in REQUIRED_PROXY_ENV if env.get(v) != "${" + v + "}"]
+        if env.get("WEB_CONTEXT_SEARCH_URL") not in ALLOWED_WEB_CONTEXT_SEARCH_URLS:
+            missing.append("WEB_CONTEXT_SEARCH_URL")
         if missing:
             out.append(Finding(path, 0, "stack.proxy-env",
                                f"{path}: services.{name}.environment missing {', '.join(missing)}", key=name))
@@ -828,9 +833,13 @@ CASES = [
     _case("proxy env without the search key", "stack.proxy-env",
           _mut((("services", "proxy-x", "environment"),
                 [v for v in PROXY_ENV if "WEB_CONTEXT_SEARCH_API_KEY" not in v]))),
-    _case("proxy env with interpolated search url", "stack.proxy-env",
+    _case("proxy env with interpolated search url", None,
           _mut((("services", "proxy-x", "environment"),
                 [v.replace("https://api.search.brave.com/res/v1/llm/context", "${WEB_CONTEXT_SEARCH_URL}")
+                 for v in PROXY_ENV]))),
+    _case("proxy env with unlisted search url", "stack.proxy-env",
+          _mut((("services", "proxy-x", "environment"),
+                [v.replace("https://api.search.brave.com/res/v1/llm/context", "https://example.com/search")
                  for v in PROXY_ENV]))),
     _case("registrar probe without the bearer header", "stack.registrar-auth",
           _mut((("configs", "registrar_script"),
