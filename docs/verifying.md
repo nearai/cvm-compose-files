@@ -205,7 +205,6 @@ file and the matched value. Counts per rule:
 | rule | entries | what it waives |
 |---|---|---|
 | `layout.ext`, `layout.size` | 1 each | the adapter weights file in `adapters/` |
-| `names.serving` | 1 | a file name whose topology token differs while its pairs run different engine layouts |
 | `pins.digest` | 12 | image references pinned by tag, or defined inline |
 | `pins.raw-key` | 4 | images defined inline in a deployable |
 | `privacy.secret` | 9 | secret variables without a required-value check |
