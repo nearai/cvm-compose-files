@@ -28,8 +28,9 @@ BACKEND_URL = re.compile(r"(?:\w+://)?(\[[^\]]+\]|[^:/\[\]$]+)(?::\d+)?(?:/.*)?"
 LOOPBACK = re.compile(r"(127\.0\.0\.1|localhost):\d+")
 FORBIDDEN_ENV = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN")
 
-REQUIRED_PROXY_ENV = ("WEB_CONTEXT_SEARCH_URL", "WEB_CONTEXT_SEARCH_API_KEY")
+REQUIRED_PROXY_ENV = ("WEB_CONTEXT_SEARCH_API_KEY",)
 REQUIRED_PROD_PROXY_ENV = {
+    "WEB_CONTEXT_SEARCH_URL": "https://api.search.brave.com/res/v1/llm/context",
     "VLLM_PROXY_INLINE_MEDIA": "${VLLM_PROXY_INLINE_MEDIA:-1}",
     "VLLM_PROXY_REJECTED_CONTENT_PART_TYPES": "${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}",
 }
@@ -697,7 +698,7 @@ exporters:
 """
 LOG_E = '[{"source":"sglang","service":"sglang","tags":["model:m","deployment:d","env:prod","host:h","ip:ci-ip"]}]'
 PROXY_ENV = ["VLLM_BASE_URL=http://e:8000", "MODEL_NAME=m", "CLOUD_API_URL=u",
-             "WEB_CONTEXT_SEARCH_URL=${WEB_CONTEXT_SEARCH_URL}",
+             "WEB_CONTEXT_SEARCH_URL=https://api.search.brave.com/res/v1/llm/context",
              "WEB_CONTEXT_SEARCH_API_KEY=${WEB_CONTEXT_SEARCH_API_KEY}",
              "VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}",
              "VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}"]
@@ -827,6 +828,10 @@ CASES = [
     _case("proxy env without the search key", "stack.proxy-env",
           _mut((("services", "proxy-x", "environment"),
                 [v for v in PROXY_ENV if "WEB_CONTEXT_SEARCH_API_KEY" not in v]))),
+    _case("proxy env with interpolated search url", "stack.proxy-env",
+          _mut((("services", "proxy-x", "environment"),
+                [v.replace("https://api.search.brave.com/res/v1/llm/context", "${WEB_CONTEXT_SEARCH_URL}")
+                 for v in PROXY_ENV]))),
     _case("registrar probe without the bearer header", "stack.registrar-auth",
           _mut((("configs", "registrar_script"),
                 {"content": 'INFERENCE_TOKEN="$${PROXY_TOKEN}"\ncurl -s http://x/v1/models\n'}))),
