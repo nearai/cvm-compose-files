@@ -43,7 +43,7 @@ x-glm53-engine-common: &glm53-engine-common
   init: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  image: docker.io/nearaidev/vllm@sha256:50d68ba008bc45ee43a76f8d066554c875f67e0a4d229d4b77d24da5e13f9d19
+  image: docker.io/nearaidev/vllm@sha256:b8854fb1c5a9743267b074a1b2375b0478d4e4234c86ffc0271dcaf621f70280
   restart: unless-stopped
   stop_grace_period: 10m
   logging: *logging-conf
@@ -1301,7 +1301,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
 
-  # Network namespace of the four engines of pair A: they reach each other on loopback, and the
+  # Network namespace of the two engines of pair A: they reach each other on loopback, and the
   # router, the proxy and the collector reach them by name on one internal network.
   sidecar-glm53-netns-a:
     image: curlimages/curl@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17
@@ -1316,9 +1316,7 @@ services:
       engine-glm53-a:
         aliases:
           - model-vllm-glm53-a-prefill0
-          - model-vllm-glm53-a-prefill1
           - model-vllm-glm53-a-decode0
-          - model-vllm-glm53-a-decode1
     restart: unless-stopped
     logging: *logging-conf
     labels:
@@ -1326,7 +1324,7 @@ services:
 
   model-vllm-glm53-a-prefill0:
     <<: *glm53-engine-common
-    # One /dev/shm per pair, shared by its four engines through the leader IPC namespace.
+    # One /dev/shm per pair, shared by its two engines through the leader IPC namespace.
     shm_size: 64g
     volumes:
       - hugginface_cache:/root/.cache/huggingface:ro
@@ -1339,7 +1337,7 @@ services:
             - driver: nvidia
               device_ids: ["4","5","6","7"]
               capabilities: [gpu]
-    # Pair leader, no host namespaces: the pair's four engines share this pair-private ipc/pid namespace for
+    # Pair leader, no host namespaces: the pair's two engines share this pair-private ipc/pid namespace for
     # CUDA IPC and NCCL; the other pair, proxy and host daemons stay invisible. The pair restarts as a unit.
     ipc: shareable
     container_name: model-vllm-glm53-a-prefill0
@@ -1348,7 +1346,7 @@ services:
       model-downloader:
         condition: service_completed_successfully
     environment:
-      - CUDA_VISIBLE_DEVICES=0
+      - CUDA_VISIBLE_DEVICES=0,1
       - HF_HUB_OFFLINE=1
       - PYTHONUNBUFFERED=1
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
@@ -1384,26 +1382,21 @@ services:
       - VLLM_ADMIT_RETRY_AFTER_SHORT_S=1
       - VLLM_ADMIT_RETRY_AFTER_LONG_S=10
       # Prompt and stable-prefix Mamba/KDA checkpoints and Mamba-aware eviction (image patches 31-33);
-      # 154827 is the chat template's first user-turn role token. Set on all four engines.
+      # 154827 is the chat template's first user-turn role token. Set on both engines.
       - VLLM_NEAR_ONEPASS_CKPT=1
       - VLLM_NEAR_PREFIX_CKPT=1
       - VLLM_NEAR_PREFIX_CKPT_MARKER_IDS=154827
       - VLLM_NEAR_MAMBA_AWARE_EVICT=1
-      # Host KV tier: one pinned cudaHostAlloc pool of cpu_bytes_to_use per rank (needs the
+      # Host KV tier: cpu_bytes_to_use is split across the TP workers, one pinned cudaHostAlloc pool each (needs the
       # unlimited memlock ulimit above).
       - VLLM_NEAR_CPU_OFFLOAD_HOSTALLOC=1
-      - VLLM_DP_MASTER_PORT=29700
       - VLLM_NIXL_SIDE_CHANNEL_PORT=5600
     command: >
       /root/.cache/huggingface/hub/models--graphistry--GLM-5.3-Flash-W4AFP8/snapshots/99f1fa70408c52b007d4fd69e02e5a522422e755
       --served-model-name z-ai/glm-5.3-flash
       --trust-remote-code
-      --tensor-parallel-size 1
-      --data-parallel-size 2
-      --data-parallel-rank 0
+      --tensor-parallel-size 2
       --enable-expert-parallel
-      --data-parallel-address 127.0.0.1
-      --data-parallel-rpc-port 13445
       --max-model-len 1048576
       --max-num-batched-tokens 8192
       --max-num-seqs 128
@@ -1426,12 +1419,12 @@ services:
       --enable-prefix-caching
       --prefix-match-unit 64
       --limit-mm-per-prompt '{"image": 4}'
-      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_connector_extra_config":{"kv_lease_duration":30,"enable_prog_thread":false}},{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":214748364800,"lazy_offload":false}}]}}'
+      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_connector_extra_config":{"kv_lease_duration":30,"enable_prog_thread":false}},{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":429496729600,"lazy_offload":false}}]}}'
       --no-enable-log-requests
       --host 0.0.0.0
       --port 9100
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:prefill","dp_rank:0","gpu:4","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:prefill","gpu:4,5","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -1449,134 +1442,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
-
-  model-vllm-glm53-a-prefill1:
-    <<: *glm53-engine-common
-    volumes:
-      - hugginface_cache:/root/.cache/huggingface:ro
-      - glm53_kernel_cache_a:/root/.cache/vllm
-      - humming_cache_a:/root/.cache/humming
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["4","5","6","7"]
-              capabilities: [gpu]
-    # Shares the pair leader's ipc and pid namespaces (CUDA IPC for KV transfer); not the host's.
-    ipc: "service:model-vllm-glm53-a-prefill0"
-    pid: "service:model-vllm-glm53-a-prefill0"
-    container_name: model-vllm-glm53-a-prefill1
-    network_mode: "service:sidecar-glm53-netns-a"
-    depends_on:
-      model-downloader:
-        condition: service_completed_successfully
-      model-vllm-glm53-a-prefill0:
-        condition: service_started
-    environment:
-      - CUDA_VISIBLE_DEVICES=1
-      - HF_HUB_OFFLINE=1
-      - PYTHONUNBUFFERED=1
-      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
-      - NCCL_DEBUG=WARN
-      # Never set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True here: VMM allocations stop UCX from
-      # using cuda_ipc for the KV handoff.
-      - VLLM_NEAR_DISABLE_UVA=1
-      - VLLM_USE_V2_MODEL_RUNNER=1
-      - VLLM_CONFIDENTIAL_COMPUTE=1
-      - VLLM_NEAR_KDA_FP8=1
-      - VLLM_NEAR_KDA_SLICE=1
-      - CUDA_DEVICE_ORDER=PCI_BUS_ID
-      - OMP_NUM_THREADS=4
-      - HUMMING_COMPILER=nvcc
-      - HUMMING_CACHE_DIR=/root/.cache/humming/a-prefill1
-      - HUMMING_MAX_PARALLEL_BUILD_WORKERS=8
-      - VLLM_ENGINE_READY_TIMEOUT_S=1800
-      - VLLM_SSM_CONV_STATE_LAYOUT=DS
-      - VLLM_TRUST_REMOTE_PREFILL_CACHED_TOKENS=1
-      # KV moves over UCX cuda_ipc (zero-copy); protocol info at boot logs the selected transport.
-      # tcp carries only UCX wireup (NIXL's peer error handling needs it); KV data uses cuda_ipc.
-      - UCX_TLS=cuda_ipc,cuda_copy,tcp
-      # NIXL notifications by copy: zero-copy pins host buffers (cuMemHostRegister), unsupported in CC.
-      # KV reads stay cuda_ipc zero-copy.
-      - UCX_ZCOPY_THRESH=inf
-      - UCX_LOG_LEVEL=info
-      - UCX_PROTO_INFO=y
-      - VLLM_ADMIT_ROLE=prefill
-      - VLLM_ADMIT_LONG_CUTOFF_TOKENS=32768
-      - VLLM_ADMIT_SHORT_MAX_TOKENS=81920
-      - VLLM_ADMIT_LONG_MAX_INFLIGHT=1
-      - VLLM_ADMIT_LONG_YIELD_SHORT_TOKENS=20480
-      - VLLM_ADMIT_RETRY_AFTER_SHORT_S=1
-      - VLLM_ADMIT_RETRY_AFTER_LONG_S=10
-      # Prompt and stable-prefix Mamba/KDA checkpoints and Mamba-aware eviction (image patches 31-33);
-      # 154827 is the chat template's first user-turn role token. Set on all four engines.
-      - VLLM_NEAR_ONEPASS_CKPT=1
-      - VLLM_NEAR_PREFIX_CKPT=1
-      - VLLM_NEAR_PREFIX_CKPT_MARKER_IDS=154827
-      - VLLM_NEAR_MAMBA_AWARE_EVICT=1
-      # Host KV tier: one pinned cudaHostAlloc pool of cpu_bytes_to_use per rank (needs the
-      # unlimited memlock ulimit above).
-      - VLLM_NEAR_CPU_OFFLOAD_HOSTALLOC=1
-      - VLLM_DP_MASTER_PORT=29700
-      - VLLM_NIXL_SIDE_CHANNEL_PORT=5600
-    command: >
-      /root/.cache/huggingface/hub/models--graphistry--GLM-5.3-Flash-W4AFP8/snapshots/99f1fa70408c52b007d4fd69e02e5a522422e755
-      --served-model-name z-ai/glm-5.3-flash
-      --trust-remote-code
-      --tensor-parallel-size 1
-      --data-parallel-size 2
-      --data-parallel-rank 1
-      --enable-expert-parallel
-      --data-parallel-address 127.0.0.1
-      --data-parallel-rpc-port 13445
-      --max-model-len 1048576
-      --max-num-batched-tokens 8192
-      --max-num-seqs 128
-      --long-prefill-token-threshold 4864
-      --max-num-queued-reqs 96
-      --scheduling-policy fcfs
-      --gpu-memory-utilization 0.90
-      --enable-prompt-tokens-details
-      --chat-template /root/.cache/huggingface/hub/models--zai-org--GLM-5.3-Flash/snapshots/3f1971b7b5f7a528c9c4ef6212c8785298a8c24a/chat_template.jinja
-      --reasoning-parser glm45
-      --tool-call-parser glm47
-      --enable-auto-tool-choice
-      --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
-      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
-      --moe-backend humming
-      --attention-backend FLASHMLA_SPARSE
-      --kv-cache-dtype auto
-      --mamba-ssm-cache-dtype bfloat16
-      --no-disable-hybrid-kv-cache-manager
-      --enable-prefix-caching
-      --prefix-match-unit 64
-      --limit-mm-per-prompt '{"image": 4}'
-      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_connector_extra_config":{"kv_lease_duration":30,"enable_prog_thread":false}},{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":214748364800,"lazy_offload":false}}]}}'
-      --no-enable-log-requests
-      --host 0.0.0.0
-      --port 9101
-    labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:prefill","dp_rank:1","gpu:5","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
-      nearai.otel.scrape: "true"
-      nearai.otel.job: "vllm"
-      nearai.otel.service: "vllm"
-      nearai.otel.source: "vllm"
-      nearai.otel.container_name: "model-vllm-glm53-a-prefill1"
-      nearai.otel.port: "9101"
-      nearai.otel.path: "/metrics"
-      nearai.otel.model: "z-ai/glm-5.3-flash"
-      nearai.otel.model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
-      nearai.otel.served_model: "z-ai/glm-5.3-flash"
-      nearai.otel.deployment: "pack-small-models"
-      nearai.otel.env: "${ENV}"
-      nearai.otel.host: "${CVM_HOST}"
-      nearai.otel.host_machine: "${CVM_HOST}"
-      nearai.otel.cvm_name: "${CVM_NAME}"
-      nearai.otel.ip: "${HOST_IP}"
-      nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+      nearai.otel.config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
 
   model-vllm-glm53-a-decode0:
     <<: *glm53-engine-common
@@ -1602,7 +1468,7 @@ services:
       model-vllm-glm53-a-prefill0:
         condition: service_started
     environment:
-      - CUDA_VISIBLE_DEVICES=2
+      - CUDA_VISIBLE_DEVICES=2,3
       - HF_HUB_OFFLINE=1
       - PYTHONUNBUFFERED=1
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
@@ -1639,23 +1505,18 @@ services:
       - UCX_LOG_LEVEL=info
       - UCX_PROTO_INFO=y
       # Prompt and stable-prefix Mamba/KDA checkpoints and Mamba-aware eviction (image patches 31-33);
-      # 154827 is the chat template's first user-turn role token. Set on all four engines.
+      # 154827 is the chat template's first user-turn role token. Set on both engines.
       - VLLM_NEAR_ONEPASS_CKPT=1
       - VLLM_NEAR_PREFIX_CKPT=1
       - VLLM_NEAR_PREFIX_CKPT_MARKER_IDS=154827
       - VLLM_NEAR_MAMBA_AWARE_EVICT=1
-      - VLLM_DP_MASTER_PORT=29710
       - VLLM_NIXL_SIDE_CHANNEL_PORT=5700
     command: >
       /root/.cache/huggingface/hub/models--graphistry--GLM-5.3-Flash-W4AFP8/snapshots/99f1fa70408c52b007d4fd69e02e5a522422e755
       --served-model-name z-ai/glm-5.3-flash
       --trust-remote-code
-      --tensor-parallel-size 1
-      --data-parallel-size 2
-      --data-parallel-rank 0
+      --tensor-parallel-size 2
       --enable-expert-parallel
-      --data-parallel-address 127.0.0.1
-      --data-parallel-rpc-port 13455
       --max-model-len 1048576
       --max-num-batched-tokens 8192
       --max-num-seqs 128
@@ -1682,7 +1543,7 @@ services:
       --host 0.0.0.0
       --port 9110
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:decode","dp_rank:0","gpu:6","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:decode","gpu:6,7","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -1700,131 +1561,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
-
-  model-vllm-glm53-a-decode1:
-    <<: *glm53-engine-common
-    volumes:
-      - hugginface_cache:/root/.cache/huggingface:ro
-      - glm53_kernel_cache_a:/root/.cache/vllm
-      - humming_cache_a:/root/.cache/humming
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["4","5","6","7"]
-              capabilities: [gpu]
-    # Shares the pair leader's ipc and pid namespaces (CUDA IPC for KV transfer); not the host's.
-    ipc: "service:model-vllm-glm53-a-prefill0"
-    pid: "service:model-vllm-glm53-a-prefill0"
-    container_name: model-vllm-glm53-a-decode1
-    network_mode: "service:sidecar-glm53-netns-a"
-    depends_on:
-      model-downloader:
-        condition: service_completed_successfully
-      model-vllm-glm53-a-prefill0:
-        condition: service_started
-    environment:
-      - CUDA_VISIBLE_DEVICES=3
-      - HF_HUB_OFFLINE=1
-      - PYTHONUNBUFFERED=1
-      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
-      - NCCL_DEBUG=WARN
-      # Never set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True here: VMM allocations stop UCX from
-      # using cuda_ipc for the KV handoff.
-      - VLLM_NEAR_DISABLE_UVA=1
-      - VLLM_USE_V2_MODEL_RUNNER=1
-      - VLLM_CONFIDENTIAL_COMPUTE=1
-      - VLLM_NEAR_KDA_FP8=1
-      - VLLM_NEAR_KDA_SLICE=1
-      - CUDA_DEVICE_ORDER=PCI_BUS_ID
-      - OMP_NUM_THREADS=4
-      - HUMMING_COMPILER=nvcc
-      - HUMMING_CACHE_DIR=/root/.cache/humming/a-decode1
-      - HUMMING_MAX_PARALLEL_BUILD_WORKERS=8
-      - VLLM_ENGINE_READY_TIMEOUT_S=1800
-      # Decode admission gate for decode-direct follow-ups: refuses any request with more than
-      # 2048 uncached tokens; requests carrying P/D transfer parameters are exempt.
-      - VLLM_ADMIT_ROLE=prefill
-      - VLLM_ADMIT_LONG_CUTOFF_TOKENS=2048
-      - VLLM_ADMIT_LONG_REJECT_ALL=1
-      - VLLM_ADMIT_SHORT_MAX_TOKENS=4096
-      - VLLM_ADMIT_RETRY_AFTER_SHORT_S=1
-      - VLLM_ADMIT_RETRY_AFTER_LONG_S=1
-      - VLLM_SSM_CONV_STATE_LAYOUT=DS
-      - VLLM_TRUST_REMOTE_PREFILL_CACHED_TOKENS=1
-      # KV moves over UCX cuda_ipc (zero-copy); protocol info at boot logs the selected transport.
-      # tcp carries only UCX wireup (NIXL's peer error handling needs it); KV data uses cuda_ipc.
-      - UCX_TLS=cuda_ipc,cuda_copy,tcp
-      # NIXL notifications by copy: zero-copy pins host buffers (cuMemHostRegister), unsupported in CC.
-      # KV reads stay cuda_ipc zero-copy.
-      - UCX_ZCOPY_THRESH=inf
-      - UCX_LOG_LEVEL=info
-      - UCX_PROTO_INFO=y
-      # Prompt and stable-prefix Mamba/KDA checkpoints and Mamba-aware eviction (image patches 31-33);
-      # 154827 is the chat template's first user-turn role token. Set on all four engines.
-      - VLLM_NEAR_ONEPASS_CKPT=1
-      - VLLM_NEAR_PREFIX_CKPT=1
-      - VLLM_NEAR_PREFIX_CKPT_MARKER_IDS=154827
-      - VLLM_NEAR_MAMBA_AWARE_EVICT=1
-      - VLLM_DP_MASTER_PORT=29710
-      - VLLM_NIXL_SIDE_CHANNEL_PORT=5700
-    command: >
-      /root/.cache/huggingface/hub/models--graphistry--GLM-5.3-Flash-W4AFP8/snapshots/99f1fa70408c52b007d4fd69e02e5a522422e755
-      --served-model-name z-ai/glm-5.3-flash
-      --trust-remote-code
-      --tensor-parallel-size 1
-      --data-parallel-size 2
-      --data-parallel-rank 1
-      --enable-expert-parallel
-      --data-parallel-address 127.0.0.1
-      --data-parallel-rpc-port 13455
-      --max-model-len 1048576
-      --max-num-batched-tokens 8192
-      --max-num-seqs 128
-      --max-num-queued-reqs 96
-      --scheduling-policy fcfs
-      --gpu-memory-utilization 0.90
-      --enable-prompt-tokens-details
-      --chat-template /root/.cache/huggingface/hub/models--zai-org--GLM-5.3-Flash/snapshots/3f1971b7b5f7a528c9c4ef6212c8785298a8c24a/chat_template.jinja
-      --reasoning-parser glm45
-      --tool-call-parser glm47
-      --enable-auto-tool-choice
-      --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
-      --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[1,2,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256,272,288,304,320,336,352,368,384,400,416,432,448,464,480,496,512,576,640,704,768,832,896,960,1024,1152,1280,1408,1536,1664,1792,1920,2048]}'
-      --moe-backend humming
-      --attention-backend FLASHMLA_SPARSE
-      --kv-cache-dtype auto
-      --mamba-ssm-cache-dtype bfloat16
-      --no-disable-hybrid-kv-cache-manager
-      --enable-prefix-caching
-      --prefix-match-unit 64
-      --limit-mm-per-prompt '{"image": 4}'
-      --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"kv_lease_duration":30,"enable_prog_thread":false}}'
-      --no-enable-log-requests
-      --host 0.0.0.0
-      --port 9111
-    labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:decode","dp_rank:1","gpu:7","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
-      nearai.otel.scrape: "true"
-      nearai.otel.job: "vllm"
-      nearai.otel.service: "vllm"
-      nearai.otel.source: "vllm"
-      nearai.otel.container_name: "model-vllm-glm53-a-decode1"
-      nearai.otel.port: "9111"
-      nearai.otel.path: "/metrics"
-      nearai.otel.model: "z-ai/glm-5.3-flash"
-      nearai.otel.model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
-      nearai.otel.served_model: "z-ai/glm-5.3-flash"
-      nearai.otel.deployment: "pack-small-models"
-      nearai.otel.env: "${ENV}"
-      nearai.otel.host: "${CVM_HOST}"
-      nearai.otel.host_machine: "${CVM_HOST}"
-      nearai.otel.cvm_name: "${CVM_NAME}"
-      nearai.otel.ip: "${HOST_IP}"
-      nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+      nearai.otel.config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
 
   pd-router-glm53-a:
     # One router per prefill/decode pair.
@@ -1833,10 +1570,8 @@ services:
     command:
       - --prefill
       - model-vllm-glm53-a-prefill0:9100
-      - model-vllm-glm53-a-prefill1:9101
       - --decode
       - model-vllm-glm53-a-decode0:9110
-      - model-vllm-glm53-a-decode1:9111
       - --host
       - 0.0.0.0
       - --port
@@ -1857,7 +1592,7 @@ services:
       - PD_HEALTH_TIMEOUT_S=2
       - PD_MAX_IMBALANCE=64
       - PD_STATS_LOG_S=60
-      # Decode-direct: a chat follow-up with a short new tail goes straight to the decode rank that served the
+      # Decode-direct: a chat follow-up with a short new tail goes straight to the decode engine that served the
       # conversation; the decoders' admission gate refuses one that is too long and the router falls back to P/D.
       - ROUTER_DDIRECT=1
       - ROUTER_DDIRECT_BLOCK_TOKENS=64
@@ -1868,10 +1603,10 @@ services:
       - ROUTER_DDIRECT_COUNT_PREV_REPLY=1
       # Prefix-cache block of the engines' hybrid cache, used for the uncached estimate.
       - ROUTER_DDIRECT_CACHE_BLOCK_TOKENS=2432
-      # First turns whose stable prefix a decode rank served recently go direct too.
+      # First turns whose stable prefix the decode engine served recently go direct too.
       - ROUTER_DDIRECT_FIRST_TURN=1
       - ROUTER_DDIRECT_FIRST_TURN_MAX_TOKENS=2048
-      # While the prefill ranks hold 8 or more requests, short uncached requests go to a decode rank.
+      # While the prefill engine holds 8 or more requests, short uncached requests go to the decode engine.
       - ROUTER_DDIRECT_OVERFLOW=1
       - ROUTER_DDIRECT_OVERFLOW_P_INFLIGHT=8
       - ROUTER_DDIRECT_OVERFLOW_MAX_TOKENS=2048
@@ -1884,7 +1619,7 @@ services:
     restart: unless-stopped
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:z-ai/glm-5.3-flash","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
+      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:z-ai/glm-5.3-flash","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "pd-router"
       nearai.otel.service: "pd-router"
@@ -1900,7 +1635,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+      nearai.otel.config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
 
 
   # Kept only for the switch to the P/D set; removed in a follow-up.
@@ -3174,8 +2909,7 @@ configs:
                       model_revision: "99f1fa70408c52b007d4fd69e02e5a522422e755"
                       replica: "a"
                       pd_role: "prefill"
-                      dp_rank: "0"
-                      gpu: "4"
+                      gpu: "4,5"
                       port: "9100"
                       env: "${ENV}"
                       host: "${CVM_HOST}"
@@ -3184,33 +2918,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "pack-small-models"
-                      config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
-              - job_name: vllm-model-vllm-glm53-a-prefill1
-                scrape_interval: 15s
-                metrics_path: /metrics
-                static_configs:
-                  - targets: ['model-vllm-glm53-a-prefill1:9101']
-                    labels:
-                      service: "vllm"
-                      source: "vllm"
-                      container_name: "model-vllm-glm53-a-prefill1"
-                      model: "z-ai/glm-5.3-flash"
-                      served_model: "z-ai/glm-5.3-flash"
-                      model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
-                      model_revision: "99f1fa70408c52b007d4fd69e02e5a522422e755"
-                      replica: "a"
-                      pd_role: "prefill"
-                      dp_rank: "1"
-                      gpu: "5"
-                      port: "9101"
-                      env: "${ENV}"
-                      host: "${CVM_HOST}"
-                      host_machine: "${CVM_HOST}"
-                      cvm_name: "${CVM_NAME}"
-                      ip: "${HOST_IP}"
-                      ppcie: "true"
-                      deployment: "pack-small-models"
-                      config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+                      config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
               - job_name: vllm-model-vllm-glm53-a-decode0
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -3226,8 +2934,7 @@ configs:
                       model_revision: "99f1fa70408c52b007d4fd69e02e5a522422e755"
                       replica: "a"
                       pd_role: "decode"
-                      dp_rank: "0"
-                      gpu: "6"
+                      gpu: "6,7"
                       port: "9110"
                       env: "${ENV}"
                       host: "${CVM_HOST}"
@@ -3236,34 +2943,8 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "pack-small-models"
-                      config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
-              - job_name: vllm-model-vllm-glm53-a-decode1
-                scrape_interval: 15s
-                metrics_path: /metrics
-                static_configs:
-                  - targets: ['model-vllm-glm53-a-decode1:9111']
-                    labels:
-                      service: "vllm"
-                      source: "vllm"
-                      container_name: "model-vllm-glm53-a-decode1"
-                      model: "z-ai/glm-5.3-flash"
-                      served_model: "z-ai/glm-5.3-flash"
-                      model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
-                      model_revision: "99f1fa70408c52b007d4fd69e02e5a522422e755"
-                      replica: "a"
-                      pd_role: "decode"
-                      dp_rank: "1"
-                      gpu: "7"
-                      port: "9111"
-                      env: "${ENV}"
-                      host: "${CVM_HOST}"
-                      host_machine: "${CVM_HOST}"
-                      cvm_name: "${CVM_NAME}"
-                      ip: "${HOST_IP}"
-                      ppcie: "true"
-                      deployment: "pack-small-models"
-                      config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
-              # A router answers 503 while any engine rank is down, so a missed scrape is expected then.
+                      config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+              # A router answers 503 while any of its engines is down, so a missed scrape is expected then.
               # Only the router's own series are kept; its aggregated engine series are scraped directly.
               - job_name: pd-router-pd-router-glm53-a
                 scrape_interval: 15s
@@ -3289,7 +2970,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "pack-small-models"
-                      config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+                      config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
               - job_name: ghost-aggregator-glm53-ghost-aggregator
                 scrape_interval: 15s
                 metrics_path: /metrics
