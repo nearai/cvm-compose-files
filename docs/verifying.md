@@ -205,10 +205,10 @@ file and the matched value. Counts per rule:
 | rule | entries | what it waives |
 |---|---|---|
 | `layout.ext`, `layout.size` | 1 each | the adapter weights file in `adapters/` |
-| `pins.digest` | 12 | image references pinned by tag, or defined inline |
+| `pins.digest` | 13 | image references pinned by tag, or defined inline |
 | `pins.raw-key` | 4 | images defined inline in a deployable |
-| `privacy.secret` | 9 | secret variables without a required-value check |
-| `public.domain` | 9 | domain names outside the public allowlist |
+| `privacy.secret` | 10 | secret variables without a required-value check |
+| `public.domain` | 10 | domain names outside the public allowlist |
 | `public.host` | 7 | host names in config values, labels or service names |
 | `stack.engine-backend` | 2 | a proxy backend list set at deploy time |
 | `status.key-set` | 2 | candidates whose services differ from their live files |
