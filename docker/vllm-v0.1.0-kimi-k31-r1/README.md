@@ -8,7 +8,7 @@ pull requests.
 
 | patch | what it does | origin |
 |---|---|---|
-| 01-kimi-k31-nonuniform-experts | `KimiMoE` reads per-layer routed expert counts from `text_config.num_experts_per_layer` (rejecting EPLB and `latency_specialized` decode for pruned checkpoints); inert when the field is absent | Nota / NEAR |
+| 01-kimi-k31-nonuniform-experts | `KimiMoE` reads per-layer routed expert counts from `text_config.num_experts_per_layer` (rejecting EPLB and `latency_specialized` decode for pruned checkpoints); inert when the field is absent | upstream / NEAR |
 | 02-kimi-k31-supports-lora | implements `SupportsLoRA` on `KimiLinearForCausalLM` and `KimiK3ForConditionalGeneration` (also registered as `KimiK31ForConditionalGeneration`), keeps `KimiRoutedOutputTransform.up_proj` live-synced with `KimiMoE.routed_expert_up_proj`, and falls back from raw-weight fused paths (`gemm_rs_ar`, KDA overlap, MLA/DSA packing, `LatentMoERunner` tail fusion, `specialized_decode`) when LoRA wraps or targets those modules; zero overhead when `--enable-lora` is off | NEAR |
 | 03-moe-lora-only-when-targeted | builds MoE LoRA wrappers only when MoE modules are targeted | NEAR |
 | 04-kimi-cc-switches | adds opt-in switches for confidential computing: `VLLM_KIMI_K3_LATENT_MOE_TAIL_FUSION=0` turns off latent-MoE tail fusion; `cudaHostRegister` falls back to pageable CPU buffers and clears the CUDA error state when pinning is unsupported; fused all-reduce + Gemma RMSNorm honours `VLLM_ALLREDUCE_USE_FLASHINFER`; `VLLM_DIRECT_CP=0` disables direct context-parallel exchange; `VLLM_DISABLE_UVA=1` disables zero-copy UVA views | NEAR |
@@ -36,6 +36,7 @@ its upstream behavior on these paths:
 | `KIMI_PREWARM_KDA_BF16` | `0` | `1` pre-compiles KDA bf16 decode tiles on rank 0 before CUDA graph capture |
 | `KIMI_FI_DECODE_AUTOTUNE` | `0` | `1` restricts FlashInfer autotune dummy runs to decode token counts |
 | `KIMI_FI_DECODE_MAX_M` | `256` | upper token count for `KIMI_FI_DECODE_AUTOTUNE=1` |
+| `KIMI_FI_ONLY_BUCKETS` | unset | comma-separated token counts for targeted FlashInfer autotuning |
 | `KIMI_FI_PRELOAD_DIR` | unset | directory holding `autotune_configs_dp0_rank*.json` to install before loading (bundled at `/usr/share/nearai/vllm-v0.1.0-kimi-k31-r1/fi-autotune`) |
 | `KIMI_FI_PRELOAD_SKIP_QKVG` | `0` | `1` skips `_autotune_kimi_k3_kda_qkvg` during FlashInfer warmup |
 | `KIMI_AUTOTUNE_KDA_QKVG` | `0` | `1` runs KDA overlap autotuning even when `--disable-flashinfer-autotune` is set |
@@ -46,6 +47,10 @@ counts from the engine; 08 caps stop lists and bad words; 09 flushes detokenizat
 incomplete tokens; 10 rejects out-of-range `top_k` and `stream_interval`; 11 rejects a `uuid` over
 128 characters; 12 resolves engine-side media fetches to public unicast IPs only and ignores
 `HTTP_PROXY`/`HTTPS_PROXY`; 13 keeps no cookies.
+
+The image bundles `fi-autotune/autotune_configs_dp0_rank0.json`, a hashed FlashInfer SM100 tactic
+table for Kimi-K3.1 shapes, at `/usr/share/nearai/vllm-v0.1.0-kimi-k31-r1/fi-autotune/`; it is
+unused unless `KIMI_FI_PRELOAD_DIR` points to that directory.
 
 The image also symlinks any headers present under
 `/usr/local/lib/python3.12/dist-packages/nvidia/cu13/include` and absent from
