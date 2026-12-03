@@ -85,6 +85,7 @@ file-name grammar in `.claude/rules/prod.md`. `privacy`: `flag set` (explicit no
 | `prod/pack-small-models.yaml` | openai/whisper-large-v3 | openai/whisper-large-v3@06f233fe06e7 | built on host | tp1 | flag set | candidate |
 | `prod/pack-small-models.yaml` | z-ai/glm-5.3-flash | graphistry/GLM-5.3-Flash-W4AFP8@99f1fa70408c | [docker/sglang-v0.5.23-glm53-r3@38385ce](https://github.com/nearai/cvm-compose-files/tree/38385ce62043915646e2d32dc70f314522e056d9/docker/sglang-v0.5.23-glm53-r3) | tp2x2 | flag set | candidate |
 | `prod/pack-small-models.yaml` | z-ai/glm-5.3-flash | graphistry/GLM-5.3-Flash-W4AFP8@99f1fa70408c | [docker/vllm-v0.34.0-dsv41-r14@f75831e](https://github.com/nearai/cvm-compose-files/tree/f75831e00c282573918e3e497c352accebfac63e/docker/vllm-v0.34.0-dsv41-r14) | pd2 | flag set | candidate |
+| `prod/qwen3.8-27b-sglang-tp1.yaml` | Qwen/Qwen3.8-27B | Qwen/Qwen3.8-27B-FP8@017b9c7af6b5 | [docker/sglang-v0.5.23-secure-r2@9fd36fd](https://github.com/nearai/cvm-compose-files/tree/9fd36fd3900655f0bbf411e6f3f08b4c2d037ab0/docker/sglang-v0.5.23-secure-r2) | tp1 | flag set | candidate |
 | `prod/rotate-compose-manager-token.yaml` (legacy name) | - | - | - | - | n.a. | live |
 | `prod/sage-pull.yaml` (legacy name) | - | - | - | - | n.a. | live |
 | `prod/util-empty-volume.yaml` | - | - | - | - | n.a. | standby |
