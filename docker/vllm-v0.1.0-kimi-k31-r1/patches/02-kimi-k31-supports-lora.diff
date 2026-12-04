@@ -1,0 +1,451 @@
+--- a/vllm/models/kimi_k3/nvidia/dsa.py
++++ b/vllm/models/kimi_k3/nvidia/dsa.py
+@@ -21,7 +21,9 @@
+ from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig, get_current_vllm_config
+ from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
+ from vllm.forward_context import get_forward_context
++# KIMI_LORA_DSA_IMPORT_v1
+ from vllm.logger import init_logger
++from vllm.lora.layers import BaseLayerWithLoRA
+ from vllm.model_executor.layers.layernorm import RMSNorm
+ from vllm.model_executor.layers.linear import (
+     ColumnParallelLinear,
+@@ -689,6 +691,28 @@
+         # Set by pack_projections(): the packed input and query weights.
+         self._packed: list[torch.Tensor] | None = None
+ 
++    # KIMI_LORA_DSA_ALIAS_SYNC_v1
++    _MLA_ALIASED_PROJS = (
++        "fused_qkv_a_proj",
++        "kv_a_proj_with_mqa",
++        "q_b_proj",
++        "q_proj",
++        "kv_b_proj",
++        "o_proj",
++        "g_proj",
++    )
++
++    def __setattr__(self, name: str, value: Any) -> None:
++        super().__setattr__(name, value)
++        if name in self._MLA_ALIASED_PROJS:
++            mla_attn = self._modules.get("mla_attn")
++            if mla_attn is not None and getattr(mla_attn, name, None) is not value:
++                setattr(mla_attn, name, value)
++                if name == "kv_b_proj":
++                    inner = mla_attn._modules.get("mla_attn")
++                    if inner is not None and hasattr(inner, "kv_b_proj"):
++                        inner.kv_b_proj = value
++
+     def pack_projections(self) -> None:
+         """Enable the fused forward (as DeepseekV32Attention): pack
+         ``[q_a | kv_a | wk | weights_proj]`` and ``[q_b | wq_index]`` into one
+@@ -712,12 +736,33 @@
+             == indexer.k_index_norm.eps
+         ):
+             return
++        # KIMI_LORA_DSA_PACK_GUARD_v1
++        from vllm.lora.utils import is_in_target_modules
++
++        lora_cfg = getattr(get_current_vllm_config(), "lora_config", None)
++        if lora_cfg is not None:
++            _packed_targets = (
++                "fused_qkv_a_proj",
++                "q_a_proj",
++                "kv_a_proj_with_mqa",
++                "wkv_index",
++                "q_b_proj",
++                "wq_index",
++            )
++            if any(
++                is_in_target_modules(t, lora_cfg.target_modules)
++                for t in _packed_targets
++            ):
++                return
+         groups = (
+             (self.fused_qkv_a_proj, indexer.wkv_index),
+             (self.q_b_proj, indexer.wq_index),
+         )
+         if not all(
+-            isinstance(linear.quant_method, UnquantizedLinearMethod)
++            not isinstance(linear, BaseLayerWithLoRA)
++            and isinstance(
++                getattr(linear, "quant_method", None), UnquantizedLinearMethod
++            )
+             for linears in groups
+             for linear in linears
+         ):
+@@ -739,12 +784,20 @@
+         positions: torch.Tensor,
+         hidden_states: torch.Tensor,
+     ) -> torch.Tensor:
++        # KIMI_LORA_DSA_OPROJ_v1
+         if self._packed is None:
++            if isinstance(self.o_proj, BaseLayerWithLoRA):
++                attn_out = self.mla_attn(
++                    positions, hidden_states, skip_o_proj=True
++                )
++                return self.o_proj(attn_out)[0]
+             return self.mla_attn(positions, hidden_states)
+         # As in the dense Kimi-K3 MLA: the output-gate GEMM overlaps the
+         # attention front-end on the aux stream for small batches.
++        # KIMI_LORA_DSA_GPROJ_STREAM_v1
+         if (
+             self._gate_events is not None
++            and not isinstance(self.g_proj, BaseLayerWithLoRA)
+             and hidden_states.shape[0] < _GATE_MULTI_STREAM_TOKEN_THRESHOLD
+         ):
+             attn_out, gate = maybe_execute_in_parallel(
+--- a/vllm/models/kimi_k3/nvidia/kda.py
++++ b/vllm/models/kimi_k3/nvidia/kda.py
+@@ -15,7 +15,9 @@
+ from vllm.config import VllmConfig
+ from vllm.distributed import divide, get_tensor_model_parallel_rank
+ from vllm.forward_context import get_forward_context
++# KIMI_LORA_KDA_IMPORT_v1
+ from vllm.logger import init_logger
++from vllm.lora.layers import BaseLayerWithLoRA
+ from vllm.model_executor.layers.linear import (
+     ColumnParallelLinear,
+     MergedColumnParallelLinear,
+@@ -941,6 +943,9 @@
+             and projection_events is not None
+             and projection_aux_stream is not None
+             and torch.cuda.is_current_stream_capturing()
++            # KIMI_LORA_KDA_OVERLAP_v1
++            and not isinstance(self.in_proj_qkvgfab, BaseLayerWithLoRA)
++            and not isinstance(self.f_b_proj, BaseLayerWithLoRA)
+         ):
+             from vllm.models.kimi_k3.nvidia.low_latency_gemm import (
+                 run_kda_projection_overlap,
+@@ -987,7 +992,12 @@
+             core_attn_out=core_attn_out,
+         )
+         core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
+-        if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(core_attn_out):
++        # KIMI_LORA_KDA_GEMM_AR_v1
++        if (
++            self.gemm_rs_ar is not None
++            and not isinstance(self.o_proj, BaseLayerWithLoRA)
++            and self.gemm_rs_ar.should_run(core_attn_out)
++        ):
+             return self.gemm_rs_ar.apply(core_attn_out, self.o_proj)
+         return self.o_proj(core_attn_out)[0]
+ 
+--- a/vllm/models/kimi_k3/nvidia/latent_moe_runner.py
++++ b/vllm/models/kimi_k3/nvidia/latent_moe_runner.py
+@@ -171,19 +171,43 @@
+ 
+         return buf[: hidden_states.numel()].view_as(hidden_states)
+ 
++    # KIMI_LORA_LATENT_MOE_v1
++    def _lora_targets_routed_up_proj(self) -> bool:
++        from vllm.lora.layers import BaseLayerWithLoRA
++        from vllm.lora.utils import is_in_target_modules
++
++        transform = self.routed_output_transform
++        if transform is not None and isinstance(transform.up_proj, BaseLayerWithLoRA):
++            return True
++        try:
++            vllm_config = get_current_vllm_config()
++        except AssertionError:
++            return False
++        lora_config = getattr(vllm_config, "lora_config", None)
++        if lora_config is None:
++            return False
++        return is_in_target_modules(
++            "routed_expert_up_proj",
++            lora_config.target_modules,
++        )
++
+     def _use_fused_path(self) -> bool:
+         # The fused path merges the latent and shared reductions into one
+         # all-reduce, so it needs actual TP parallelism, a shared expert (to
+         # concat), an un-reduced combine output, and no sequence parallelism.
++        # Disable when LoRA targets routed_expert_up_proj so Tier 0/1/2 raw
++        # up_proj.weight kernels and defer_moe_finalize are bypassed cleanly.
+         return (
+             self.moe_config.tp_size > 1
+             and self._shared_experts is not None
+             and not self._fused_output_is_reduced
+             and not self.moe_config.is_sequence_parallel
+-            # Tail kernels multiply by the raw up_proj.weight (no scales): BF16 only.
+             and self.routed_output_transform is not None
++            and not self._lora_targets_routed_up_proj()
+             and isinstance(
+-                self.routed_output_transform.up_proj.quant_method,
++                getattr(
++                    self.routed_output_transform.up_proj, "quant_method", None
++                ),
+                 UnquantizedLinearMethod,
+             )
+         )
+--- a/vllm/models/kimi_k3/nvidia/low_latency_gemm.py
++++ b/vllm/models/kimi_k3/nvidia/low_latency_gemm.py
+@@ -861,7 +861,13 @@
+     for child in model.modules():
+         if not isinstance(child, KimiK3DeltaAttention):
+             continue
+-        if child._projection_overlap_max_tokens <= 0:
++        # KIMI_LORA_LLG_AUTOTUNE_GUARD_v1
++        from vllm.lora.layers import BaseLayerWithLoRA
++        if (
++            child._projection_overlap_max_tokens <= 0
++            or isinstance(child.in_proj_qkvgfab, BaseLayerWithLoRA)
++            or isinstance(child.f_b_proj, BaseLayerWithLoRA)
++        ):
+             continue
+         children.append(child)
+         if backend is not None:
+@@ -1015,7 +1021,13 @@
+     for child in module.modules():
+         if not isinstance(child, KimiK3DeltaAttention):
+             continue
+-        if child.tp_size != _KDA_TP_SIZE:
++        # KIMI_LORA_LLG_ENABLE_GUARD_v1
++        from vllm.lora.layers import BaseLayerWithLoRA
++        if (
++            child.tp_size != _KDA_TP_SIZE
++            or isinstance(child.in_proj_qkvgfab, BaseLayerWithLoRA)
++            or isinstance(child.f_b_proj, BaseLayerWithLoRA)
++        ):
+             continue
+         packed_weight = child.in_proj_qkvgfab.weight
+         f_b_weight = child.f_b_proj.weight
+--- a/vllm/models/kimi_k3/nvidia/mla.py
++++ b/vllm/models/kimi_k3/nvidia/mla.py
+@@ -46,7 +46,9 @@
+ )
+ from vllm.distributed import get_tensor_model_parallel_world_size
+ from vllm.forward_context import get_forward_context
++# KIMI_LORA_MLA_IMPORT_v1
+ from vllm.logger import init_logger
++from vllm.lora.layers import BaseLayerWithLoRA
+ from vllm.model_executor.layers.attention.attention import (
+     _init_kv_cache_quant,
+     set_default_quant_scales,
+@@ -545,9 +547,10 @@
+         assert q_lora_rank is not None
+         qkv_a_rows = q_lora_rank + self.kv_lora_rank + self.qk_rope_head_dim
+ 
+-        # run g_proj in aux_stream
++        # run g_proj in aux_stream (KIMI_LORA_MLA_GATE_OVERLAP_v1)
+         if (
+             self._gate_events is not None
++            and not isinstance(self.fused_qkv_a_g_proj, BaseLayerWithLoRA)
+             and hidden_states.shape[0] < _GATE_MULTI_STREAM_TOKEN_THRESHOLD
+         ):
+             fused_qkv_a_g_proj = self.fused_qkv_a_g_proj
+@@ -622,7 +625,12 @@
+         if gate is not None:
+             attn_out = _gate_sigmoid_mul(attn_out, gate)
+ 
+-        if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(attn_out):
++        # KIMI_LORA_MLA_GEMM_AR_v1
++        if (
++            self.gemm_rs_ar is not None
++            and not isinstance(self.o_proj, BaseLayerWithLoRA)
++            and self.gemm_rs_ar.should_run(attn_out)
++        ):
+             return self.gemm_rs_ar.apply(attn_out, self.o_proj)
+ 
+         return self.o_proj(attn_out)[0]
+--- a/vllm/models/kimi_k3/nvidia/model.py
++++ b/vllm/models/kimi_k3/nvidia/model.py
+@@ -62,6 +62,8 @@
+     default_weight_loader,
+     maybe_remap_kv_scale_name,
+ )
++# KIMI_LORA_IMPORTS_v1
++from vllm.lora.layers import BaseLayerWithLoRA
+ from vllm.model_executor.models.interfaces import (
+     EagleModelMixin,
+     HasInnerState,
+@@ -70,11 +72,13 @@
+     MixtureOfExperts,
+     SupportsEagle3,
+     SupportsEncoderCudaGraph,
++    SupportsLoRA,
+     SupportsMultiModal,
+     SupportsPP,
+     SupportsQuant,
+     SupportsReplaySSM,
+ )
++from vllm.model_executor.models.module_mapping import MultiModelKeys
+ from vllm.model_executor.models.kimi_k25 import KimiK25MediaPixelInputs
+ from vllm.model_executor.models.kimi_k25_vit import (
+     KimiK25MultiModalProjector,
+@@ -298,7 +302,12 @@
+         gate_up, _ = self.gate_up_proj(x)
+         x = self.act_fn(gate_up)
+ 
+-        if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(x):
++        # KIMI_LORA_MLP_GEMM_AR_v1
++        if (
++            self.gemm_rs_ar is not None
++            and not isinstance(self.down_proj, BaseLayerWithLoRA)
++            and self.gemm_rs_ar.should_run(x)
++        ):
+             return self.gemm_rs_ar.apply(x, self.down_proj)
+ 
+         x, _ = self.down_proj(x)
+@@ -307,37 +316,46 @@
+         return x
+ 
+ 
++# KIMI_LORA_ROUTED_TRANSFORM_v1
+ class KimiRoutedOutputTransform(nn.Module):
+     def __init__(
+         self,
+         norm: RMSNorm | None,
+         up_proj: ReplicatedLinear,
++        parent_moe: nn.Module | None = None,
+     ) -> None:
+         super().__init__()
+         self.norm = norm
+-        self.up_proj = up_proj
++        # Store parent_moe in a 1-tuple so nn.Module.__setattr__ does not
++        # register a cyclic submodule; property up_proj then always tracks
++        # parent_moe.routed_expert_up_proj after LoRA wraps it.
++        self._parent_moe_ref = (parent_moe,) if parent_moe is not None else None
++        self._fallback_up_proj = None if parent_moe is not None else up_proj
++
++    @property
++    def up_proj(self):
++        if self._parent_moe_ref is not None:
++            return self._parent_moe_ref[0].routed_expert_up_proj
++        return self._fallback_up_proj
+ 
+     def forward(
+         self,
+         hidden_states: torch.Tensor,
+         residual: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+-        """Project the routed latent back to the hidden dim.
+-
+-        Args:
+-            hidden_states: Routed expert output in latent space.
+-            residual: Optional tensor of the up-projection's output shape to
+-                accumulate into. Unquantized projections fuse the addition
+-                into the GEMM epilogue.
+-
+-        """
++        """Project the routed latent back to the hidden dim."""
+         if self.norm is not None:
+             hidden_states = self.norm(hidden_states)
+-        if residual is not None and isinstance(
+-            self.up_proj.quant_method, UnquantizedLinearMethod
++        up_proj = self.up_proj
++        if (
++            residual is not None
++            and not isinstance(up_proj, BaseLayerWithLoRA)
++            and isinstance(
++                getattr(up_proj, "quant_method", None), UnquantizedLinearMethod
++            )
+         ):
+-            return residual.addmm_(hidden_states, self.up_proj.weight.t())
+-        hidden_states, _ = self.up_proj(hidden_states)
++            return residual.addmm_(hidden_states, up_proj.weight.t())
++        hidden_states, _ = up_proj(hidden_states)
+         if residual is not None:
+             return residual.add_(hidden_states)
+         return hidden_states
+@@ -509,8 +527,9 @@
+                 prefix=f"{prefix}.routed_expert_up_proj",
+             )
+ 
++            # KIMI_LORA_MOE_PARENT_REF_v1
+             self.routed_output_transform = KimiRoutedOutputTransform(
+-                self.routed_expert_norm, self.routed_expert_up_proj
++                self.routed_expert_norm, self.routed_expert_up_proj, parent_moe=self
+             )
+             # Auxiliary CUDA stream to overlap the router gate with the routed
+             # down projection on decode-sized batches (gated by
+@@ -1196,6 +1215,18 @@
+             block_write_idx=-1,
+             eps=score_norm.variance_epsilon,
+             output_norm_eps=0.0,
++        )
++
++    # KIMI_LORA_EXPERT_MAPPING_v1
++    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
++        if not self.config.is_moe or self.config.num_experts is None:
++            return []
++        return fused_moe_make_expert_params_mapping(
++            self,
++            ckpt_gate_proj_name="w1",
++            ckpt_down_proj_name="w2",
++            ckpt_up_proj_name="w3",
++            num_experts=self.config.num_experts,
+         )
+ 
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+@@ -1503,15 +1534,23 @@
+         return loaded_params
+ 
+ 
++# KIMI_LORA_CAUSALLM_v1
+ class KimiLinearForCausalLM(
+     nn.Module,
+     HasInnerState,
+     SupportsPP,
++    SupportsLoRA,
+     MixtureOfExperts,
+     IsHybrid,
+     SupportsEagle3,
+     SupportsReplaySSM,
+ ):
++    packed_modules_mapping = KimiLinearModel.packed_modules_mapping
++    lora_skip_prefixes: list[str] = []
++
++    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
++        return self.model.get_expert_mapping()
++
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+         super().__init__()
+         self.model_config = vllm_config.model_config
+@@ -1538,7 +1577,12 @@
+         )
+         # decode_backend=latency_specialized: a specialized decode executor over
+         # self.model, built by the model state once the weights are loaded.
+-        self.specialized_decode_config = specialized_decode_config(vllm_config)
++        # KIMI_LORA_DISABLE_SPEC_DECODE_v1
++        self.specialized_decode_config = (
++            None
++            if vllm_config.lora_config is not None
++            else specialized_decode_config(vllm_config)
++        )
+         self.specialized_decode: SpecializedDecode | None = None
+         # The final norm is applied in compute_logits unless the specialized decode
+         # applies it in forward.
+@@ -1658,10 +1702,12 @@
+     info=KimiK3ProcessingInfo,
+     dummy_inputs=KimiK3DummyInputsBuilder,
+ )
++# KIMI_LORA_VL_CLASS_v1
+ class KimiK3ForConditionalGeneration(
+     nn.Module,
+     SupportsMultiModal,
+     SupportsEncoderCudaGraph,
++    SupportsLoRA,
+     SupportsPP,
+     SupportsQuant,
+     SupportsEagle3,
+@@ -1674,6 +1720,18 @@
+ 
+     supports_encoder_tp_data = True
+     supports_mm_device_do_normalize = True
++    packed_modules_mapping = KimiLinearModel.packed_modules_mapping
++    lora_skip_prefixes: list[str] = []
++
++    def get_mm_mapping(self) -> MultiModelKeys:
++        return MultiModelKeys.from_string_field(
++            language_model="language_model",
++            connector="mm_projector",
++            tower_model="vision_tower",
++        )
++
++    def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
++        return self.language_model.get_expert_mapping()
+ 
+     hf_to_vllm_mapper = WeightsMapper(
+         orig_to_new_prefix={
