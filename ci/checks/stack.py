@@ -14,7 +14,7 @@ from common import SERVICES, Finding, YamlError, parse_yaml, variable_upstreams
 RULES = [
     "stack.engine-network", "stack.engine-member", "stack.engine-backend", "stack.engine-pending",
     "stack.proxy-depends", "stack.proxy-env", "stack.registrar-auth",
-    "stack.otel-collector", "stack.otel-logs", "stack.otel-scrape",
+    "stack.otel-collector", "stack.otel-logs", "stack.otel-scrape", "stack.dcgm-csv", "stack.node-exporter",
 ]
 DIFF_RULES = []
 
@@ -51,6 +51,12 @@ REQUIRED_OTEL_SCRAPE_LABELS = (
     "nearai.otel.cvm_name", "nearai.otel.ip", "nearai.otel.port", "nearai.otel.path",
 )
 OPTIONAL_SCRAPE_TAGS = ("model_path", "precision", "instance", "replica")
+
+DCGM_IMAGE = re.compile(r"^(nvcr\.io/nvidia/k8s/)?dcgm-exporter[@:]")
+DCGM_FIELD = re.compile(r"^DCGM_(FI|EXP)_[A-Z0-9_]+$")
+NODE_EXPORTER_IMAGE = re.compile(r"^(docker\.io/)?prom/node-exporter[@:]")
+# The reviewed node-exporter collectors; any other one needs a review of the series it adds.
+NODE_EXPORTER_COLLECTORS = ("cpu", "stat", "loadavg", "meminfo", "vmstat", "pressure")
 
 
 def _s(v):
@@ -636,6 +642,42 @@ def check_otel_scrape(path, model, services, tags_by_service, out):
                            key=f"{name}:extra"))
 
 
+def check_dcgm_csv(path, model, services, out):
+    """Every counter line of a DCGM exporter csv is `DCGM_<FI|EXP>_<name>, <type>, <help>`: the exporter's parser
+    rejects any other field count, which includes a comma in the help text."""
+    for name, svc in services.items():
+        if not DCGM_IMAGE.match(image_of(svc)):
+            continue
+        for source in config_sources(svc):
+            for n, line in enumerate((config_text(model, source) or "").splitlines(), 1):
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                fields = line.split(",")
+                if len(fields) != 3 or not DCGM_FIELD.match(fields[0].strip()):
+                    out.append(Finding(path, 0, "stack.dcgm-csv",
+                                       f"{path}: services.{name} config {source} line {n} is not "
+                                       "`DCGM_FI_<name>, <type>, <help>` (or DCGM_EXP_) with exactly 3 fields",
+                                       key=f"{name}:{source}:{line}"))
+
+
+def check_node_exporter(path, services, out):
+    """Only the reviewed collectors run, with the defaults turned off."""
+    for name, svc in services.items():
+        if not NODE_EXPORTER_IMAGE.match(image_of(svc)):
+            continue
+        flags = [_s(t) for t in as_list(svc.get("command"))]
+        if "--collector.disable-defaults" not in flags:
+            out.append(Finding(path, 0, "stack.node-exporter",
+                               f"{path}: services.{name} must set --collector.disable-defaults",
+                               key=f"{name}:defaults"))
+        for flag in flags:
+            m = re.match(r"--collector\.([a-z0-9_-]+)", flag)
+            if m and m.group(1) != "disable-defaults" and m.group(1) not in NODE_EXPORTER_COLLECTORS:
+                out.append(Finding(path, 0, "stack.node-exporter",
+                                   f"{path}: services.{name} enables a collector outside the reviewed list",
+                                   key=f"{name}:{m.group(1)}"))
+
+
 def otel_scope(services):
     """Files that run a stack whose logs and metrics we collect: a collector, an engine or a proxy."""
     return any(n == "otelcol-contrib" or is_proxy_name(n) or ENGINE_IMAGE.match(image_of(s))
@@ -663,6 +705,8 @@ def check(ctx):
         check_proxy_depends(path, model, services, out)
         check_proxy_env(path, services, out)
         check_registrar(path, model, services, out)
+        check_dcgm_csv(path, model, services, out)
+        check_node_exporter(path, services, out)
         if otel_scope(services):
             # A collector config of an unexpected shape is a finding, never a crash.
             try:
@@ -780,6 +824,11 @@ NOT_ISOLATED = dict(FILES, **{SERVICES: json.dumps({"isolated_files": [], "servi
 HOLDER = {"image": "curlimages/curl@sha256:" + "0" * 64, "networks": {"eng": {"aliases": ["e"]}}}
 SHARED = ((("services", "e", "networks"), None), (("services", "e", "network_mode"), "service:sidecar-n"),
           (("services", "sidecar-n"), HOLDER))
+DCGM = {"image": "nvcr.io/nvidia/k8s/dcgm-exporter@sha256:" + "0" * 64, "networks": ["default"],
+        "configs": [{"source": "dcgm_csv"}]}
+NODE_EXPORTER = {"image": "prom/node-exporter@sha256:" + "0" * 64, "networks": ["default"],
+                 "command": ["--collector.disable-defaults", "--collector.cpu", "--collector.vmstat",
+                             "--collector.vmstat.fields=^(oom_kill)$$"]}
 CASES = [
     ("compliant model", None, FILES, None, None, None, {"raw": {P: GOOD}}),
     ("engine in a sidecar's network namespace", None, FILES, None, None, None, {"raw": {P: _mut(*SHARED)}}),
@@ -879,4 +928,20 @@ CASES = [
     _case("scrape label differs from the target", "stack.otel-scrape",
           _mut((("configs", "otelcol_app_config", "content"),
                 OTEL_CFG.replace('host: "h"', 'host: "other"')))),
+    _case("DCGM csv with three fields", None,
+          _mut((("configs", "dcgm_csv"), {"content": "DCGM_FI_DEV_GPU_TEMP, gauge, GPU temperature (in C).\n"}),
+               (("services", "dcgm"), DCGM))),
+    _case("DCGM csv help text with a comma", "stack.dcgm-csv",
+          _mut((("configs", "dcgm_csv"), {"content": "DCGM_FI_DEV_GPU_TEMP, gauge, GPU temperature, in C.\n"}),
+               (("services", "dcgm"), DCGM))),
+    _case("DCGM csv line without a field name", "stack.dcgm-csv",
+          _mut((("configs", "dcgm_csv"), {"content": "GPU_TEMP, gauge, GPU temperature.\n"}),
+               (("services", "dcgm"), DCGM))),
+    _case("node-exporter with the reviewed collectors", None,
+          _mut((("services", "node-exporter"), NODE_EXPORTER))),
+    _case("node-exporter with another collector", "stack.node-exporter",
+          _mut((("services", "node-exporter"), dict(NODE_EXPORTER, command=NODE_EXPORTER["command"]
+                                                    + ["--collector.systemd"])))),
+    _case("node-exporter with its defaults on", "stack.node-exporter",
+          _mut((("services", "node-exporter"), dict(NODE_EXPORTER, command=["--collector.cpu"])))),
 ]
