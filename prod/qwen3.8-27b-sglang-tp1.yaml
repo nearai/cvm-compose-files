@@ -96,6 +96,8 @@ services:
 
   model-sg-qwen38-27b-fp8-tp1-lora:
     <<: *nvidia
+    ipc: private
+    shm_size: 16gb
     networks:
       - engine-qwen38
     init: true
@@ -795,9 +797,8 @@ configs:
           location / { proxy_pass http://proxy-qwen38-27b:8000; }
       }
 
-      # :8000 with Host qwen3-8-27b-abliterated - the abliterated registrar's health
-      # checks and bearer-token clients. The upstream resolves per request, so this nginx
-      # starts and reloads without the abliterated proxy.
+      # :8000 with Host qwen3-8-27b-abliterated: registrar health checks and bearer clients.
+      # The upstream resolves per request, so nginx starts without the abliterated proxy.
       server {
           listen 8000;
           server_name qwen3-8-27b-abliterated.completions.near.ai
@@ -817,7 +818,7 @@ configs:
       ssl_certificate_key /etc/letsencrypt/live/completions.near.ai/privkey.pem;
       ssl_protocols TLSv1.2 TLSv1.3;
 
-      # :8444 TLS routing port for the base model: canonical, staging-zone and rotation-SNI names.
+      # :8444 TLS routing port for the base model: canonical, staging and rotation-SNI names.
       server {
           listen 8444 ssl http2 default_server;
           server_name qwen3-8-27b.completions.near.ai
