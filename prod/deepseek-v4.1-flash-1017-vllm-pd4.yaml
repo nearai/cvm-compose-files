@@ -1110,6 +1110,11 @@ services:
   dcgm-dsv41:
     image: nvcr.io/nvidia/k8s/dcgm-exporter@sha256:ed594cf53fe6942e84b07b0740cdcbb249fa4b39cb21feeebf93881ae51f0b5e
     container_name: dcgm-dsv41
+    command: ["-f", "/etc/dcgm-exporter/nearai-counters.csv"]
+    configs:
+      - source: dcgm_counters
+        target: /etc/dcgm-exporter/nearai-counters.csv
+        mode: 0444
     runtime: nvidia
     cap_add:
       - SYS_ADMIN
@@ -1130,6 +1135,47 @@ services:
       nearai.otel.source: "dcgm-exporter"
       nearai.otel.container_name: "dcgm-dsv41"
       nearai.otel.port: "9400"
+      nearai.otel.path: "/metrics"
+      nearai.otel.model: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+      nearai.otel.deployment: "deepseek-v4.1-flash-1017-vllm-pd4"
+      nearai.otel.env: "${ENV}"
+      nearai.otel.host: "${CVM_HOST}"
+      nearai.otel.host_machine: "${CVM_HOST}"
+      nearai.otel.cvm_name: "${CVM_NAME}"
+      nearai.otel.ip: "${HOST_IP}"
+      nearai.otel.ppcie: "true"
+      nearai.otel.config_variant: "vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"
+
+  node-exporter-dsv41:
+    image: prom/node-exporter@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe
+    container_name: node-exporter-dsv41
+    command:
+      - --collector.disable-defaults
+      - --collector.cpu
+      - --collector.stat
+      - --collector.loadavg
+      - --collector.meminfo
+      - --collector.vmstat
+      - --collector.pressure
+      - '--collector.vmstat.fields=^(oom_kill|pgmajfault)$$'
+      - --web.disable-exporter-metrics
+    user: "65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: "64m"
+    environment:
+      - GOMAXPROCS=2
+    restart: unless-stopped
+    logging: *logging-conf
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"node-exporter","service":"node-exporter","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1017","deployment:deepseek-v4.1-flash-1017-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}"]}]'
+      nearai.otel.scrape: "true"
+      nearai.otel.job: "node-exporter"
+      nearai.otel.service: "node-exporter"
+      nearai.otel.source: "node-exporter"
+      nearai.otel.container_name: "node-exporter-dsv41"
+      nearai.otel.port: "9100"
       nearai.otel.path: "/metrics"
       nearai.otel.model: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
       nearai.otel.deployment: "deepseek-v4.1-flash-1017-vllm-pd4"
@@ -1233,6 +1279,35 @@ volumes:
     name: certs
 
 configs:
+  dcgm_counters:
+    content: |
+      DCGM_FI_DEV_SM_CLOCK, gauge, SM clock frequency (in MHz).
+      DCGM_FI_DEV_MEM_CLOCK, gauge, Memory clock frequency (in MHz).
+      DCGM_FI_DEV_GPU_TEMP, gauge, GPU temperature (in C).
+      DCGM_FI_DEV_MEMORY_TEMP, gauge, Memory temperature (in C).
+      DCGM_FI_DEV_POWER_USAGE, gauge, Power draw (in W).
+      DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION, counter, Total energy consumption since boot (in mJ).
+      DCGM_FI_DEV_PCIE_REPLAY_COUNTER, counter, Total number of PCIe retries.
+      DCGM_FI_DEV_GPU_UTIL, gauge, GPU utilization (in %).
+      DCGM_FI_DEV_MEM_COPY_UTIL, gauge, Memory utilization (in %).
+      DCGM_FI_DEV_XID_ERRORS, gauge, Value of the last XID error encountered.
+      DCGM_FI_DEV_CLOCKS_EVENT_REASONS, gauge, Bitmask of the active clock event (throttle) reasons.
+      DCGM_FI_DEV_POWER_VIOLATION, counter, Throttling duration due to power constraints (in ns).
+      DCGM_FI_DEV_THERMAL_VIOLATION, counter, Throttling duration due to thermal constraints (in ns).
+      DCGM_FI_DEV_FB_FREE, gauge, Framebuffer memory free (in MiB).
+      DCGM_FI_DEV_FB_USED, gauge, Framebuffer memory used (in MiB).
+      DCGM_FI_DEV_FB_RESERVED, gauge, Framebuffer memory reserved (in MiB).
+      DCGM_FI_DEV_NVLINK_BANDWIDTH_TOTAL, counter, Total number of NVLink bandwidth counters for all lanes.
+      DCGM_FI_DEV_VGPU_LICENSE_STATUS, gauge, vGPU License status
+      DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS, counter, Number of remapped rows for uncorrectable errors
+      DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS, counter, Number of remapped rows for correctable errors
+      DCGM_FI_DEV_ROW_REMAP_FAILURE, gauge, Whether remapping of rows has failed
+      DCGM_FI_DEV_ROW_REMAP_PENDING, gauge, Whether remapping of rows is pending
+      DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, counter, Total number of double-bit volatile ECC errors.
+      DCGM_FI_DEV_CC_MODE, gauge, Confidential compute mode of the GPU
+      DCGM_FI_DEV_NVLINK_REPLAY_ERROR_COUNT_TOTAL, counter, Total number of NVLink retries.
+      DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL, counter, Total number of NVLink recovery errors.
+      DCGM_FI_DRIVER_VERSION, label, Driver Version
   otelcol_app_config:
     content: |
       receivers:
@@ -1346,6 +1421,64 @@ configs:
               - job_name: vllm-model-vllm-dsv41-p0
                 scrape_interval: 15s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: '.*_created|python_gc_.*|python_info|process_(open_fds|max_fds|virtual_memory_bytes|virtual_memory_max_bytes|start_time_seconds)'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:request_time_per_output_token_seconds.*|vllm:estimated_.*_per_gpu_total|.*lora.*'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:(request_generation_tokens|request_max_num_generation_tokens|request_params_n|request_params_max_tokens|iteration_tokens_total|inter_token_latency_seconds|e2e_request_latency_seconds|request_decode_time_seconds)_bucket'
+                    action: drop
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:time_to_first_token_seconds_bucket);((0\.25|0\.5|1|2\.5|5|10|20)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_queue_time_seconds_bucket);((0\.5|1|2\.5|10|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_time_seconds_bucket);((0\.5|1|2\.5|5|10|20|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_inference_time_seconds_bucket);((1|5|15|60|240)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_kv_computed_tokens_bucket);((100|500|2000|10000|50000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prompt_tokens_bucket);((500|2000|5000|20000|50000|100000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__]
+                    regex: 'vllm:nixl_(xfer_time_seconds|post_time_seconds|bytes_transferred|num_descriptors)_(bucket|sum|count)'
+                    action: drop
+                  - source_labels: [__name__, __tmp_keep]
+                    regex: 'vllm:(time_to_first_token_seconds|request_queue_time_seconds|request_prefill_time_seconds|request_inference_time_seconds|request_prefill_kv_computed_tokens|request_prompt_tokens)_bucket;'
+                    action: drop
+                  - source_labels: [__name__, ip]
+                    regex: 'vllm:num_requests_running;(.+)'
+                    target_label: __tmp_ip
+                    action: replace
+                  - regex: 'ip|__tmp_keep'
+                    action: labeldrop
+                  - source_labels: [__tmp_ip]
+                    regex: '(.+)'
+                    target_label: ip
+                    action: replace
+                  - regex: '__tmp_ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['model-vllm-dsv41-p0:9100']
                     labels:
@@ -1371,6 +1504,64 @@ configs:
               - job_name: vllm-model-vllm-dsv41-p1
                 scrape_interval: 15s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: '.*_created|python_gc_.*|python_info|process_(open_fds|max_fds|virtual_memory_bytes|virtual_memory_max_bytes|start_time_seconds)'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:request_time_per_output_token_seconds.*|vllm:estimated_.*_per_gpu_total|.*lora.*'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:(request_generation_tokens|request_max_num_generation_tokens|request_params_n|request_params_max_tokens|iteration_tokens_total|inter_token_latency_seconds|e2e_request_latency_seconds|request_decode_time_seconds)_bucket'
+                    action: drop
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:time_to_first_token_seconds_bucket);((0\.25|0\.5|1|2\.5|5|10|20)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_queue_time_seconds_bucket);((0\.5|1|2\.5|10|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_time_seconds_bucket);((0\.5|1|2\.5|5|10|20|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_inference_time_seconds_bucket);((1|5|15|60|240)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_kv_computed_tokens_bucket);((100|500|2000|10000|50000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prompt_tokens_bucket);((500|2000|5000|20000|50000|100000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__]
+                    regex: 'vllm:nixl_(xfer_time_seconds|post_time_seconds|bytes_transferred|num_descriptors)_(bucket|sum|count)'
+                    action: drop
+                  - source_labels: [__name__, __tmp_keep]
+                    regex: 'vllm:(time_to_first_token_seconds|request_queue_time_seconds|request_prefill_time_seconds|request_inference_time_seconds|request_prefill_kv_computed_tokens|request_prompt_tokens)_bucket;'
+                    action: drop
+                  - source_labels: [__name__, ip]
+                    regex: 'vllm:num_requests_running;(.+)'
+                    target_label: __tmp_ip
+                    action: replace
+                  - regex: 'ip|__tmp_keep'
+                    action: labeldrop
+                  - source_labels: [__tmp_ip]
+                    regex: '(.+)'
+                    target_label: ip
+                    action: replace
+                  - regex: '__tmp_ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['model-vllm-dsv41-p1:9101']
                     labels:
@@ -1396,6 +1587,64 @@ configs:
               - job_name: vllm-model-vllm-dsv41-p2
                 scrape_interval: 15s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: '.*_created|python_gc_.*|python_info|process_(open_fds|max_fds|virtual_memory_bytes|virtual_memory_max_bytes|start_time_seconds)'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:request_time_per_output_token_seconds.*|vllm:estimated_.*_per_gpu_total|.*lora.*'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:(request_generation_tokens|request_max_num_generation_tokens|request_params_n|request_params_max_tokens|iteration_tokens_total|inter_token_latency_seconds|e2e_request_latency_seconds|request_decode_time_seconds)_bucket'
+                    action: drop
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:time_to_first_token_seconds_bucket);((0\.25|0\.5|1|2\.5|5|10|20)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_queue_time_seconds_bucket);((0\.5|1|2\.5|10|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_time_seconds_bucket);((0\.5|1|2\.5|5|10|20|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_inference_time_seconds_bucket);((1|5|15|60|240)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_kv_computed_tokens_bucket);((100|500|2000|10000|50000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prompt_tokens_bucket);((500|2000|5000|20000|50000|100000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__]
+                    regex: 'vllm:nixl_(xfer_time_seconds|post_time_seconds|bytes_transferred|num_descriptors)_(bucket|sum|count)'
+                    action: drop
+                  - source_labels: [__name__, __tmp_keep]
+                    regex: 'vllm:(time_to_first_token_seconds|request_queue_time_seconds|request_prefill_time_seconds|request_inference_time_seconds|request_prefill_kv_computed_tokens|request_prompt_tokens)_bucket;'
+                    action: drop
+                  - source_labels: [__name__, ip]
+                    regex: 'vllm:num_requests_running;(.+)'
+                    target_label: __tmp_ip
+                    action: replace
+                  - regex: 'ip|__tmp_keep'
+                    action: labeldrop
+                  - source_labels: [__tmp_ip]
+                    regex: '(.+)'
+                    target_label: ip
+                    action: replace
+                  - regex: '__tmp_ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['model-vllm-dsv41-p2:9102']
                     labels:
@@ -1421,6 +1670,64 @@ configs:
               - job_name: vllm-model-vllm-dsv41-p3
                 scrape_interval: 15s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: '.*_created|python_gc_.*|python_info|process_(open_fds|max_fds|virtual_memory_bytes|virtual_memory_max_bytes|start_time_seconds)'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:request_time_per_output_token_seconds.*|vllm:estimated_.*_per_gpu_total|.*lora.*'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:(request_generation_tokens|request_max_num_generation_tokens|request_params_n|request_params_max_tokens|iteration_tokens_total|inter_token_latency_seconds|e2e_request_latency_seconds|request_decode_time_seconds)_bucket'
+                    action: drop
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:time_to_first_token_seconds_bucket);((0\.25|0\.5|1|2\.5|5|10|20)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_queue_time_seconds_bucket);((0\.5|1|2\.5|10|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_time_seconds_bucket);((0\.5|1|2\.5|5|10|20|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_inference_time_seconds_bucket);((1|5|15|60|240)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_kv_computed_tokens_bucket);((100|500|2000|10000|50000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prompt_tokens_bucket);((500|2000|5000|20000|50000|100000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__]
+                    regex: 'vllm:nixl_(xfer_time_seconds|post_time_seconds|bytes_transferred|num_descriptors)_(bucket|sum|count)'
+                    action: drop
+                  - source_labels: [__name__, __tmp_keep]
+                    regex: 'vllm:(time_to_first_token_seconds|request_queue_time_seconds|request_prefill_time_seconds|request_inference_time_seconds|request_prefill_kv_computed_tokens|request_prompt_tokens)_bucket;'
+                    action: drop
+                  - source_labels: [__name__, ip]
+                    regex: 'vllm:num_requests_running;(.+)'
+                    target_label: __tmp_ip
+                    action: replace
+                  - regex: 'ip|__tmp_keep'
+                    action: labeldrop
+                  - source_labels: [__tmp_ip]
+                    regex: '(.+)'
+                    target_label: ip
+                    action: replace
+                  - regex: '__tmp_ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['model-vllm-dsv41-p3:9103']
                     labels:
@@ -1446,6 +1753,69 @@ configs:
               - job_name: vllm-model-vllm-dsv41-d0
                 scrape_interval: 15s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: '.*_created|python_gc_.*|python_info|process_(open_fds|max_fds|virtual_memory_bytes|virtual_memory_max_bytes|start_time_seconds)'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:request_time_per_output_token_seconds.*|vllm:estimated_.*_per_gpu_total|.*lora.*'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:(request_prompt_tokens|request_max_num_generation_tokens|request_params_n|request_params_max_tokens|iteration_tokens_total|time_to_first_token_seconds|request_prefill_kv_computed_tokens)_bucket'
+                    action: drop
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:inter_token_latency_seconds_bucket);((0\.025|0\.05|0\.1|0\.2|0\.3|0\.5|2\.5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_queue_time_seconds_bucket);((0\.5|1|2\.5|10|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_time_seconds_bucket);((0\.3|0\.5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:e2e_request_latency_seconds_bucket|vllm:request_decode_time_seconds_bucket|vllm:request_inference_time_seconds_bucket);((1|5|15|60|240)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_generation_tokens_bucket);((10|50|200|1000|5000|20000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:nixl_xfer_time_seconds_bucket);((0\.025|0\.05|0\.1|0\.2|0\.5|1)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:nixl_post_time_seconds_bucket);((0\.01|0\.05|0\.2|0\.5|5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__]
+                    regex: 'vllm:nixl_(bytes_transferred|num_descriptors)_bucket'
+                    action: drop
+                  - source_labels: [__name__, __tmp_keep]
+                    regex: 'vllm:(inter_token_latency_seconds|request_queue_time_seconds|request_prefill_time_seconds|e2e_request_latency_seconds|request_decode_time_seconds|request_inference_time_seconds|request_generation_tokens|nixl_xfer_time_seconds|nixl_post_time_seconds)_bucket;'
+                    action: drop
+                  - source_labels: [__name__, ip]
+                    regex: 'vllm:num_requests_running;(.+)'
+                    target_label: __tmp_ip
+                    action: replace
+                  - regex: 'ip|__tmp_keep'
+                    action: labeldrop
+                  - source_labels: [__tmp_ip]
+                    regex: '(.+)'
+                    target_label: ip
+                    action: replace
+                  - regex: '__tmp_ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['model-vllm-dsv41-d0:9104']
                     labels:
@@ -1471,6 +1841,69 @@ configs:
               - job_name: vllm-model-vllm-dsv41-d1
                 scrape_interval: 15s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: '.*_created|python_gc_.*|python_info|process_(open_fds|max_fds|virtual_memory_bytes|virtual_memory_max_bytes|start_time_seconds)'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:request_time_per_output_token_seconds.*|vllm:estimated_.*_per_gpu_total|.*lora.*'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:(request_prompt_tokens|request_max_num_generation_tokens|request_params_n|request_params_max_tokens|iteration_tokens_total|time_to_first_token_seconds|request_prefill_kv_computed_tokens)_bucket'
+                    action: drop
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:inter_token_latency_seconds_bucket);((0\.025|0\.05|0\.1|0\.2|0\.3|0\.5|2\.5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_queue_time_seconds_bucket);((0\.5|1|2\.5|10|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_time_seconds_bucket);((0\.3|0\.5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:e2e_request_latency_seconds_bucket|vllm:request_decode_time_seconds_bucket|vllm:request_inference_time_seconds_bucket);((1|5|15|60|240)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_generation_tokens_bucket);((10|50|200|1000|5000|20000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:nixl_xfer_time_seconds_bucket);((0\.025|0\.05|0\.1|0\.2|0\.5|1)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:nixl_post_time_seconds_bucket);((0\.01|0\.05|0\.2|0\.5|5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__]
+                    regex: 'vllm:nixl_(bytes_transferred|num_descriptors)_bucket'
+                    action: drop
+                  - source_labels: [__name__, __tmp_keep]
+                    regex: 'vllm:(inter_token_latency_seconds|request_queue_time_seconds|request_prefill_time_seconds|e2e_request_latency_seconds|request_decode_time_seconds|request_inference_time_seconds|request_generation_tokens|nixl_xfer_time_seconds|nixl_post_time_seconds)_bucket;'
+                    action: drop
+                  - source_labels: [__name__, ip]
+                    regex: 'vllm:num_requests_running;(.+)'
+                    target_label: __tmp_ip
+                    action: replace
+                  - regex: 'ip|__tmp_keep'
+                    action: labeldrop
+                  - source_labels: [__tmp_ip]
+                    regex: '(.+)'
+                    target_label: ip
+                    action: replace
+                  - regex: '__tmp_ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['model-vllm-dsv41-d1:9105']
                     labels:
@@ -1496,6 +1929,69 @@ configs:
               - job_name: vllm-model-vllm-dsv41-d2
                 scrape_interval: 15s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: '.*_created|python_gc_.*|python_info|process_(open_fds|max_fds|virtual_memory_bytes|virtual_memory_max_bytes|start_time_seconds)'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:request_time_per_output_token_seconds.*|vllm:estimated_.*_per_gpu_total|.*lora.*'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:(request_prompt_tokens|request_max_num_generation_tokens|request_params_n|request_params_max_tokens|iteration_tokens_total|time_to_first_token_seconds|request_prefill_kv_computed_tokens)_bucket'
+                    action: drop
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:inter_token_latency_seconds_bucket);((0\.025|0\.05|0\.1|0\.2|0\.3|0\.5|2\.5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_queue_time_seconds_bucket);((0\.5|1|2\.5|10|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_time_seconds_bucket);((0\.3|0\.5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:e2e_request_latency_seconds_bucket|vllm:request_decode_time_seconds_bucket|vllm:request_inference_time_seconds_bucket);((1|5|15|60|240)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_generation_tokens_bucket);((10|50|200|1000|5000|20000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:nixl_xfer_time_seconds_bucket);((0\.025|0\.05|0\.1|0\.2|0\.5|1)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:nixl_post_time_seconds_bucket);((0\.01|0\.05|0\.2|0\.5|5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__]
+                    regex: 'vllm:nixl_(bytes_transferred|num_descriptors)_bucket'
+                    action: drop
+                  - source_labels: [__name__, __tmp_keep]
+                    regex: 'vllm:(inter_token_latency_seconds|request_queue_time_seconds|request_prefill_time_seconds|e2e_request_latency_seconds|request_decode_time_seconds|request_inference_time_seconds|request_generation_tokens|nixl_xfer_time_seconds|nixl_post_time_seconds)_bucket;'
+                    action: drop
+                  - source_labels: [__name__, ip]
+                    regex: 'vllm:num_requests_running;(.+)'
+                    target_label: __tmp_ip
+                    action: replace
+                  - regex: 'ip|__tmp_keep'
+                    action: labeldrop
+                  - source_labels: [__tmp_ip]
+                    regex: '(.+)'
+                    target_label: ip
+                    action: replace
+                  - regex: '__tmp_ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['model-vllm-dsv41-d2:9106']
                     labels:
@@ -1521,6 +2017,69 @@ configs:
               - job_name: vllm-model-vllm-dsv41-d3
                 scrape_interval: 15s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: '.*_created|python_gc_.*|python_info|process_(open_fds|max_fds|virtual_memory_bytes|virtual_memory_max_bytes|start_time_seconds)'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:request_time_per_output_token_seconds.*|vllm:estimated_.*_per_gpu_total|.*lora.*'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:(request_prompt_tokens|request_max_num_generation_tokens|request_params_n|request_params_max_tokens|iteration_tokens_total|time_to_first_token_seconds|request_prefill_kv_computed_tokens)_bucket'
+                    action: drop
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:inter_token_latency_seconds_bucket);((0\.025|0\.05|0\.1|0\.2|0\.3|0\.5|2\.5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_queue_time_seconds_bucket);((0\.5|1|2\.5|10|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_time_seconds_bucket);((0\.3|0\.5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:e2e_request_latency_seconds_bucket|vllm:request_decode_time_seconds_bucket|vllm:request_inference_time_seconds_bucket);((1|5|15|60|240)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_generation_tokens_bucket);((10|50|200|1000|5000|20000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:nixl_xfer_time_seconds_bucket);((0\.025|0\.05|0\.1|0\.2|0\.5|1)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:nixl_post_time_seconds_bucket);((0\.01|0\.05|0\.2|0\.5|5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__]
+                    regex: 'vllm:nixl_(bytes_transferred|num_descriptors)_bucket'
+                    action: drop
+                  - source_labels: [__name__, __tmp_keep]
+                    regex: 'vllm:(inter_token_latency_seconds|request_queue_time_seconds|request_prefill_time_seconds|e2e_request_latency_seconds|request_decode_time_seconds|request_inference_time_seconds|request_generation_tokens|nixl_xfer_time_seconds|nixl_post_time_seconds)_bucket;'
+                    action: drop
+                  - source_labels: [__name__, ip]
+                    regex: 'vllm:num_requests_running;(.+)'
+                    target_label: __tmp_ip
+                    action: replace
+                  - regex: 'ip|__tmp_keep'
+                    action: labeldrop
+                  - source_labels: [__tmp_ip]
+                    regex: '(.+)'
+                    target_label: ip
+                    action: replace
+                  - regex: '__tmp_ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['model-vllm-dsv41-d3:9107']
                     labels:
@@ -1544,8 +2103,11 @@ configs:
                       deployment: "deepseek-v4.1-flash-1017-vllm-pd4"
                       config_variant: "vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"
               - job_name: dcgm-dcgm-dsv41
-                scrape_interval: 15s
+                scrape_interval: 30s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - regex: 'ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['dcgm-dsv41:9400']
                     labels:
@@ -1562,9 +2124,51 @@ configs:
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1017-vllm-pd4"
                       config_variant: "vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"
+              - job_name: node-exporter-dsv41
+                scrape_interval: 30s
+                metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: 'node_cpu_seconds_total|node_procs_(running|blocked)|node_load1|node_context_switches_total|node_pressure_(cpu_waiting|memory_waiting|memory_stalled|io_waiting|io_stalled)_seconds_total|node_memory_(MemTotal|MemAvailable|Shmem)_bytes|node_vmstat_(oom_kill|pgmajfault)'
+                    action: keep
+                  - source_labels: [__name__, mode]
+                    regex: 'node_cpu_seconds_total;(idle|nice|irq|guest|guest_nice)'
+                    action: drop
+                  - regex: 'ip'
+                    action: labeldrop
+                static_configs:
+                  - targets: ['node-exporter-dsv41:9100']
+                    labels:
+                      service: "node-exporter"
+                      source: "node-exporter"
+                      container_name: "node-exporter-dsv41"
+                      model: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+                      port: "9100"
+                      env: "${ENV}"
+                      host: "${CVM_HOST}"
+                      host_machine: "${CVM_HOST}"
+                      cvm_name: "${CVM_NAME}"
+                      ip: "${HOST_IP}"
+                      ppcie: "true"
+                      deployment: "deepseek-v4.1-flash-1017-vllm-pd4"
+                      config_variant: "vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"
               - job_name: inference-proxy-proxy-dsv41
                 scrape_interval: 15s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: 'inference_proxy_(input_tokens|request_duration_seconds)(_sum|_count)?'
+                    action: drop
+                  - source_labels: [method]
+                    regex: '(GET|POST|HEAD|OPTIONS|PUT|DELETE|PATCH)'
+                    target_label: __tmp_m
+                    replacement: 'ok'
+                    action: replace
+                  - source_labels: [__name__, __tmp_m]
+                    regex: 'http_requests?_[a-z_]+;'
+                    action: drop
+                  - regex: 'ip|__tmp_m'
+                    action: labeldrop
                 static_configs:
                   - targets: ['proxy-dsv41:8000']
                     labels:
@@ -1584,6 +2188,20 @@ configs:
               - job_name: inference-proxy-proxy-dsv41-abliterated
                 scrape_interval: 15s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: 'inference_proxy_(input_tokens|request_duration_seconds)(_sum|_count)?'
+                    action: drop
+                  - source_labels: [method]
+                    regex: '(GET|POST|HEAD|OPTIONS|PUT|DELETE|PATCH)'
+                    target_label: __tmp_m
+                    replacement: 'ok'
+                    action: replace
+                  - source_labels: [__name__, __tmp_m]
+                    regex: 'http_requests?_[a-z_]+;'
+                    action: drop
+                  - regex: 'ip|__tmp_m'
+                    action: labeldrop
                 static_configs:
                   - targets: ['proxy-dsv41-abliterated:8000']
                     labels:
@@ -1605,8 +2223,10 @@ configs:
                 metrics_path: /metrics
                 metric_relabel_configs:
                   - source_labels: [__name__]
-                    regex: 'pd_router_.*'
+                    regex: 'pd_router_(prefill_inflight|decode_inflight|decode_waiting_first_byte|backends_(up|total)|requests_total|prefill_failures_total|decode_failures_total|decode_first_byte_timeouts_total|client_disconnects_total|decode_requests_total|responses_total|ddirect_rejected_fallback_total|ddirect_fallback_reason_total|reuse_prompt_ids_total|(first_byte_seconds|prefill_leg_seconds|decode_first_byte_seconds|event_loop_lag_seconds)_(bucket|sum|count))|process_cpu_seconds_total'
                     action: keep
+                  - regex: 'ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['pd-router-dsv41:9200']
                     labels:
@@ -1629,11 +2249,42 @@ configs:
           config:
             scrape_configs:
               - job_name: otelcol-app
-                scrape_interval: 30s
+                scrape_interval: 60s
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: 'go_.*|promhttp_.*|.*_created|otelcol_process_runtime_.*'
+                    action: drop
                 static_configs:
                   - targets: ['localhost:8888']
 
       processors:
+        metricstransform/proxy_caller:
+          transforms:
+            - include: ^inference_proxy_(completed_requests|input_tokens)(_total)?$$
+              match_type: regexp
+              action: update
+              operations:
+                - action: aggregate_labels
+                  label_set: [auth_path, ingress_route, tenant_context, request_id_origin, mode, service, source, container_name, model, exported_model, port, env, host, host_machine, cvm_name, ppcie, deployment, config_variant]
+                  aggregation_type: sum
+            - include: ^inference_proxy_requests_without_tenant(_total)?$$
+              match_type: regexp
+              action: update
+              operations:
+                - action: aggregate_labels
+                  label_set: [route, ingress_route, service, source, container_name, model, exported_model, port, env, host, host_machine, cvm_name, ppcie, deployment, config_variant]
+                  aggregation_type: sum
+
+        metricstransform/node_cpu:
+          transforms:
+            - include: ^node_cpu_seconds(_total)?$$
+              match_type: regexp
+              action: update
+              operations:
+                - action: aggregate_labels
+                  label_set: [mode]
+                  aggregation_type: sum
+
         memory_limiter:
           check_interval: 1s
           limit_mib: 512
@@ -1734,7 +2385,7 @@ configs:
             exporters: [otlphttp/gateway]
           metrics/app:
             receivers: [prometheus/apps]
-            processors: [memory_limiter, resource, batch]
+            processors: [memory_limiter, resource, metricstransform/node_cpu, metricstransform/proxy_caller, batch]
             exporters: [otlphttp/gateway]
           metrics/otlp:
             receivers: [otlp]
