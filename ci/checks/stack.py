@@ -668,19 +668,23 @@ def check_dcgm_csv(path, model, services, out):
                                        key=f"{name}:{source}:{line}"))
 
 
+def _argv(value):
+    """Split a compose command or entrypoint into words, including words inside list items such as `sh -c` scripts."""
+    words = []
+    for part in ([value] if isinstance(value, str) else [_s(t) for t in as_list(value)]):
+        try:
+            words += shlex.split(part)
+        except ValueError:
+            words += part.split()
+    return words
+
+
 def check_node_exporter(path, services, out):
     """Only the reviewed collectors run, with the defaults turned off."""
     for name, svc in services.items():
         if not NODE_EXPORTER_IMAGE.match(image_of(svc)):
             continue
-        command = svc.get("command")
-        if isinstance(command, str):
-            try:
-                flags = shlex.split(command)
-            except ValueError:
-                flags = command.split()
-        else:
-            flags = [_s(t) for t in as_list(command)]
+        flags = _argv(svc.get("entrypoint")) + _argv(svc.get("command"))
         if "--collector.disable-defaults" not in flags and "--collector.disable-defaults=true" not in flags:
             out.append(Finding(path, 0, "stack.node-exporter",
                                f"{path}: services.{name} must set --collector.disable-defaults",
@@ -980,4 +984,10 @@ CASES = [
                 dict(NODE_EXPORTER, command="--collector.disable-defaults --collector.cpu --collector.systemd")))),
     _case("node-exporter with its defaults on", "stack.node-exporter",
           _mut((("services", "node-exporter"), dict(NODE_EXPORTER, command=["--collector.cpu"])))),
+    _case("node-exporter entrypoint with an extra collector", "stack.node-exporter",
+          _mut((("services", "node-exporter"),
+                dict(NODE_EXPORTER, entrypoint=["/bin/node_exporter", "--collector.systemd"])))),
+    _case("node-exporter shell entrypoint with an extra collector", "stack.node-exporter",
+          _mut((("services", "node-exporter"),
+                dict(NODE_EXPORTER, entrypoint=["/bin/sh", "-c", "exec /bin/node_exporter --collector.systemd \"$$@\"", "--"])))),
 ]
