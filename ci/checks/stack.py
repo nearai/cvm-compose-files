@@ -7,6 +7,7 @@ markers and `$$` escapes stay as written.
 import copy
 import json
 import re
+import shlex
 
 from privacy import SENTINEL
 from common import SERVICES, Finding, YamlError, parse_yaml, variable_upstreams
@@ -649,7 +650,14 @@ def check_dcgm_csv(path, model, services, out):
         if not DCGM_IMAGE.match(image_of(svc)):
             continue
         for source in config_sources(svc):
-            for n, line in enumerate((config_text(model, source) or "").splitlines(), 1):
+            text = config_text(model, source)
+            if text is None:
+                out.append(Finding(path, 0, "stack.dcgm-csv",
+                                   f"{path}: services.{name} config {source} has no inline content, "
+                                   "so its counter list cannot be checked",
+                                   key=f"{name}:{source}:no-content"))
+                continue
+            for n, line in enumerate(text.splitlines(), 1):
                 if not line.strip() or line.lstrip().startswith("#"):
                     continue
                 fields = line.split(",")
@@ -665,16 +673,23 @@ def check_node_exporter(path, services, out):
     for name, svc in services.items():
         if not NODE_EXPORTER_IMAGE.match(image_of(svc)):
             continue
-        flags = [_s(t) for t in as_list(svc.get("command"))]
-        if "--collector.disable-defaults" not in flags:
+        command = svc.get("command")
+        if isinstance(command, str):
+            try:
+                flags = shlex.split(command)
+            except ValueError:
+                flags = command.split()
+        else:
+            flags = [_s(t) for t in as_list(command)]
+        if "--collector.disable-defaults" not in flags and "--collector.disable-defaults=true" not in flags:
             out.append(Finding(path, 0, "stack.node-exporter",
                                f"{path}: services.{name} must set --collector.disable-defaults",
                                key=f"{name}:defaults"))
         for flag in flags:
-            m = re.match(r"--collector\.([a-z0-9_-]+)", flag)
+            m = re.match(r"--collector\.([a-z0-9_-]+)(=.*)?$", flag)
             if m and m.group(1) != "disable-defaults" and m.group(1) not in NODE_EXPORTER_COLLECTORS:
                 out.append(Finding(path, 0, "stack.node-exporter",
-                                   f"{path}: services.{name} enables a collector outside the reviewed list",
+                                   f"{path}: services.{name} enables collector {m.group(1)} outside the reviewed list",
                                    key=f"{name}:{m.group(1)}"))
 
 
@@ -934,6 +949,15 @@ CASES = [
     _case("DCGM csv help text with a comma", "stack.dcgm-csv",
           _mut((("configs", "dcgm_csv"), {"content": "DCGM_FI_DEV_GPU_TEMP, gauge, GPU temperature, in C.\n"}),
                (("services", "dcgm"), DCGM))),
+    _case("DCGM csv with comment and blank lines", None,
+          _mut((("configs", "dcgm_csv"), {"content": "# counters\n\nDCGM_FI_DEV_GPU_TEMP, gauge, GPU temperature.\n"}),
+               (("services", "dcgm"), DCGM))),
+    _case("DCGM csv line with too few fields", "stack.dcgm-csv",
+          _mut((("configs", "dcgm_csv"), {"content": "DCGM_FI_DEV_GPU_TEMP, gauge\n"}),
+               (("services", "dcgm"), DCGM))),
+    _case("DCGM config from a file", "stack.dcgm-csv",
+          _mut((("configs", "dcgm_csv"), {"file": "./dcgm.csv"}),
+               (("services", "dcgm"), DCGM))),
     _case("DCGM csv line without a field name", "stack.dcgm-csv",
           _mut((("configs", "dcgm_csv"), {"content": "GPU_TEMP, gauge, GPU temperature.\n"}),
                (("services", "dcgm"), DCGM))),
@@ -942,6 +966,18 @@ CASES = [
     _case("node-exporter with another collector", "stack.node-exporter",
           _mut((("services", "node-exporter"), dict(NODE_EXPORTER, command=NODE_EXPORTER["command"]
                                                     + ["--collector.systemd"])))),
+    _case("node-exporter with defaults disabled by value", None,
+          _mut((("services", "node-exporter"),
+                dict(NODE_EXPORTER, command=["--collector.disable-defaults=true"] + NODE_EXPORTER["command"][1:])))),
+    _case("node-exporter with defaults disabled set to false", "stack.node-exporter",
+          _mut((("services", "node-exporter"),
+                dict(NODE_EXPORTER, command=["--collector.disable-defaults=false"] + NODE_EXPORTER["command"][1:])))),
+    _case("node-exporter with a collector turned off", None,
+          _mut((("services", "node-exporter"), dict(NODE_EXPORTER, command=NODE_EXPORTER["command"]
+                                                    + ["--no-collector.hwmon"])))),
+    _case("node-exporter string command with an extra collector", "stack.node-exporter",
+          _mut((("services", "node-exporter"),
+                dict(NODE_EXPORTER, command="--collector.disable-defaults --collector.cpu --collector.systemd")))),
     _case("node-exporter with its defaults on", "stack.node-exporter",
           _mut((("services", "node-exporter"), dict(NODE_EXPORTER, command=["--collector.cpu"])))),
 ]
