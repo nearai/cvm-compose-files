@@ -9,7 +9,7 @@ import json
 import re
 
 from privacy import SENTINEL
-from common import SERVICES, Finding, YamlError, parse_yaml
+from common import SERVICES, Finding, YamlError, parse_yaml, variable_upstreams
 
 RULES = [
     "stack.engine-network", "stack.engine-member", "stack.engine-backend", "stack.engine-pending",
@@ -314,7 +314,8 @@ def is_model_name(name):
 def proxy_upstreams(model, svc):
     out = []
     for source in config_sources(svc):
-        out += re.findall(r"proxy_pass\s+http://([A-Za-z0-9_.-]+)(?::\d+)?", config_text(model, source) or "")
+        text = config_text(model, source) or ""
+        out += re.findall(r"proxy_pass\s+http://([A-Za-z0-9_.-]+)(?::\d+)?", text) + variable_upstreams(text)
     return list(dict.fromkeys(out))
 
 
@@ -418,12 +419,20 @@ def tag_map(tags):
     return out
 
 
+# A plain `listen <port>;` and the proxy it forwards to: `proxy_pass <url>;`, or `set $v <url>;` followed
+# by `proxy_pass $v;` for an upstream resolved per request.
+PUBLIC_PORT = re.compile(
+    r"listen\s+(?P<port>\d+);(?:(?!listen\s+\d+;).)*?(?:"
+    r"proxy_pass\s+http://(?P<static>[^:;]+):8000;"
+    r"|set\s+(?P<var>\$\$?\w+)\s+http://(?P<dynamic>[^:;]+):8000;(?:(?!listen\s+\d+;).)*?proxy_pass\s+(?P=var);)",
+    re.S)
+
+
 def public_ports_by_proxy(model):
     content = config_text(model, "nginx_conf") or ""
     out = {}
-    for port, svc in re.findall(r"listen\s+(\d+);(?:(?!listen\s+\d+;).)*?proxy_pass\s+http:\/\/([^:;]+):8000;",
-                                content, re.S):
-        out.setdefault(svc, port)
+    for m in PUBLIC_PORT.finditer(content):
+        out.setdefault(m["static"] or m["dynamic"], m["port"])
     return out
 
 
@@ -760,6 +769,9 @@ def _case(name, rule, model, files=FILES):
 
 
 OTEL_CFG = SCRAPE_CFG
+NGINX = {"image": "nginx@sha256:" + "0" * 64, "networks": ["default"], "configs": [{"source": "nginx_conf"}]}
+PER_REQUEST_CONF = ("server {\n  listen 9000;\n  location / {\n    set $$u http://proxy-x:8000;\n"
+                    "    proxy_pass $$u;\n  }\n}\n")
 PENDING = dict(FILES, **{SERVICES: json.dumps({"isolated_files": [P], "services": [
     {"file": P, "service": "e", "isolation": "pending"}]})})
 PENDING_GONE = dict(FILES, **{SERVICES: json.dumps({"isolated_files": [P], "services": [
@@ -854,6 +866,16 @@ CASES = [
                 OTEL_CFG.replace("num_consumers: 1", "num_consumers: 2")))),
     _case("log label is not JSON", "stack.otel-logs",
           _mut((("services", "e", "labels", "com.datadoghq.ad.logs"), "[not json"))),
+    _case("nginx does not depend on a per-request upstream", "stack.proxy-depends",
+          _mut((("configs", "nginx_conf"), {"content": PER_REQUEST_CONF}), (("services", "nginx"), NGINX),
+               (("configs", "otelcol_app_config", "content"), SCRAPE_CFG.replace('port: "8000"', 'port: "9000"')))),
+    _case("nginx depends on its per-request upstream", None,
+          _mut((("configs", "nginx_conf"), {"content": PER_REQUEST_CONF}),
+               (("services", "nginx"), dict(NGINX, depends_on={"proxy-x": {"condition": "service_started"}})),
+               (("configs", "otelcol_app_config", "content"), SCRAPE_CFG.replace('port: "8000"', 'port: "9000"')))),
+    _case("scrape port differs from a per-request public port", "stack.otel-scrape",
+          _mut((("configs", "nginx_conf"), {"content": PER_REQUEST_CONF}),
+               (("services", "nginx"), dict(NGINX, depends_on={"proxy-x": {"condition": "service_started"}})))),
     _case("scrape label differs from the target", "stack.otel-scrape",
           _mut((("configs", "otelcol_app_config", "content"),
                 OTEL_CFG.replace('host: "h"', 'host: "other"')))),
