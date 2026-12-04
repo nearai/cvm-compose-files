@@ -88,7 +88,6 @@ file-name grammar in `.claude/rules/prod.md`. `privacy`: `flag set` (explicit no
 | `prod/qwen3.8-27b-sglang-tp1.yaml` | Qwen/Qwen3.8-27B | Qwen/Qwen3.8-27B-FP8@017b9c7af6b5 | [docker/sglang-v0.5.23-secure-r2@9fd36fd](https://github.com/nearai/cvm-compose-files/tree/9fd36fd3900655f0bbf411e6f3f08b4c2d037ab0/docker/sglang-v0.5.23-secure-r2) | tp1 | flag set | candidate |
 | `prod/rotate-compose-manager-token.yaml` (legacy name) | - | - | - | - | n.a. | live |
 | `prod/sage-pull.yaml` (legacy name) | - | - | - | - | n.a. | live |
-| `prod/util-empty-volume.yaml` | - | - | - | - | n.a. | standby |
 <!-- status:end -->
 
 `live` runs in production. `candidate` is being rolled out, at most one per serving group. `standby` is kept
