@@ -2193,14 +2193,17 @@ configs:
       client_max_body_size 100m;
       client_body_buffer_size 1m;
 
-      # The TLS and stub upstreams resolve per request (proxy_pass with a
-      # variable), so a recreated proxy container is reached without a reload.
+      # Every upstream resolves per request (proxy_pass with a variable), so a
+      # recreated proxy container is reached without a reload.
       resolver 127.0.0.11 valid=5s ipv6=off;
 
-      # :8000 - base tier. A literal upstream, the form CI maps public ports from.
+      # :8000 - base tier.
       server {
         listen 8000;
-        location / { proxy_pass http://proxy-glm53:8000; }
+        location / {
+          set $$proxy_glm53 http://proxy-glm53:8000;
+          proxy_pass $$proxy_glm53;
+        }
       }
       # Discovery-only stub: model-proxy reads the synthetic model id here and
       # routes long-tier traffic to :8444. Both answers follow the long proxy's
