@@ -89,6 +89,7 @@ file-name grammar in `.claude/rules/prod.md`. `privacy`: `flag set` (explicit no
 | `prod/rotate-compose-manager-token.yaml` (legacy name) | - | - | - | - | n.a. | live |
 | `prod/sage-pull.yaml` (legacy name) | - | - | - | - | n.a. | live |
 | `prod/util-empty-volume.yaml` | - | - | - | - | n.a. | standby |
+| `prod/util-renew-certificate.yaml` | - | - | - | - | n.a. | standby |
 <!-- status:end -->
 
 `live` runs in production. `candidate` is being rolled out, at most one per serving group. `standby` is kept
