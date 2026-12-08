@@ -208,9 +208,11 @@ file and the matched value. Counts per rule:
 |---|---|---|
 | `layout.ext`, `layout.size` | 1 each | the adapter weights file in `adapters/` |
 | `pins.digest` | 13 | image references pinned by tag, or defined inline |
+| `pins.hf-revision`, `pins.remote-code` | 1 each | weights read from a dm-verity volume, with no downloader |
 | `pins.raw-key` | 4 | images defined inline in a deployable |
-| `privacy.secret` | 11 | secret variables without a required-value check |
-| `public.domain` | 11 | domain names outside the public allowlist |
+| `privacy.secret` | 12 | secret variables without a required-value check |
+| `public.domain` | 12 | domain names outside the public allowlist |
+| `public.repo` | 3 | served model ids that start with the organisation name |
 | `public.host` | 7 | host names in config values, labels or service names |
 | `stack.engine-backend` | 2 | a proxy backend list set at deploy time |
 | `status.key-set` | 2 | candidates whose services differ from their live files |
