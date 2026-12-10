@@ -130,7 +130,7 @@ diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/mo
 diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py
 --- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py
 +++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py
-@@ -94,6 +94,991 @@
+@@ -94,6 +94,1007 @@
  SHARED = "65-1024:front"
  BESIDE_GRID = 144
  _WIDE_TAIL_OVERLAP_UP = __import__("os").environ.get("VLLM_KIMI_K3_WIDE_TAIL_OVERLAP_UP", "0") == "1"  # KIMI_OPT_22_WIDE_TAIL_OVERLAP_UP_FLAG
@@ -754,6 +754,10 @@ diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py b
 +        from ... import symm as _symm
 +
 +        assert tp == 8 and cap > 0
++        if not _symm.unicast_spec_enabled():
++            raise RuntimeError(
++                "WideMoE unicast collective requires VLLM_KIMI_K3_SPEC_UNICAST=1"
++            )
 +        self.device, self.rank, self.cap = device, rank, cap
 +        self.max_owned = (cap + 7) // 8
 +        self.rs_buf, _, _ = _symm.alloc_multicast_buffer(
@@ -770,7 +774,11 @@ diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py b
 +            group,
 +            "WideMoE hidden AR AG",
 +        )
-+        st = _symm._UNICAST_SLAB_STATE
++        st = getattr(_symm, "_UNICAST_SLAB_STATE", None)
++        if st is None:
++            raise RuntimeError(
++                "WideMoE unicast collective requires an initialized unicast symmetric slab"
++            )
 +        slab_ptrs = [int(p) for p in st["handle"].buffer_ptrs]
 +        base = st["base"]
 +        rs_off = int(self.rs_buf.data_ptr()) - base
@@ -1056,6 +1064,10 @@ diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py b
 +        from ... import symm as _symm
 +
 +        assert tp == 8 and cap > 0
++        if not _symm.unicast_spec_enabled():
++            raise RuntimeError(
++                "WideMoE unicast collective requires VLLM_KIMI_K3_SPEC_UNICAST=1"
++            )
 +        self.device, self.rank, self.cap = device, rank, cap
 +        self.max_owned = (cap + 7) // 8
 +        self.rs_buf, _, _ = _symm.alloc_multicast_buffer(
@@ -1072,7 +1084,11 @@ diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py b
 +            group,
 +            "WideMoE latent AR AG",
 +        )
-+        st = _symm._UNICAST_SLAB_STATE
++        st = getattr(_symm, "_UNICAST_SLAB_STATE", None)
++        if st is None:
++            raise RuntimeError(
++                "WideMoE unicast collective requires an initialized unicast symmetric slab"
++            )
 +        slab_ptrs = [int(p) for p in st["handle"].buffer_ptrs]
 +        base = st["base"]
 +        rs_off = int(self.rs_buf.data_ptr()) - base
@@ -1122,21 +1138,26 @@ diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py b
  # Spec-engine front per batch: "sharded" (one GEMM over this rank's router rows and
  # latent down shard, ``WidePublish`` multicasts them into every rank's mailbox, then
  # ``WideRouteSharded``), "listed" (replicated router and latent down GEMMs, then
-@@ -339,6 +1324,38 @@
+@@ -339,6 +1340,43 @@
          group = get_tp_group()
          owner = group.device_group, self.device, tp, group.rank_in_group
          self.mailbox = OprojMailbox(*owner, (1, max(cap, 1), 3584 + 2 * 896))
++        from ... import symm as _symm_wide
++        _has_unicast_slab = (
++            _symm_wide.unicast_spec_enabled()
++            and getattr(_symm_wide, "_UNICAST_SLAB_STATE", None) is not None
++        )
 +        # KIMI_OPT_28_WIDE_SCRATCH_LATENT_AR: optional 2-parity UnicastSlab Two-Shot AR+RMSNorm for [B, 3584]
 +        self.latent_arnorm = (
 +            _WideLatentArNorm(*owner, self.batches, cap)
-+            if _WIDE_LATENT_ARNORM and tp == 8 and cap > 0
++            if _WIDE_LATENT_ARNORM and _has_unicast_slab and tp == 8 and cap > 0
 +            else None
 +        )
 +        self._moe_layer_counter = 0
 +        # KIMI_OPT_29_WIDE_SCRATCH_HIDDEN_AR: optional 2-parity UnicastSlab Two-Shot AR for [B, 7168]
 +        self.hidden_ar = (
 +            _WideHiddenAr(*owner, self.batches, cap)
-+            if _WIDE_HIDDEN_AR and tp == 8 and cap > 0
++            if _WIDE_HIDDEN_AR and _has_unicast_slab and tp == 8 and cap > 0
 +            else None
 +        )
 +        # KIMI_OPT_33_PUBLISH_GLOBAL_HIDDEN_AR: allow Qwen3DSpark to reuse _WideHiddenAr (0 extra VRAM)
@@ -1161,7 +1182,7 @@ diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py b
          empty = lambda s, t=torch.bfloat16: torch.empty(s, dtype=t, device=self.device)
          self.ids, self.weights = empty((cap, 16), torch.int32), empty((cap, 16))
          # KIMI_OPT_12_WIDE_ID_MAP: pre-allocated route_major identity map [cap, 16] int32 for fused unicast tail (32 KB)
-@@ -378,6 +1395,9 @@
+@@ -378,6 +1416,9 @@
          """``packed``: this rank's [router rows; latent down shard] (``providers.
          pack_front``, shared with the narrow front), else packed here."""
          self.module, self.experts, self.state = module, experts, state
@@ -1171,7 +1192,7 @@ diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py b
          h = module.shared_experts.gate_up_proj.weight.shape[0] // 2
          tp, rank = (
              get_tensor_model_parallel_world_size(),
-@@ -427,6 +1447,24 @@
+@@ -427,6 +1468,24 @@
              name = names[b]
              ids, weights = state.ids[:b], state.weights[:b]
              if name == "trtllm":
@@ -1196,7 +1217,7 @@ diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py b
                  self.plans[b] = (name,)
                  continue
              expanded = state.rows(b)
-@@ -513,6 +1551,33 @@
+@@ -513,6 +1572,33 @@
                  down_done.record(state.front)
              main.wait_event(down_done)
              return self.tail(state.latent[:b], shared)
@@ -1230,7 +1251,7 @@ diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py b
          with torch.cuda.stream(state.front):
              state.front.wait_event(fork)
              latent = module.routed_expert_down_proj(x)[0]
-@@ -578,13 +1643,40 @@
+@@ -578,13 +1664,40 @@
          """Latent all-reduce + RMSNorm, this rank's up-projection columns added into
          the shared expert's partial, then the all-reduce of the hidden rows."""
          module, main = self.module, torch.cuda.current_stream(self.state.device)

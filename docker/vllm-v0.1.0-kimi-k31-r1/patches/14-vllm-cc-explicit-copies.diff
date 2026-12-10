@@ -143,7 +143,7 @@ diff --git a/vllm/utils/platform_utils.py b/vllm/utils/platform_utils.py
 diff --git a/vllm/v1/conf_compute_utils.py b/vllm/v1/conf_compute_utils.py
 --- a/vllm/v1/conf_compute_utils.py
 +++ b/vllm/v1/conf_compute_utils.py
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,411 @@
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Keep non-blocking host<->device copies non-blocking under NVIDIA CC.
 +
@@ -166,14 +166,10 @@ diff --git a/vllm/v1/conf_compute_utils.py b/vllm/v1/conf_compute_utils.py
 +  is only awaited through the patched torch.cuda / torch.Event methods. D2H on
 +  any other stream keeps the original, host-blocking copy, since e.g. a
 +  `torch.accelerator.current_stream().synchronize()` can't be patched.
-+  A registered stream is only ever ordered after a producer stream by
-+  `wait_stream()` and then carries D2H copies, so the events that mark its
-+  position (the copies' readiness, and events recorded on it such as the
-+  caller's copy event) are recorded on that producer stream instead. Under CC
-+  an event recorded on an otherwise idle stream behind a cross-stream wait was
-+  observed to fire only once the compute stream's *next* graph had finished,
-+  which delayed every sampled token by a full step; an event recorded on the
-+  producer stream fires on time.
++  A registered stream is ordered after a producer stream by `wait_stream()`
++  and carries only D2H copies, so events marking its position (copy readiness
++  and caller copy events) are recorded on that producer stream directly so
++  they fire as soon as the producer completes.
 +
 +Copies made while torch.compile is tracing or a CUDA graph is being captured
 +are left alone, as are H2D copies into an existing tensor that would need a
@@ -358,13 +354,31 @@ diff --git a/vllm/v1/conf_compute_utils.py b/vllm/v1/conf_compute_utils.py
 +
 +def _pending_snapshot() -> list[Future]:
 +    with _pending_lock:
-+        _pending[:] = [f for f in _pending if not f.done()]
++        # Retain unfinished futures and completed futures with an exception
++        # so the next synchronization point propagates worker errors.
++        _pending[:] = [
++            f for f in _pending if not f.done() or f.cancelled() or f.exception() is not None
++        ]
 +        return list(_pending)
 +
 +
++def _await_futures(pending) -> None:
++    try:
++        for f in pending:
++            f.result()
++    finally:
++        failed = {
++            id(f)
++            for f in pending
++            if f.done() and (f.cancelled() or f.exception() is not None)
++        }
++        if failed:
++            with _pending_lock:
++                _pending[:] = [f for f in _pending if id(f) not in failed]
++
++
 +def _wait_pending() -> None:
-+    for f in _pending_snapshot():
-+        f.result()
++    _await_futures(_pending_snapshot())
 +
 +
 +def _copy_(self: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
@@ -444,8 +458,7 @@ diff --git a/vllm/v1/conf_compute_utils.py b/vllm/v1/conf_compute_utils.py
 +        return orig_record(self, stream)
 +
 +    def synchronize(self):
-+        for f in getattr(self, "_cc_pending", ()):
-+            f.result()
++        _await_futures(getattr(self, "_cc_pending", ()))
 +        return orig_synchronize(self)
 +
 +    def query(self):
