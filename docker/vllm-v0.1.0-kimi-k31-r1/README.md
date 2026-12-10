@@ -21,11 +21,20 @@ pull requests.
 | 11-mm-uuid-length-cap | caps multimodal `uuid` values at 128 characters, including direct `multi_modal_uuids` and client-supplied feature hashes | #57221 |
 | 12-media-fetch-public-ips-only | engine-side media fetches resolve to public unicast IPs only, pin the resolved IP, re-check after redirects, ignore proxy environment variables, and cap the per-IP pool cache at 64 entries | #57825 |
 | 13-media-client-no-cookies | shared media HTTP clients keep no cookies | #56588 |
+| 14-vllm-cc-explicit-copies | detects confidential compute and uses explicit host-to-device copies instead of UVA buffers | #59981 |
+| 15-kimi-kda-spec-metadata | slices KDA decode rows to speculative decode counts in `kda_metadata.py` | #67808 |
+| 16-custom-allgather-small | adds opt-in small-payload all-gather switch (`VLLM_CUSTOM_ALL_GATHER_SMALL`) | #59730 |
+| 17-kimi-latent-moe-tail-unicast | adds opt-in unicast NVLink exchange path for `latent_moe_tail` (`VLLM_KIMI_K3_TAIL_UNICAST`) | NEAR |
+| 18-kimi-specialized-decode-pruned-and-unicast | enables `latency_specialized` for pruned checkpoints (`num_experts_per_layer <= 896`) and BF16 KDA state, clamps persistent expert grids to device SM count, shares one compiled expert kernel across expert counts, adds unicast NVLink collectives, column-parallel DSpark projection, wide listed routing, and tail tile knobs | NEAR |
+| 19-kimi-specialized-decode-comm-and-kda | adds opt-in FlashInfer/TRT-LLM all-reduce and MoE bucket selection knobs, native BF16 KDA CuTe-DSL kernels, DSpark Markov/GEMM paths, DSA partial reduction and overlap tuning, and collective CTA geometry knobs | NEAR |
+| 20-kimi-specialized-decode-kernels-and-overlap | adds opt-in specialized decode kernel schedules for KDA verify/commit, DSA absorb/indexer/top-k exchange, O-projection and MoE tail collectives, DSpark fused QK-RMSNorm+RoPE, and wide tail up-projection overlap | NEAR |
+| 21-kimi-specialized-decode-memory-hardening | enforces release-ordered P2P sentinel rearm in DCP/tail/sparse/drafter collectives, 4-byte atomic writes in small-batch front, MXFP8 exponent handling for non-finite and subnormal blocks, explicit `-inf` router padding, and unicast buffer key normalization | NEAR |
+| 22-kimi-specialized-decode-wide-and-dspark-ar | adds opt-in DSpark fused AR+norm and unicast AR, wide latent AR+norm, single-wave wide hidden AR with fused up-projection add, and TRT-LLM sharded front push/gather | NEAR |
 
 ## Environment variables
 
-All confidential-computing and Kimi serving switches are opt-in; with none set, the engine keeps
-its upstream behavior on these paths:
+All confidential-computing, specialized-decode, and Kimi serving switches are opt-in; with none
+set, the engine keeps its upstream behavior on these paths. Core switches:
 
 | variable | default | meaning |
 |---|---|---|
@@ -56,8 +65,8 @@ The image also symlinks any headers present under
 `/usr/local/lib/python3.12/dist-packages/nvidia/cu13/include` and absent from
 `/usr/local/cuda/include` so FlashInfer JIT compilation finds them without a wrapper script.
 
-OS: openssl/libssl3t64 3.0.13-0ubuntu3.16, libc6/libc-bin/libc6-dev/libc-dev-bin 2.39-0ubuntu8.12
-and linux-libc-dev 6.8.0-151.151, pinned by exact version; the `nearai.os.packages` label lists
+OS: openssl/libssl3t64 3.0.13-0ubuntu3.18, libc6/libc-bin/libc6-dev/libc-dev-bin 2.39-0ubuntu8.13
+and linux-libc-dev 6.8.0-155.155, pinned by exact version; the `nearai.os.packages` label lists
 all of them. The image needs no Python package upgrades.
 
 `apply-patches.py` refuses any vLLM other than `0.1.dev24216+g266e88c05` and any FlashInfer other
