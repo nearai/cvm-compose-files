@@ -3,7 +3,7 @@ FROM vllm/vllm-openai@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa58
 ARG BUILD_SOURCE_REVISION
 
 LABEL org.opencontainers.image.title="vLLM prefill/decode sidecar router"
-LABEL org.opencontainers.image.description="Single-file router for one vLLM NixlConnector prefill/decode pair, with opt-in decode-direct follow-ups, first turns and overflow, on the stock vLLM v0.34.0 runtime"
+LABEL org.opencontainers.image.description="Single-file router for one vLLM NixlConnector prefill/decode pair, with opt-in decode-direct follow-ups, first turns, overflow and prompt id reuse, on the stock vLLM v0.34.0 runtime"
 LABEL org.opencontainers.image.vendor="NEAR AI"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 LABEL org.opencontainers.image.source="https://github.com/nearai/cvm-compose-files"
@@ -28,7 +28,7 @@ RUN test -n "$BUILD_SOURCE_REVISION" \
     && python3 -c "import fastapi, aiohttp, uvicorn" \
     && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin pdrouter
 
-# Pin the system packages to the same versions as the other vLLM images built from this repository.
+# Pin the system packages by exact version.
 RUN pkgs="openssl=3.0.13-0ubuntu3.18 libssl3t64=3.0.13-0ubuntu3.18 libc6=2.39-0ubuntu8.13 libc-bin=2.39-0ubuntu8.13 libc6-dev=2.39-0ubuntu8.13 libc-dev-bin=2.39-0ubuntu8.13 linux-libc-dev=6.8.0-155.155" \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
