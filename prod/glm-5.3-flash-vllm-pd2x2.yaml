@@ -17,7 +17,7 @@ x-nvidia: &nvidia
       hard: 65535
 
 x-vllm-proxy-common: &vllm-proxy-common
-  image: nearaidev/vllm-proxy-rs@sha256:ed8537214f2c5cc5e3fba237c480162af9c298ee60a9b3cbdb68ba2c346d7bb4
+  image: nearaidev/vllm-proxy-rs@sha256:9d2128e9c275ec6d672be49c8f2505aa9eaa4085840c9feacc0fff4f45c522ec
   user: root
   privileged: true
   <<: *nvidia
@@ -34,7 +34,7 @@ x-glm53-engine-common: &glm53-engine-common
   init: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  image: docker.io/nearaidev/vllm@sha256:50d68ba008bc45ee43a76f8d066554c875f67e0a4d229d4b77d24da5e13f9d19
+  image: docker.io/nearaidev/vllm@sha256:b8854fb1c5a9743267b074a1b2375b0478d4e4234c86ffc0271dcaf621f70280
   restart: unless-stopped
   stop_grace_period: 10m
   logging: *logging-conf
@@ -192,7 +192,6 @@ services:
 
   model-vllm-glm53-a-prefill0:
     <<: *glm53-engine-common
-    image: docker.io/nearaidev/vllm@sha256:b8854fb1c5a9743267b074a1b2375b0478d4e4234c86ffc0271dcaf621f70280
     # One /dev/shm per pair, shared by its two engines through the leader IPC namespace.
     shm_size: 64g
     volumes:
@@ -279,7 +278,7 @@ services:
       --tool-call-parser glm47
       --enable-auto-tool-choice
       --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
-      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","prefill_cudagraph_capture_token_sizes":[64,128,192,256,384,512,640,768,896,1024]}'
       --moe-backend humming
       --attention-backend FLASHMLA_SPARSE
       --kv-cache-dtype auto
@@ -293,7 +292,7 @@ services:
       --host 0.0.0.0
       --port 9100
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:prefill","gpu:0,1","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:prefill","gpu:0,1","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-pgraph1024"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -311,11 +310,10 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+      nearai.otel.config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-pgraph1024"
 
   model-vllm-glm53-a-decode0:
     <<: *glm53-engine-common
-    image: docker.io/nearaidev/vllm@sha256:b8854fb1c5a9743267b074a1b2375b0478d4e4234c86ffc0271dcaf621f70280
     volumes:
       - huggingface_cache:/root/.cache/huggingface:ro
       - glm53_kernel_cache_a:/root/.cache/vllm
@@ -446,9 +444,7 @@ services:
       engine-glm53-b:
         aliases:
           - model-vllm-glm53-b-prefill0
-          - model-vllm-glm53-b-prefill1
           - model-vllm-glm53-b-decode0
-          - model-vllm-glm53-b-decode1
     restart: unless-stopped
     logging: *logging-conf
     labels:
@@ -456,7 +452,7 @@ services:
 
   model-vllm-glm53-b-prefill0:
     <<: *glm53-engine-common
-    # One /dev/shm per pair, shared by its four engines through the leader IPC namespace.
+    # One /dev/shm per pair, shared by its two engines through the leader IPC namespace.
     shm_size: 64g
     volumes:
       - huggingface_cache:/root/.cache/huggingface:ro
@@ -469,7 +465,7 @@ services:
             - driver: nvidia
               device_ids: ["4","5","6","7"]
               capabilities: [gpu]
-    # Pair leader, no host namespaces: the pair's four engines share this pair-private ipc/pid namespace for
+    # Pair leader, no host namespaces: the pair's two engines share this pair-private ipc/pid namespace for
     # CUDA IPC and NCCL; the other pair, proxy and host daemons stay invisible. The pair restarts as a unit.
     ipc: shareable
     container_name: model-vllm-glm53-b-prefill0
@@ -478,7 +474,7 @@ services:
       model-downloader:
         condition: service_completed_successfully
     environment:
-      - CUDA_VISIBLE_DEVICES=0
+      - CUDA_VISIBLE_DEVICES=0,1
       - HF_HUB_OFFLINE=1
       - PYTHONUNBUFFERED=1
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
@@ -514,26 +510,21 @@ services:
       - VLLM_ADMIT_RETRY_AFTER_SHORT_S=1
       - VLLM_ADMIT_RETRY_AFTER_LONG_S=10
       # Prompt and stable-prefix Mamba/KDA checkpoints and Mamba-aware eviction (image patches 31-33);
-      # 154827 is the chat template's first user-turn role token. Set on every engine.
+      # 154827 is the chat template's first user-turn role token. Set on both engines.
       - VLLM_NEAR_ONEPASS_CKPT=1
       - VLLM_NEAR_PREFIX_CKPT=1
       - VLLM_NEAR_PREFIX_CKPT_MARKER_IDS=154827
       - VLLM_NEAR_MAMBA_AWARE_EVICT=1
-      # Host KV tier: one pinned cudaHostAlloc pool of cpu_bytes_to_use per rank (needs the
+      # Host KV tier: cpu_bytes_to_use is split across the TP workers, one pinned cudaHostAlloc pool each (needs the
       # unlimited memlock ulimit above).
       - VLLM_NEAR_CPU_OFFLOAD_HOSTALLOC=1
-      - VLLM_DP_MASTER_PORT=29720
       - VLLM_NIXL_SIDE_CHANNEL_PORT=5800
     command: >
       /root/.cache/huggingface/hub/models--graphistry--GLM-5.3-Flash-W4AFP8/snapshots/99f1fa70408c52b007d4fd69e02e5a522422e755
       --served-model-name z-ai/glm-5.3-flash
       --trust-remote-code
-      --tensor-parallel-size 1
-      --data-parallel-size 2
-      --data-parallel-rank 0
+      --tensor-parallel-size 2
       --enable-expert-parallel
-      --data-parallel-address 127.0.0.1
-      --data-parallel-rpc-port 13465
       --max-model-len 1048576
       --max-num-batched-tokens 8192
       --max-num-seqs 128
@@ -556,12 +547,12 @@ services:
       --enable-prefix-caching
       --prefix-match-unit 64
       --limit-mm-per-prompt '{"image": 4}'
-      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_connector_extra_config":{"kv_lease_duration":30,"enable_prog_thread":false}},{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":214748364800,"lazy_offload":false}}]}}'
+      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_connector_extra_config":{"kv_lease_duration":30,"enable_prog_thread":false}},{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":429496729600,"lazy_offload":false}}]}}'
       --no-enable-log-requests
       --host 0.0.0.0
       --port 9120
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:b","pd_role:prefill","dp_rank:0","gpu:4","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:b","pd_role:prefill","gpu:4,5","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -579,134 +570,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
-
-  model-vllm-glm53-b-prefill1:
-    <<: *glm53-engine-common
-    volumes:
-      - huggingface_cache:/root/.cache/huggingface:ro
-      - glm53_kernel_cache_b:/root/.cache/vllm
-      - humming_cache_b:/root/.cache/humming
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["4","5","6","7"]
-              capabilities: [gpu]
-    # Shares the pair leader's ipc and pid namespaces (CUDA IPC for KV transfer); not the host's.
-    ipc: "service:model-vllm-glm53-b-prefill0"
-    pid: "service:model-vllm-glm53-b-prefill0"
-    container_name: model-vllm-glm53-b-prefill1
-    network_mode: "service:sidecar-glm53-netns-b"
-    depends_on:
-      model-downloader:
-        condition: service_completed_successfully
-      model-vllm-glm53-b-prefill0:
-        condition: service_started
-    environment:
-      - CUDA_VISIBLE_DEVICES=1
-      - HF_HUB_OFFLINE=1
-      - PYTHONUNBUFFERED=1
-      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
-      - NCCL_DEBUG=WARN
-      # Never set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True here: VMM allocations stop UCX from
-      # using cuda_ipc for the KV handoff.
-      - VLLM_NEAR_DISABLE_UVA=1
-      - VLLM_USE_V2_MODEL_RUNNER=1
-      - VLLM_CONFIDENTIAL_COMPUTE=1
-      - VLLM_NEAR_KDA_FP8=1
-      - VLLM_NEAR_KDA_SLICE=1
-      - CUDA_DEVICE_ORDER=PCI_BUS_ID
-      - OMP_NUM_THREADS=4
-      - HUMMING_COMPILER=nvcc
-      - HUMMING_CACHE_DIR=/root/.cache/humming/b-prefill1
-      - HUMMING_MAX_PARALLEL_BUILD_WORKERS=8
-      - VLLM_ENGINE_READY_TIMEOUT_S=1800
-      - VLLM_SSM_CONV_STATE_LAYOUT=DS
-      - VLLM_TRUST_REMOTE_PREFILL_CACHED_TOKENS=1
-      # KV moves over UCX cuda_ipc (zero-copy); protocol info at boot logs the selected transport.
-      # tcp carries only UCX wireup (NIXL's peer error handling needs it); KV data uses cuda_ipc.
-      - UCX_TLS=cuda_ipc,cuda_copy,tcp
-      # NIXL notifications by copy: zero-copy pins host buffers (cuMemHostRegister), unsupported in CC.
-      # KV reads stay cuda_ipc zero-copy.
-      - UCX_ZCOPY_THRESH=inf
-      - UCX_LOG_LEVEL=info
-      - UCX_PROTO_INFO=y
-      - VLLM_ADMIT_ROLE=prefill
-      - VLLM_ADMIT_LONG_CUTOFF_TOKENS=32768
-      - VLLM_ADMIT_SHORT_MAX_TOKENS=81920
-      - VLLM_ADMIT_LONG_MAX_INFLIGHT=1
-      - VLLM_ADMIT_LONG_YIELD_SHORT_TOKENS=20480
-      - VLLM_ADMIT_RETRY_AFTER_SHORT_S=1
-      - VLLM_ADMIT_RETRY_AFTER_LONG_S=10
-      # Prompt and stable-prefix Mamba/KDA checkpoints and Mamba-aware eviction (image patches 31-33);
-      # 154827 is the chat template's first user-turn role token. Set on every engine.
-      - VLLM_NEAR_ONEPASS_CKPT=1
-      - VLLM_NEAR_PREFIX_CKPT=1
-      - VLLM_NEAR_PREFIX_CKPT_MARKER_IDS=154827
-      - VLLM_NEAR_MAMBA_AWARE_EVICT=1
-      # Host KV tier: one pinned cudaHostAlloc pool of cpu_bytes_to_use per rank (needs the
-      # unlimited memlock ulimit above).
-      - VLLM_NEAR_CPU_OFFLOAD_HOSTALLOC=1
-      - VLLM_DP_MASTER_PORT=29720
-      - VLLM_NIXL_SIDE_CHANNEL_PORT=5800
-    command: >
-      /root/.cache/huggingface/hub/models--graphistry--GLM-5.3-Flash-W4AFP8/snapshots/99f1fa70408c52b007d4fd69e02e5a522422e755
-      --served-model-name z-ai/glm-5.3-flash
-      --trust-remote-code
-      --tensor-parallel-size 1
-      --data-parallel-size 2
-      --data-parallel-rank 1
-      --enable-expert-parallel
-      --data-parallel-address 127.0.0.1
-      --data-parallel-rpc-port 13465
-      --max-model-len 1048576
-      --max-num-batched-tokens 8192
-      --max-num-seqs 128
-      --long-prefill-token-threshold 4864
-      --max-num-queued-reqs 96
-      --scheduling-policy fcfs
-      --gpu-memory-utilization 0.90
-      --enable-prompt-tokens-details
-      --chat-template /root/.cache/huggingface/hub/models--zai-org--GLM-5.3-Flash/snapshots/3f1971b7b5f7a528c9c4ef6212c8785298a8c24a/chat_template.jinja
-      --reasoning-parser glm45
-      --tool-call-parser glm47
-      --enable-auto-tool-choice
-      --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
-      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
-      --moe-backend humming
-      --attention-backend FLASHMLA_SPARSE
-      --kv-cache-dtype auto
-      --mamba-ssm-cache-dtype bfloat16
-      --no-disable-hybrid-kv-cache-manager
-      --enable-prefix-caching
-      --prefix-match-unit 64
-      --limit-mm-per-prompt '{"image": 4}'
-      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_connector_extra_config":{"kv_lease_duration":30,"enable_prog_thread":false}},{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":214748364800,"lazy_offload":false}}]}}'
-      --no-enable-log-requests
-      --host 0.0.0.0
-      --port 9121
-    labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:b","pd_role:prefill","dp_rank:1","gpu:5","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
-      nearai.otel.scrape: "true"
-      nearai.otel.job: "vllm"
-      nearai.otel.service: "vllm"
-      nearai.otel.source: "vllm"
-      nearai.otel.container_name: "model-vllm-glm53-b-prefill1"
-      nearai.otel.port: "9121"
-      nearai.otel.path: "/metrics"
-      nearai.otel.model: "z-ai/glm-5.3-flash"
-      nearai.otel.model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
-      nearai.otel.served_model: "z-ai/glm-5.3-flash"
-      nearai.otel.deployment: "glm-5.3-flash-vllm-pd2x2"
-      nearai.otel.env: "${ENV}"
-      nearai.otel.host: "${CVM_HOST}"
-      nearai.otel.host_machine: "${CVM_HOST}"
-      nearai.otel.cvm_name: "${CVM_NAME}"
-      nearai.otel.ip: "${HOST_IP}"
-      nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+      nearai.otel.config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
 
   model-vllm-glm53-b-decode0:
     <<: *glm53-engine-common
@@ -732,7 +596,7 @@ services:
       model-vllm-glm53-b-prefill0:
         condition: service_started
     environment:
-      - CUDA_VISIBLE_DEVICES=2
+      - CUDA_VISIBLE_DEVICES=2,3
       - HF_HUB_OFFLINE=1
       - PYTHONUNBUFFERED=1
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
@@ -769,23 +633,18 @@ services:
       - UCX_LOG_LEVEL=info
       - UCX_PROTO_INFO=y
       # Prompt and stable-prefix Mamba/KDA checkpoints and Mamba-aware eviction (image patches 31-33);
-      # 154827 is the chat template's first user-turn role token. Set on every engine.
+      # 154827 is the chat template's first user-turn role token. Set on both engines.
       - VLLM_NEAR_ONEPASS_CKPT=1
       - VLLM_NEAR_PREFIX_CKPT=1
       - VLLM_NEAR_PREFIX_CKPT_MARKER_IDS=154827
       - VLLM_NEAR_MAMBA_AWARE_EVICT=1
-      - VLLM_DP_MASTER_PORT=29730
       - VLLM_NIXL_SIDE_CHANNEL_PORT=5900
     command: >
       /root/.cache/huggingface/hub/models--graphistry--GLM-5.3-Flash-W4AFP8/snapshots/99f1fa70408c52b007d4fd69e02e5a522422e755
       --served-model-name z-ai/glm-5.3-flash
       --trust-remote-code
-      --tensor-parallel-size 1
-      --data-parallel-size 2
-      --data-parallel-rank 0
+      --tensor-parallel-size 2
       --enable-expert-parallel
-      --data-parallel-address 127.0.0.1
-      --data-parallel-rpc-port 13475
       --max-model-len 1048576
       --max-num-batched-tokens 8192
       --max-num-seqs 128
@@ -812,7 +671,7 @@ services:
       --host 0.0.0.0
       --port 9130
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:b","pd_role:decode","dp_rank:0","gpu:6","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:b","pd_role:decode","gpu:6,7","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -830,131 +689,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
-
-  model-vllm-glm53-b-decode1:
-    <<: *glm53-engine-common
-    volumes:
-      - huggingface_cache:/root/.cache/huggingface:ro
-      - glm53_kernel_cache_b:/root/.cache/vllm
-      - humming_cache_b:/root/.cache/humming
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["4","5","6","7"]
-              capabilities: [gpu]
-    # Shares the pair leader's ipc and pid namespaces (CUDA IPC for KV transfer); not the host's.
-    ipc: "service:model-vllm-glm53-b-prefill0"
-    pid: "service:model-vllm-glm53-b-prefill0"
-    container_name: model-vllm-glm53-b-decode1
-    network_mode: "service:sidecar-glm53-netns-b"
-    depends_on:
-      model-downloader:
-        condition: service_completed_successfully
-      model-vllm-glm53-b-prefill0:
-        condition: service_started
-    environment:
-      - CUDA_VISIBLE_DEVICES=3
-      - HF_HUB_OFFLINE=1
-      - PYTHONUNBUFFERED=1
-      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
-      - NCCL_DEBUG=WARN
-      # Never set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True here: VMM allocations stop UCX from
-      # using cuda_ipc for the KV handoff.
-      - VLLM_NEAR_DISABLE_UVA=1
-      - VLLM_USE_V2_MODEL_RUNNER=1
-      - VLLM_CONFIDENTIAL_COMPUTE=1
-      - VLLM_NEAR_KDA_FP8=1
-      - VLLM_NEAR_KDA_SLICE=1
-      - CUDA_DEVICE_ORDER=PCI_BUS_ID
-      - OMP_NUM_THREADS=4
-      - HUMMING_COMPILER=nvcc
-      - HUMMING_CACHE_DIR=/root/.cache/humming/b-decode1
-      - HUMMING_MAX_PARALLEL_BUILD_WORKERS=8
-      - VLLM_ENGINE_READY_TIMEOUT_S=1800
-      # Decode admission gate for decode-direct follow-ups: refuses any request with more than
-      # 2048 uncached tokens; requests carrying P/D transfer parameters are exempt.
-      - VLLM_ADMIT_ROLE=prefill
-      - VLLM_ADMIT_LONG_CUTOFF_TOKENS=2048
-      - VLLM_ADMIT_LONG_REJECT_ALL=1
-      - VLLM_ADMIT_SHORT_MAX_TOKENS=4096
-      - VLLM_ADMIT_RETRY_AFTER_SHORT_S=1
-      - VLLM_ADMIT_RETRY_AFTER_LONG_S=1
-      - VLLM_SSM_CONV_STATE_LAYOUT=DS
-      - VLLM_TRUST_REMOTE_PREFILL_CACHED_TOKENS=1
-      # KV moves over UCX cuda_ipc (zero-copy); protocol info at boot logs the selected transport.
-      # tcp carries only UCX wireup (NIXL's peer error handling needs it); KV data uses cuda_ipc.
-      - UCX_TLS=cuda_ipc,cuda_copy,tcp
-      # NIXL notifications by copy: zero-copy pins host buffers (cuMemHostRegister), unsupported in CC.
-      # KV reads stay cuda_ipc zero-copy.
-      - UCX_ZCOPY_THRESH=inf
-      - UCX_LOG_LEVEL=info
-      - UCX_PROTO_INFO=y
-      # Prompt and stable-prefix Mamba/KDA checkpoints and Mamba-aware eviction (image patches 31-33);
-      # 154827 is the chat template's first user-turn role token. Set on every engine.
-      - VLLM_NEAR_ONEPASS_CKPT=1
-      - VLLM_NEAR_PREFIX_CKPT=1
-      - VLLM_NEAR_PREFIX_CKPT_MARKER_IDS=154827
-      - VLLM_NEAR_MAMBA_AWARE_EVICT=1
-      - VLLM_DP_MASTER_PORT=29730
-      - VLLM_NIXL_SIDE_CHANNEL_PORT=5900
-    command: >
-      /root/.cache/huggingface/hub/models--graphistry--GLM-5.3-Flash-W4AFP8/snapshots/99f1fa70408c52b007d4fd69e02e5a522422e755
-      --served-model-name z-ai/glm-5.3-flash
-      --trust-remote-code
-      --tensor-parallel-size 1
-      --data-parallel-size 2
-      --data-parallel-rank 1
-      --enable-expert-parallel
-      --data-parallel-address 127.0.0.1
-      --data-parallel-rpc-port 13475
-      --max-model-len 1048576
-      --max-num-batched-tokens 8192
-      --max-num-seqs 128
-      --max-num-queued-reqs 96
-      --scheduling-policy fcfs
-      --gpu-memory-utilization 0.90
-      --enable-prompt-tokens-details
-      --chat-template /root/.cache/huggingface/hub/models--zai-org--GLM-5.3-Flash/snapshots/3f1971b7b5f7a528c9c4ef6212c8785298a8c24a/chat_template.jinja
-      --reasoning-parser glm45
-      --tool-call-parser glm47
-      --enable-auto-tool-choice
-      --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
-      --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[1,2,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256,272,288,304,320,336,352,368,384,400,416,432,448,464,480,496,512,576,640,704,768,832,896,960,1024,1152,1280,1408,1536,1664,1792,1920,2048]}'
-      --moe-backend humming
-      --attention-backend FLASHMLA_SPARSE
-      --kv-cache-dtype auto
-      --mamba-ssm-cache-dtype bfloat16
-      --no-disable-hybrid-kv-cache-manager
-      --enable-prefix-caching
-      --prefix-match-unit 64
-      --limit-mm-per-prompt '{"image": 4}'
-      --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"kv_lease_duration":30,"enable_prog_thread":false}}'
-      --no-enable-log-requests
-      --host 0.0.0.0
-      --port 9131
-    labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:b","pd_role:decode","dp_rank:1","gpu:7","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
-      nearai.otel.scrape: "true"
-      nearai.otel.job: "vllm"
-      nearai.otel.service: "vllm"
-      nearai.otel.source: "vllm"
-      nearai.otel.container_name: "model-vllm-glm53-b-decode1"
-      nearai.otel.port: "9131"
-      nearai.otel.path: "/metrics"
-      nearai.otel.model: "z-ai/glm-5.3-flash"
-      nearai.otel.model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
-      nearai.otel.served_model: "z-ai/glm-5.3-flash"
-      nearai.otel.deployment: "glm-5.3-flash-vllm-pd2x2"
-      nearai.otel.env: "${ENV}"
-      nearai.otel.host: "${CVM_HOST}"
-      nearai.otel.host_machine: "${CVM_HOST}"
-      nearai.otel.cvm_name: "${CVM_NAME}"
-      nearai.otel.ip: "${HOST_IP}"
-      nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+      nearai.otel.config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
 
   pd-router-glm53-a:
     # One router per prefill/decode pair.
@@ -1037,10 +772,8 @@ services:
     command:
       - --prefill
       - model-vllm-glm53-b-prefill0:9120
-      - model-vllm-glm53-b-prefill1:9121
       - --decode
       - model-vllm-glm53-b-decode0:9130
-      - model-vllm-glm53-b-decode1:9131
       - --host
       - 0.0.0.0
       - --port
@@ -1088,7 +821,7 @@ services:
     restart: unless-stopped
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
+      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "pd-router"
       nearai.otel.service: "pd-router"
@@ -1104,11 +837,16 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+      nearai.otel.config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
 
   dcgm-glm53:
     image: nvcr.io/nvidia/k8s/dcgm-exporter@sha256:ed594cf53fe6942e84b07b0740cdcbb249fa4b39cb21feeebf93881ae51f0b5e
     container_name: dcgm-glm53
+    command: ["-f", "/etc/dcgm-exporter/nearai-counters.csv"]
+    configs:
+      - source: dcgm_counters
+        target: /etc/dcgm-exporter/nearai-counters.csv
+        mode: 0444
     runtime: nvidia
     cap_add:
       - SYS_ADMIN
@@ -1129,6 +867,47 @@ services:
       nearai.otel.source: "dcgm-exporter"
       nearai.otel.container_name: "dcgm-glm53"
       nearai.otel.port: "9400"
+      nearai.otel.path: "/metrics"
+      nearai.otel.model: "z-ai/glm-5.3-flash"
+      nearai.otel.deployment: "glm-5.3-flash-vllm-pd2x2"
+      nearai.otel.env: "${ENV}"
+      nearai.otel.host: "${CVM_HOST}"
+      nearai.otel.host_machine: "${CVM_HOST}"
+      nearai.otel.cvm_name: "${CVM_NAME}"
+      nearai.otel.ip: "${HOST_IP}"
+      nearai.otel.ppcie: "true"
+      nearai.otel.config_variant: "vllm0340-w4afp8-2xpd-dp2ep2-nixl-mtp3-prefix-cc"
+
+  node-exporter-glm53:
+    image: prom/node-exporter@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe
+    container_name: node-exporter-glm53
+    command:
+      - --collector.disable-defaults
+      - --collector.cpu
+      - --collector.stat
+      - --collector.loadavg
+      - --collector.meminfo
+      - --collector.vmstat
+      - --collector.pressure
+      - '--collector.vmstat.fields=^(oom_kill|pgmajfault)$$'
+      - --web.disable-exporter-metrics
+    user: "65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: "64m"
+    environment:
+      - GOMAXPROCS=2
+    restart: unless-stopped
+    logging: *logging-conf
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"node-exporter","service":"node-exporter","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}"]}]'
+      nearai.otel.scrape: "true"
+      nearai.otel.job: "node-exporter"
+      nearai.otel.service: "node-exporter"
+      nearai.otel.source: "node-exporter"
+      nearai.otel.container_name: "node-exporter-glm53"
+      nearai.otel.port: "9100"
       nearai.otel.path: "/metrics"
       nearai.otel.model: "z-ai/glm-5.3-flash"
       nearai.otel.deployment: "glm-5.3-flash-vllm-pd2x2"
@@ -1239,6 +1018,35 @@ volumes:
     name: certs
 
 configs:
+  dcgm_counters:
+    content: |
+      DCGM_FI_DEV_SM_CLOCK, gauge, SM clock frequency (in MHz).
+      DCGM_FI_DEV_MEM_CLOCK, gauge, Memory clock frequency (in MHz).
+      DCGM_FI_DEV_GPU_TEMP, gauge, GPU temperature (in C).
+      DCGM_FI_DEV_MEMORY_TEMP, gauge, Memory temperature (in C).
+      DCGM_FI_DEV_POWER_USAGE, gauge, Power draw (in W).
+      DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION, counter, Total energy consumption since boot (in mJ).
+      DCGM_FI_DEV_PCIE_REPLAY_COUNTER, counter, Total number of PCIe retries.
+      DCGM_FI_DEV_GPU_UTIL, gauge, GPU utilization (in %).
+      DCGM_FI_DEV_MEM_COPY_UTIL, gauge, Memory utilization (in %).
+      DCGM_FI_DEV_XID_ERRORS, gauge, Value of the last XID error encountered.
+      DCGM_FI_DEV_CLOCKS_EVENT_REASONS, gauge, Bitmask of the active clock event (throttle) reasons.
+      DCGM_FI_DEV_POWER_VIOLATION, counter, Throttling duration due to power constraints (in ns).
+      DCGM_FI_DEV_THERMAL_VIOLATION, counter, Throttling duration due to thermal constraints (in ns).
+      DCGM_FI_DEV_FB_FREE, gauge, Framebuffer memory free (in MiB).
+      DCGM_FI_DEV_FB_USED, gauge, Framebuffer memory used (in MiB).
+      DCGM_FI_DEV_FB_RESERVED, gauge, Framebuffer memory reserved (in MiB).
+      DCGM_FI_DEV_NVLINK_BANDWIDTH_TOTAL, counter, Total number of NVLink bandwidth counters for all lanes.
+      DCGM_FI_DEV_VGPU_LICENSE_STATUS, gauge, vGPU License status
+      DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS, counter, Number of remapped rows for uncorrectable errors
+      DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS, counter, Number of remapped rows for correctable errors
+      DCGM_FI_DEV_ROW_REMAP_FAILURE, gauge, Whether remapping of rows has failed
+      DCGM_FI_DEV_ROW_REMAP_PENDING, gauge, Whether remapping of rows is pending
+      DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, counter, Total number of double-bit volatile ECC errors.
+      DCGM_FI_DEV_CC_MODE, gauge, Confidential compute mode of the GPU
+      DCGM_FI_DEV_NVLINK_REPLAY_ERROR_COUNT_TOTAL, counter, Total number of NVLink retries.
+      DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL, counter, Total number of NVLink recovery errors.
+      DCGM_FI_DRIVER_VERSION, label, Driver Version
   otelcol_app_config:
     content: |
       receivers:
@@ -1352,6 +1160,64 @@ configs:
               - job_name: vllm-model-vllm-glm53-a-prefill0
                 scrape_interval: 15s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: '.*_created|python_gc_.*|python_info|process_(open_fds|max_fds|virtual_memory_bytes|virtual_memory_max_bytes|start_time_seconds)'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:request_time_per_output_token_seconds.*|vllm:estimated_.*_per_gpu_total|.*lora.*'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:(request_generation_tokens|request_max_num_generation_tokens|request_params_n|request_params_max_tokens|iteration_tokens_total|inter_token_latency_seconds|e2e_request_latency_seconds|request_decode_time_seconds)_bucket'
+                    action: drop
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:time_to_first_token_seconds_bucket);((0\.25|0\.5|1|2\.5|5|10|20)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_queue_time_seconds_bucket);((0\.5|1|2\.5|10|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_time_seconds_bucket);((0\.5|1|2\.5|5|10|20|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_inference_time_seconds_bucket);((1|5|15|60|240)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_kv_computed_tokens_bucket);((100|500|2000|10000|50000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prompt_tokens_bucket);((500|2000|5000|20000|50000|100000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__]
+                    regex: 'vllm:nixl_(xfer_time_seconds|post_time_seconds|bytes_transferred|num_descriptors)_(bucket|sum|count)'
+                    action: drop
+                  - source_labels: [__name__, __tmp_keep]
+                    regex: 'vllm:(time_to_first_token_seconds|request_queue_time_seconds|request_prefill_time_seconds|request_inference_time_seconds|request_prefill_kv_computed_tokens|request_prompt_tokens)_bucket;'
+                    action: drop
+                  - source_labels: [__name__, ip]
+                    regex: 'vllm:num_requests_running;(.+)'
+                    target_label: __tmp_ip
+                    action: replace
+                  - regex: 'ip|__tmp_keep'
+                    action: labeldrop
+                  - source_labels: [__tmp_ip]
+                    regex: '(.+)'
+                    target_label: ip
+                    action: replace
+                  - regex: '__tmp_ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['model-vllm-glm53-a-prefill0:9100']
                     labels:
@@ -1373,10 +1239,76 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+                      config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-pgraph1024"
               - job_name: vllm-model-vllm-glm53-a-decode0
                 scrape_interval: 15s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: '.*_created|python_gc_.*|python_info|process_(open_fds|max_fds|virtual_memory_bytes|virtual_memory_max_bytes|start_time_seconds)'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:request_time_per_output_token_seconds.*|vllm:estimated_.*_per_gpu_total|.*lora.*'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:(request_prompt_tokens|request_max_num_generation_tokens|request_params_n|request_params_max_tokens|iteration_tokens_total|time_to_first_token_seconds|request_prefill_kv_computed_tokens)_bucket'
+                    action: drop
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:inter_token_latency_seconds_bucket);((0\.025|0\.05|0\.1|0\.2|0\.3|0\.5|2\.5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_queue_time_seconds_bucket);((0\.5|1|2\.5|10|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_time_seconds_bucket);((0\.3|0\.5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:e2e_request_latency_seconds_bucket|vllm:request_decode_time_seconds_bucket|vllm:request_inference_time_seconds_bucket);((1|5|15|60|240)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_generation_tokens_bucket);((10|50|200|1000|5000|20000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:nixl_xfer_time_seconds_bucket);((0\.025|0\.05|0\.1|0\.2|0\.5|1)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:nixl_post_time_seconds_bucket);((0\.01|0\.05|0\.2|0\.5|5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__]
+                    regex: 'vllm:nixl_(bytes_transferred|num_descriptors)_bucket'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:simple_kv_offload_.*|vllm:external_prefix_cache_(queries|hits).*'
+                    action: drop
+                  - source_labels: [__name__, __tmp_keep]
+                    regex: 'vllm:(inter_token_latency_seconds|request_queue_time_seconds|request_prefill_time_seconds|e2e_request_latency_seconds|request_decode_time_seconds|request_inference_time_seconds|request_generation_tokens|nixl_xfer_time_seconds|nixl_post_time_seconds)_bucket;'
+                    action: drop
+                  - source_labels: [__name__, ip]
+                    regex: 'vllm:num_requests_running;(.+)'
+                    target_label: __tmp_ip
+                    action: replace
+                  - regex: 'ip|__tmp_keep'
+                    action: labeldrop
+                  - source_labels: [__tmp_ip]
+                    regex: '(.+)'
+                    target_label: ip
+                    action: replace
+                  - regex: '__tmp_ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['model-vllm-glm53-a-decode0:9110']
                     labels:
@@ -1402,6 +1334,64 @@ configs:
               - job_name: vllm-model-vllm-glm53-b-prefill0
                 scrape_interval: 15s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: '.*_created|python_gc_.*|python_info|process_(open_fds|max_fds|virtual_memory_bytes|virtual_memory_max_bytes|start_time_seconds)'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:request_time_per_output_token_seconds.*|vllm:estimated_.*_per_gpu_total|.*lora.*'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:(request_generation_tokens|request_max_num_generation_tokens|request_params_n|request_params_max_tokens|iteration_tokens_total|inter_token_latency_seconds|e2e_request_latency_seconds|request_decode_time_seconds)_bucket'
+                    action: drop
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:time_to_first_token_seconds_bucket);((0\.25|0\.5|1|2\.5|5|10|20)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_queue_time_seconds_bucket);((0\.5|1|2\.5|10|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_time_seconds_bucket);((0\.5|1|2\.5|5|10|20|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_inference_time_seconds_bucket);((1|5|15|60|240)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_kv_computed_tokens_bucket);((100|500|2000|10000|50000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prompt_tokens_bucket);((500|2000|5000|20000|50000|100000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__]
+                    regex: 'vllm:nixl_(xfer_time_seconds|post_time_seconds|bytes_transferred|num_descriptors)_(bucket|sum|count)'
+                    action: drop
+                  - source_labels: [__name__, __tmp_keep]
+                    regex: 'vllm:(time_to_first_token_seconds|request_queue_time_seconds|request_prefill_time_seconds|request_inference_time_seconds|request_prefill_kv_computed_tokens|request_prompt_tokens)_bucket;'
+                    action: drop
+                  - source_labels: [__name__, ip]
+                    regex: 'vllm:num_requests_running;(.+)'
+                    target_label: __tmp_ip
+                    action: replace
+                  - regex: 'ip|__tmp_keep'
+                    action: labeldrop
+                  - source_labels: [__tmp_ip]
+                    regex: '(.+)'
+                    target_label: ip
+                    action: replace
+                  - regex: '__tmp_ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['model-vllm-glm53-b-prefill0:9120']
                     labels:
@@ -1414,8 +1404,7 @@ configs:
                       model_revision: "99f1fa70408c52b007d4fd69e02e5a522422e755"
                       replica: "b"
                       pd_role: "prefill"
-                      dp_rank: "0"
-                      gpu: "4"
+                      gpu: "4,5"
                       port: "9120"
                       env: "${ENV}"
                       host: "${CVM_HOST}"
@@ -1424,36 +1413,76 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
-              - job_name: vllm-model-vllm-glm53-b-prefill1
-                scrape_interval: 15s
-                metrics_path: /metrics
-                static_configs:
-                  - targets: ['model-vllm-glm53-b-prefill1:9121']
-                    labels:
-                      service: "vllm"
-                      source: "vllm"
-                      container_name: "model-vllm-glm53-b-prefill1"
-                      model: "z-ai/glm-5.3-flash"
-                      served_model: "z-ai/glm-5.3-flash"
-                      model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
-                      model_revision: "99f1fa70408c52b007d4fd69e02e5a522422e755"
-                      replica: "b"
-                      pd_role: "prefill"
-                      dp_rank: "1"
-                      gpu: "5"
-                      port: "9121"
-                      env: "${ENV}"
-                      host: "${CVM_HOST}"
-                      host_machine: "${CVM_HOST}"
-                      cvm_name: "${CVM_NAME}"
-                      ip: "${HOST_IP}"
-                      ppcie: "true"
-                      deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+                      config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
               - job_name: vllm-model-vllm-glm53-b-decode0
                 scrape_interval: 15s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: '.*_created|python_gc_.*|python_info|process_(open_fds|max_fds|virtual_memory_bytes|virtual_memory_max_bytes|start_time_seconds)'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:request_time_per_output_token_seconds.*|vllm:estimated_.*_per_gpu_total|.*lora.*'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:(request_prompt_tokens|request_max_num_generation_tokens|request_params_n|request_params_max_tokens|iteration_tokens_total|time_to_first_token_seconds|request_prefill_kv_computed_tokens)_bucket'
+                    action: drop
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:inter_token_latency_seconds_bucket);((0\.025|0\.05|0\.1|0\.2|0\.3|0\.5|2\.5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_queue_time_seconds_bucket);((0\.5|1|2\.5|10|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_time_seconds_bucket);((0\.3|0\.5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:e2e_request_latency_seconds_bucket|vllm:request_decode_time_seconds_bucket|vllm:request_inference_time_seconds_bucket);((1|5|15|60|240)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_generation_tokens_bucket);((10|50|200|1000|5000|20000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:nixl_xfer_time_seconds_bucket);((0\.025|0\.05|0\.1|0\.2|0\.5|1)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:nixl_post_time_seconds_bucket);((0\.01|0\.05|0\.2|0\.5|5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__]
+                    regex: 'vllm:nixl_(bytes_transferred|num_descriptors)_bucket'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:simple_kv_offload_.*|vllm:external_prefix_cache_(queries|hits).*'
+                    action: drop
+                  - source_labels: [__name__, __tmp_keep]
+                    regex: 'vllm:(inter_token_latency_seconds|request_queue_time_seconds|request_prefill_time_seconds|e2e_request_latency_seconds|request_decode_time_seconds|request_inference_time_seconds|request_generation_tokens|nixl_xfer_time_seconds|nixl_post_time_seconds)_bucket;'
+                    action: drop
+                  - source_labels: [__name__, ip]
+                    regex: 'vllm:num_requests_running;(.+)'
+                    target_label: __tmp_ip
+                    action: replace
+                  - regex: 'ip|__tmp_keep'
+                    action: labeldrop
+                  - source_labels: [__tmp_ip]
+                    regex: '(.+)'
+                    target_label: ip
+                    action: replace
+                  - regex: '__tmp_ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['model-vllm-glm53-b-decode0:9130']
                     labels:
@@ -1466,8 +1495,7 @@ configs:
                       model_revision: "99f1fa70408c52b007d4fd69e02e5a522422e755"
                       replica: "b"
                       pd_role: "decode"
-                      dp_rank: "0"
-                      gpu: "6"
+                      gpu: "6,7"
                       port: "9130"
                       env: "${ENV}"
                       host: "${CVM_HOST}"
@@ -1476,42 +1504,16 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
-              - job_name: vllm-model-vllm-glm53-b-decode1
-                scrape_interval: 15s
-                metrics_path: /metrics
-                static_configs:
-                  - targets: ['model-vllm-glm53-b-decode1:9131']
-                    labels:
-                      service: "vllm"
-                      source: "vllm"
-                      container_name: "model-vllm-glm53-b-decode1"
-                      model: "z-ai/glm-5.3-flash"
-                      served_model: "z-ai/glm-5.3-flash"
-                      model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
-                      model_revision: "99f1fa70408c52b007d4fd69e02e5a522422e755"
-                      replica: "b"
-                      pd_role: "decode"
-                      dp_rank: "1"
-                      gpu: "7"
-                      port: "9131"
-                      env: "${ENV}"
-                      host: "${CVM_HOST}"
-                      host_machine: "${CVM_HOST}"
-                      cvm_name: "${CVM_NAME}"
-                      ip: "${HOST_IP}"
-                      ppcie: "true"
-                      deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
-              # A router answers 503 while any engine rank is down, so a missed scrape is expected then.
-              # Only the router's own series are kept; its aggregated engine series are scraped directly.
+                      config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
               - job_name: pd-router-pd-router-glm53-a
                 scrape_interval: 15s
                 metrics_path: /metrics
                 metric_relabel_configs:
                   - source_labels: [__name__]
-                    regex: 'pd_router_.*'
+                    regex: 'pd_router_(prefill_inflight|decode_inflight|decode_waiting_first_byte|backends_(up|total)|requests_total|prefill_failures_total|decode_failures_total|decode_first_byte_timeouts_total|client_disconnects_total|decode_requests_total|responses_total|ddirect_rejected_fallback_total|ddirect_fallback_reason_total|reuse_prompt_ids_total|(first_byte_seconds|prefill_leg_seconds|decode_first_byte_seconds|event_loop_lag_seconds)_(bucket|sum|count))|process_cpu_seconds_total'
                     action: keep
+                  - regex: 'ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['pd-router-glm53-a:9200']
                     labels:
@@ -1537,8 +1539,10 @@ configs:
                 metrics_path: /metrics
                 metric_relabel_configs:
                   - source_labels: [__name__]
-                    regex: 'pd_router_.*'
+                    regex: 'pd_router_(prefill_inflight|decode_inflight|decode_waiting_first_byte|backends_(up|total)|requests_total|prefill_failures_total|decode_failures_total|decode_first_byte_timeouts_total|client_disconnects_total|decode_requests_total|responses_total|ddirect_rejected_fallback_total|ddirect_fallback_reason_total|reuse_prompt_ids_total|(first_byte_seconds|prefill_leg_seconds|decode_first_byte_seconds|event_loop_lag_seconds)_(bucket|sum|count))|process_cpu_seconds_total'
                     action: keep
+                  - regex: 'ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['pd-router-glm53-b:9201']
                     labels:
@@ -1556,10 +1560,13 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r13-w4afp8-bf16kv-flashmla-2xpd-dp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+                      config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
               - job_name: dcgm-dcgm-glm53
-                scrape_interval: 15s
+                scrape_interval: 30s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - regex: 'ip'
+                    action: labeldrop
                 static_configs:
                   - targets: ['dcgm-glm53:9400']
                     labels:
@@ -1576,9 +1583,51 @@ configs:
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
                       config_variant: "vllm0340-w4afp8-2xpd-dp2ep2-nixl-mtp3-prefix-cc"
+              - job_name: node-exporter-glm53
+                scrape_interval: 30s
+                metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: 'node_cpu_seconds_total|node_procs_(running|blocked)|node_load1|node_context_switches_total|node_pressure_(cpu_waiting|memory_waiting|memory_stalled|io_waiting|io_stalled)_seconds_total|node_memory_(MemTotal|MemAvailable|Shmem)_bytes|node_vmstat_(oom_kill|pgmajfault)'
+                    action: keep
+                  - source_labels: [__name__, mode]
+                    regex: 'node_cpu_seconds_total;(idle|nice|irq|guest|guest_nice)'
+                    action: drop
+                  - regex: 'ip'
+                    action: labeldrop
+                static_configs:
+                  - targets: ['node-exporter-glm53:9100']
+                    labels:
+                      service: "node-exporter"
+                      source: "node-exporter"
+                      container_name: "node-exporter-glm53"
+                      model: "z-ai/glm-5.3-flash"
+                      port: "9100"
+                      env: "${ENV}"
+                      host: "${CVM_HOST}"
+                      host_machine: "${CVM_HOST}"
+                      cvm_name: "${CVM_NAME}"
+                      ip: "${HOST_IP}"
+                      ppcie: "true"
+                      deployment: "glm-5.3-flash-vllm-pd2x2"
+                      config_variant: "vllm0340-w4afp8-2xpd-dp2ep2-nixl-mtp3-prefix-cc"
               - job_name: inference-proxy-proxy-glm53
                 scrape_interval: 15s
                 metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: 'inference_proxy_(input_tokens|request_duration_seconds)(_sum|_count)?'
+                    action: drop
+                  - source_labels: [method]
+                    regex: '(GET|POST|HEAD|OPTIONS|PUT|DELETE|PATCH)'
+                    target_label: __tmp_m
+                    replacement: 'ok'
+                    action: replace
+                  - source_labels: [__name__, __tmp_m]
+                    regex: 'http_requests?_[a-z_]+;'
+                    action: drop
+                  - regex: 'ip|__tmp_m'
+                    action: labeldrop
                 static_configs:
                   - targets: ['proxy-glm53:8000']
                     labels:
@@ -1599,11 +1648,42 @@ configs:
           config:
             scrape_configs:
               - job_name: otelcol-app
-                scrape_interval: 30s
+                scrape_interval: 60s
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: 'go_.*|promhttp_.*|.*_created|otelcol_process_runtime_.*'
+                    action: drop
                 static_configs:
                   - targets: ['localhost:8888']
 
       processors:
+        metricstransform/proxy_caller:
+          transforms:
+            - include: ^inference_proxy_(completed_requests|input_tokens)(_total)?$$
+              match_type: regexp
+              action: update
+              operations:
+                - action: aggregate_labels
+                  label_set: [auth_path, ingress_route, tenant_context, request_id_origin, mode, service, source, container_name, model, exported_model, port, env, host, host_machine, cvm_name, ppcie, deployment, config_variant]
+                  aggregation_type: sum
+            - include: ^inference_proxy_requests_without_tenant(_total)?$$
+              match_type: regexp
+              action: update
+              operations:
+                - action: aggregate_labels
+                  label_set: [route, ingress_route, service, source, container_name, model, exported_model, port, env, host, host_machine, cvm_name, ppcie, deployment, config_variant]
+                  aggregation_type: sum
+
+        metricstransform/node_cpu:
+          transforms:
+            - include: ^node_cpu_seconds(_total)?$$
+              match_type: regexp
+              action: update
+              operations:
+                - action: aggregate_labels
+                  label_set: [mode]
+                  aggregation_type: sum
+
         memory_limiter:
           check_interval: 1s
           limit_mib: 512
@@ -1704,7 +1784,7 @@ configs:
             exporters: [otlphttp/gateway]
           metrics/app:
             receivers: [prometheus/apps]
-            processors: [memory_limiter, resource, batch]
+            processors: [memory_limiter, resource, metricstransform/node_cpu, metricstransform/proxy_caller, batch]
             exporters: [otlphttp/gateway]
           metrics/otlp:
             receivers: [otlp]
@@ -1919,9 +1999,16 @@ configs:
       client_max_body_size 100m;
       client_body_buffer_size 1m;
 
+      # Upstreams resolve per request through the container network's DNS, so a
+      # recreated proxy is reached without an nginx reload.
+      resolver 127.0.0.11 valid=5s ipv6=off;
+
       server {
         listen 8000;
-        location / { proxy_pass http://proxy-glm53:8000; }
+        location / {
+          set $$proxy_glm53 http://proxy-glm53:8000;
+          proxy_pass $$proxy_glm53;
+        }
       }
 
       server_names_hash_bucket_size 128;
@@ -1938,5 +2025,8 @@ configs:
         keepalive_requests 1000000;
         location ^~ /metrics { return 404; }
         location ^~ /v1/metrics { return 404; }
-        location / { proxy_pass http://proxy-glm53:8000; }
+        location / {
+          set $$proxy_glm53 http://proxy-glm53:8000;
+          proxy_pass $$proxy_glm53;
+        }
       }

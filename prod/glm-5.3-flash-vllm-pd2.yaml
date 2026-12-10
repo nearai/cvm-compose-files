@@ -17,7 +17,7 @@ x-nvidia: &nvidia
       hard: 65535
 
 x-vllm-proxy-common: &vllm-proxy-common
-  image: nearaidev/vllm-proxy-rs@sha256:ed8537214f2c5cc5e3fba237c480162af9c298ee60a9b3cbdb68ba2c346d7bb4
+  image: nearaidev/vllm-proxy-rs@sha256:9d2128e9c275ec6d672be49c8f2505aa9eaa4085840c9feacc0fff4f45c522ec
   user: root
   privileged: true
   <<: *nvidia
@@ -1405,9 +1405,16 @@ configs:
       client_max_body_size 100m;
       client_body_buffer_size 1m;
 
+      # Upstreams resolve per request through the container network's DNS, so a
+      # recreated proxy is reached without an nginx reload.
+      resolver 127.0.0.11 valid=5s ipv6=off;
+
       server {
         listen 8000;
-        location / { proxy_pass http://proxy-glm53:8000; }
+        location / {
+          set $$proxy_glm53 http://proxy-glm53:8000;
+          proxy_pass $$proxy_glm53;
+        }
       }
 
       server_names_hash_bucket_size 128;
@@ -1424,5 +1431,8 @@ configs:
         keepalive_requests 1000000;
         location ^~ /metrics { return 404; }
         location ^~ /v1/metrics { return 404; }
-        location / { proxy_pass http://proxy-glm53:8000; }
+        location / {
+          set $$proxy_glm53 http://proxy-glm53:8000;
+          proxy_pass $$proxy_glm53;
+        }
       }

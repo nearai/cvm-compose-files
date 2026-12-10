@@ -11,7 +11,7 @@ import tarfile
 import tempfile
 from io import BytesIO
 
-from common import Finding
+from common import Finding, variable_upstreams
 
 RULES = ["nginx.parse", "nginx.public-metrics", "nginx.keepalive"]
 DIFF_RULES = []
@@ -126,7 +126,7 @@ def check(ctx):
                 if not is_http2:
                     continue
                 has_keepalive = bool(KEEPALIVE_TIMEOUT.search(scope)) and bool(KEEPALIVE_REQUESTS.search(scope))
-                for upstream in PROXY_PASS.findall(block):
+                for upstream in PROXY_PASS.findall(block) + variable_upstreams(block):
                     if not upstream.startswith("proxy-") or has_keepalive:
                         continue
                     out.append(Finding(path, 0, "nginx.keepalive",
@@ -233,6 +233,9 @@ FILES = {P: "services: {}\n"}
 DENY = ("  location ^~ /metrics { return 404; }\n"
         "  location ^~ /v1/metrics { return 404; }\n")
 TLS = "server {\n  listen 443 ssl;\n  location / { proxy_pass http://proxy-x:8000; }\n" + DENY + "}\n"
+PER_REQUEST = ("server {\n  listen 443 ssl http2;\n  location / {\n    set $$u http://proxy-x:8000;\n"
+               "    proxy_pass $$u;\n  }\n" + DENY + "}\n")
+KEEPALIVE = "  keepalive_timeout 1h;\n  keepalive_requests 1000;\n"
 
 
 def _model(*contents):
@@ -263,4 +266,10 @@ CASES = [
     _case("unbalanced server block", "nginx.parse", _model("server {\n  listen 80;\n", TLS)),
     _case("http2 proxy without keepalive", "nginx.keepalive",
           _model(TLS.replace("listen 443 ssl;", "listen 443 ssl http2;"))),
+    ("per-request http2 proxy with keepalive", None, FILES, None, None, None,
+     {"raw": {P: _model(PER_REQUEST.replace("  location", KEEPALIVE + "  location", 1))}}),
+    _case("per-request http2 proxy without keepalive", "nginx.keepalive", _model(PER_REQUEST)),
+    _case("per-request TLS listener exposes metrics", "nginx.public-metrics",
+          _model(PER_REQUEST.replace("  location ^~ /metrics { return 404; }\n", "").replace(
+              "  location", KEEPALIVE + "  location", 1))),
 ]

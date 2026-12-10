@@ -17,7 +17,7 @@ x-nvidia: &nvidia
       hard: 65535
 
 x-vllm-proxy-common: &vllm-proxy-common
-  image: nearaidev/vllm-proxy-rs@sha256:ed8537214f2c5cc5e3fba237c480162af9c298ee60a9b3cbdb68ba2c346d7bb4
+  image: nearaidev/vllm-proxy-rs@sha256:9d2128e9c275ec6d672be49c8f2505aa9eaa4085840c9feacc0fff4f45c522ec
   user: root
   privileged: true
   <<: *nvidia
@@ -30,7 +30,7 @@ x-vllm-proxy-common: &vllm-proxy-common
   logging: *logging-conf
 
 x-vllm-proxy-long-common: &vllm-proxy-long-common
-  image: nearaidev/vllm-proxy-rs@sha256:ed8537214f2c5cc5e3fba237c480162af9c298ee60a9b3cbdb68ba2c346d7bb4
+  image: nearaidev/vllm-proxy-rs@sha256:9d2128e9c275ec6d672be49c8f2505aa9eaa4085840c9feacc0fff4f45c522ec
   user: root
   privileged: true
   <<: *nvidia
@@ -2193,14 +2193,17 @@ configs:
       client_max_body_size 100m;
       client_body_buffer_size 1m;
 
-      # The TLS and stub upstreams resolve per request (proxy_pass with a
-      # variable), so a recreated proxy container is reached without a reload.
+      # Every upstream resolves per request (proxy_pass with a variable), so a
+      # recreated proxy container is reached without a reload.
       resolver 127.0.0.11 valid=5s ipv6=off;
 
-      # :8000 - base tier. A literal upstream, the form CI maps public ports from.
+      # :8000 - base tier.
       server {
         listen 8000;
-        location / { proxy_pass http://proxy-glm53:8000; }
+        location / {
+          set $$proxy_glm53 http://proxy-glm53:8000;
+          proxy_pass $$proxy_glm53;
+        }
       }
       # Discovery-only stub: model-proxy reads the synthetic model id here and
       # routes long-tier traffic to :8444. Both answers follow the long proxy's

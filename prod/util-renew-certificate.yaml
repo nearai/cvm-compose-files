@@ -1,0 +1,86 @@
+# Renews the completions.near.ai certificate in the shared certs volume once, then exits | no engine
+# Run as its own project, never with a serving stack. CLOUDFLARE_API_TOKEN is passed only at bring-up.
+name: util-renew-certificate
+
+services:
+  certbot-renew:
+    image: certbot/dns-cloudflare@sha256:742dbd2e61c8709b930712c38958386c3cb3928e09eeb1f1e490600c127e2edb
+    container_name: certbot-renew
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # 1 adds --dry-run: the Let's Encrypt staging endpoint, and the live certificate stays as it is.
+      - CERTBOT_DRY_RUN=${CERTBOT_DRY_RUN:-0}
+      - CLOUDFLARE_API_TOKEN=${CLOUDFLARE_API_TOKEN:?CLOUDFLARE_API_TOKEN is required}
+    # The credentials file lives only in memory, at the path the stored renewal config names.
+    tmpfs:
+      - /etc/cloudflare:mode=0700
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -u
+        NAME=completions.near.ai
+        CERT=/etc/letsencrypt/live/$$NAME/cert.pem
+        CREDS=/etc/cloudflare/credentials.ini
+
+        finish() {
+          if [ "$$1" -eq 0 ]; then
+            echo "CERTBOT_RENEW_RESULT=ok rc=0"
+          else
+            echo "CERTBOT_RENEW_RESULT=failed rc=$$1"
+          fi
+          exit "$$1"
+        }
+
+        not_after() {
+          if [ ! -f "$$CERT" ]; then
+            echo "cert notAfter $$1: no certificate at $$CERT"
+          elif command -v openssl >/dev/null 2>&1; then
+            echo "cert notAfter $$1: $$(openssl x509 -noout -enddate -in "$$CERT" | sed 's/^notAfter=//')"
+          else
+            echo "cert notAfter $$1: $$(certbot certificates --cert-name "$$NAME" 2>/dev/null | grep 'Expiry Date' | sed 's/^ *//')"
+          fi
+        }
+
+        case "$${CERTBOT_DRY_RUN:-0}" in
+          0) set -- ;;
+          1) set -- --dry-run ;;
+          *) echo "CERTBOT_DRY_RUN must be 0 or 1" >&2; finish 2 ;;
+        esac
+        if [ -z "$${CLOUDFLARE_API_TOKEN:-}" ]; then
+          echo "CLOUDFLARE_API_TOKEN is empty" >&2
+          finish 2
+        fi
+        (umask 077 && printf 'dns_cloudflare_api_token = %s\n' "$$CLOUDFLARE_API_TOKEN" > "$$CREDS") || finish 2
+        chmod 0600 "$$CREDS" || finish 2
+        unset CLOUDFLARE_API_TOKEN
+
+        not_after before
+        rc=1
+        attempt=1
+        # Backoff spaces out DNS API calls and waits out another certbot run that holds the lock.
+        for delay in 60 120 240 0; do
+          certbot renew --cert-name "$$NAME" --non-interactive --no-random-sleep-on-renew "$$@"
+          rc=$$?
+          if [ "$$rc" -eq 0 ] || [ "$$delay" -eq 0 ]; then
+            break
+          fi
+          echo "attempt $$attempt failed with rc=$$rc, retrying in $${delay}s"
+          sleep "$$delay"
+          attempt=$$((attempt + 1))
+        done
+        not_after after
+        finish "$$rc"
+    volumes:
+      - certs:/etc/letsencrypt
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "1m"
+        max-file: "2"
+
+volumes:
+  certs:
+    external: true
+    name: certs

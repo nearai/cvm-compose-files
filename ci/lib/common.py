@@ -530,6 +530,18 @@ def find_line(text, pattern, start=1):
     return 0
 
 
+SET_UPSTREAM = re.compile(r"\bset\s+(\$\$?\w+)\s+(?:https?://)?([A-Za-z0-9_.-]+)(?::\d+)?(?=[/;\s])")
+PASS_VARIABLE = re.compile(r"\bproxy_pass\s+(\$\$?\w+)\s*;")
+
+
+def variable_upstreams(text):
+    """Hosts an nginx config proxies to per request: `set $v <url>` followed by `proxy_pass $v;`."""
+    hosts = {}
+    for var, host in SET_UPSTREAM.findall(text):
+        hosts.setdefault(var, []).append(host)
+    return [host for var in PASS_VARIABLE.findall(text) for host in hosts.get(var, [])]
+
+
 # ---------------------------------------------------------------- engine commands
 
 def split_cmd(value):

@@ -1,0 +1,1384 @@
+diff --git a/flashinfer/comm/trtllm_ar.py b/flashinfer/comm/trtllm_ar.py
+--- a/flashinfer/comm/trtllm_ar.py
++++ b/flashinfer/comm/trtllm_ar.py
+@@ -714,10 +714,10 @@
+ 
+ # Heuristics based on all configs of trtllm_allreduce_fusion on B200.
+ # Empirically, the fusion pattern and fp32_acc are irrelevant to the decision.
+-_use_oneshot_heuristics: dict[int, int] = {
++_use_oneshot_heuristics: dict[int, float] = {
+     2: 512,
+     4: 64,
+-    8: 42,
++    8: float(__import__("os").environ.get("VLLM_KIMI_FI_AR_ONESHOT_MB", "42")),  # KIMI_CC_FI_ONESHOT_MB
+ }
+ 
+ 
+diff --git a/flashinfer/fused_moe/utils.py b/flashinfer/fused_moe/utils.py
+--- a/flashinfer/fused_moe/utils.py
++++ b/flashinfer/fused_moe/utils.py
+@@ -286,8 +286,25 @@
+     if x >= max_num_tokens:
+         return max_num_tokens
+     if x <= _PHASE1_END:
++        # KIMI_OPT_11_EXACT_80
++        if 64 < x <= 80 and __import__("os").environ.get("VLLM_KIMI_FI_MOE_EXACT_80", "0") == "1":
++            return min(80, max_num_tokens)
++        # KIMI_OPT_9_EXACT_K4_P1
++        if 128 < x <= 160 and __import__("os").environ.get("VLLM_KIMI_FI_MOE_EXACT_K4", "0") == "1":
++            return min(160, max_num_tokens)
+         return next_positive_power_of_2(x)
+     if x <= _PHASE2_END:
++        # KIMI_OPT_9_EXACT_K4_P2: exact k=4 buckets (320, 384, 480)
++        if __import__("os").environ.get("VLLM_KIMI_FI_MOE_EXACT_K4", "0") == "1":
++            if 256 < x <= 320:
++                return min(320, max_num_tokens)
++            if 320 < x <= 384:
++                return min(384, max_num_tokens)
++            if 384 < x <= 480:
++                return min(480, max_num_tokens)
++        # KIMI_OPT_8B_FI_SNAP_384: snap (256, 384] -> 384 (tileN=32) instead of 512 (tileN=64)
++        if 256 < x <= 384 and __import__("os").environ.get("VLLM_KIMI_FI_MOE_SNAP_384", "0") == "1":
++            return min(384, max_num_tokens)
+         return min(_ceil_to_step(x, _PHASE2_STEP), max_num_tokens)
+     if x <= _PHASE3_END:
+         return min(_ceil_to_step(x, _PHASE3_STEP), max_num_tokens)
+diff --git a/vllm/compilation/passes/fusion/allreduce_rms_fusion.py b/vllm/compilation/passes/fusion/allreduce_rms_fusion.py
+--- a/vllm/compilation/passes/fusion/allreduce_rms_fusion.py
++++ b/vllm/compilation/passes/fusion/allreduce_rms_fusion.py
+@@ -110,7 +110,7 @@
+     100: {
+         2: 64,  # 64MB
+         4: 32,  # 32MB
+-        8: 1,  # 1MB
++        8: float(__import__("os").environ.get("VLLM_KIMI_FI_AR_MAX_SIZE_MB", "1")),  # KIMI_CC_FI_AR_MAX_MB
+         16: 64,  # 64MB (mnnvl multi-node)
+     },
+     103: {
+diff --git a/vllm/distributed/device_communicators/flashinfer_all_reduce.py b/vllm/distributed/device_communicators/flashinfer_all_reduce.py
+--- a/vllm/distributed/device_communicators/flashinfer_all_reduce.py
++++ b/vllm/distributed/device_communicators/flashinfer_all_reduce.py
+@@ -487,6 +487,11 @@
+ 
+         if input_tensor.nbytes > self.max_workspace_size:
+             return False
++        _skip_band = os.environ.get("VLLM_KIMI_FI_AR_SKIP_BAND", "")
++        if _skip_band:
++            _lo_mb, _hi_mb = (float(x) for x in _skip_band.split("-", 1))
++            if _lo_mb * MiB <= input_tensor.nbytes <= _hi_mb * MiB:
++                return False
+ 
+         num_tokens, hidden_dim = input_tensor.shape
+         if not self.max_num_tokens:
+diff --git a/vllm/model_executor/layers/fused_allreduce_gemma_rms_norm.py b/vllm/model_executor/layers/fused_allreduce_gemma_rms_norm.py
+--- a/vllm/model_executor/layers/fused_allreduce_gemma_rms_norm.py
++++ b/vllm/model_executor/layers/fused_allreduce_gemma_rms_norm.py
+@@ -84,6 +84,12 @@
+         return False, 0
+ 
+     num_tokens, hidden_size = hidden_states.shape
++    # KIMI_CC_FI_GEMMA_SKIP_BAND: mirror FlashInferAllReduce skip band
++    _skip_band = __import__("os").environ.get("VLLM_KIMI_FI_AR_SKIP_BAND", "")
++    if _skip_band:
++        _lo_mb, _hi_mb = (float(x) for x in _skip_band.split("-", 1))
++        if _lo_mb * MiB <= hidden_states.nbytes <= _hi_mb * MiB:
++            return False, 0
+     max_token_num = _max_token_num(tp_size, hidden_size, hidden_states.dtype)
+     if max_token_num is None or num_tokens > max_token_num:
+         return False, 0
+diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/models/qwen3_dflash.py
+--- a/vllm/model_executor/models/qwen3_dflash.py
++++ b/vllm/model_executor/models/qwen3_dflash.py
+@@ -656,9 +656,23 @@
+         # --- Fused KV projection (one GEMM for all layers) ---
+         normed_context_states = self._normalize_context_states(context_states)
+         if self._fused_kv_weight is not None:
+-            all_kv_flat = F.linear(
+-                normed_context_states, self._fused_kv_weight, self._fused_kv_bias
+-            )
++            # KIMI_DSPARK_FUSED_KV_GEMM
++            _kv_gemm = getattr(self, "_fused_kv_gemm", None)
++            if (
++                _kv_gemm is not None
++                and self._fused_kv_bias is None
++                and normed_context_states.dim() == 2
++                and normed_context_states.dtype == torch.bfloat16
++            ):
++                _x = normed_context_states.contiguous()
++                all_kv_flat = torch.empty(
++                    _x.shape[0], _kv_gemm.n, dtype=_x.dtype, device=_x.device
++                )
++                _kv_gemm.run(_x, all_kv_flat)
++            else:
++                all_kv_flat = F.linear(
++                    normed_context_states, self._fused_kv_weight, self._fused_kv_bias
++                )
+             all_kv = all_kv_flat.view(num_ctx, num_layers, 2, num_kv_heads, head_dim)
+         elif self._context_kv_proj is not None:
+             all_kv = self._context_kv_proj(normed_context_states).view(
+diff --git a/vllm/model_executor/models/qwen3_dspark.py b/vllm/model_executor/models/qwen3_dspark.py
+--- a/vllm/model_executor/models/qwen3_dspark.py
++++ b/vllm/model_executor/models/qwen3_dspark.py
+@@ -272,10 +272,178 @@
+     def get_draft_kv_cache_layer_names(self) -> list[str]:
+         return [layer.self_attn.attn.layer_name for layer in self.model.layers]
+ 
++    if __import__("os").environ.get("VLLM_KIMI_K3_QWEN3_DSPARK_MARKOV", "0") == "1":
++        def sample_sequential(self, speculator, num_reqs, head_hidden) -> bool:
++            from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.markov import (
++                sample_sequential as _fused_markov,
++            )
++            return _fused_markov(speculator, self, num_reqs, head_hidden)
++
+     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+-        # Draft-vocab logits without the d2t scatter: the speculator adds the
+-        # Markov bias in draft space, then remaps via map_draft_to_target.
+-        return self.logits_processor(self.lm_head, hidden_states)
++        use_gemm = getattr(self, "_kimi_dspark_gemm", False)
++        comm = getattr(self, "_drafter_comm", None)
++        if not use_gemm and comm is None:
++            return self.logits_processor(self.lm_head, hidden_states)
++        lp, head = self.logits_processor, self.lm_head
++        if hidden_states.dim() != 2 or lp.logits_as_input:
++            return self.compute_logits(hidden_states)
++        gemm = None
++        if use_gemm:
++            cached = getattr(self, "_draft_lm_head_gemm", None)
++            if cached is None or cached[0] is not head.weight:
++                if (
++                    type(head.quant_method).__name__ == "UnquantizedEmbeddingMethod"
++                    and head.weight.dtype == torch.bfloat16
++                    and head.weight.dim() == 2
++                    and lp.head_dtype in (None, torch.bfloat16)
++                ):
++                    from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.linears import (
++                        DraftGemm,
++                    )
++                    gemm = DraftGemm(head.weight)
++                cached = (head.weight, gemm)
++                self._draft_lm_head_gemm = cached
++            gemm = cached[1]
++        if gemm is None and (
++            comm is None
++            or head.weight.dtype != torch.bfloat16
++            or lp.head_dtype not in (None, torch.bfloat16)
++        ):
++            return self.compute_logits(hidden_states)
++        x = hidden_states.contiguous()
++        if gemm is not None:
++            logits = torch.empty(x.shape[0], gemm.n, dtype=x.dtype, device=x.device)
++            gemm.run(x, logits)
++        else:
++            logits = lp._apply_head(head, x, None)
++        if head.tp_size > 1:
++            gathered = None if comm is None else comm.gather_logits(logits)
++            logits = lp._gather_logits(logits) if gathered is None else gathered
++        logits = logits[..., : lp.org_vocab_size]
++        if lp.soft_cap is not None:
++            logits = torch.tanh(logits / lp.soft_cap) * lp.soft_cap
++        if lp.scale != 1.0:
++            logits *= lp.scale
++        return logits
++
++    def _install_kimi_dspark_turbo(self) -> None:
++        import os as _os
++        use_gemm = _os.environ.get("VLLM_KIMI_K3_QWEN3_DSPARK_GEMM", "0") == "1"
++        use_comm = _os.environ.get("VLLM_KIMI_K3_QWEN3_DSPARK_COMM", "0") == "1"
++        use_markov = _os.environ.get("VLLM_KIMI_K3_QWEN3_DSPARK_MARKOV", "0") == "1"
++        if not (use_gemm or use_comm or use_markov):
++            return
++        self._kimi_dspark_gemm = use_gemm
++        n_gemm = 0
++        fused_kv = False
++        if use_gemm:
++            from vllm.model_executor.layers.linear import (
++                LinearBase,
++                UnquantizedLinearMethod,
++            )
++            from vllm.models.kimi_k3.nvidia.specialized_decode.drafter.linears import (
++                DraftGemm,
++            )
++
++            _reg = globals().get("_KIMI_DRAFT_GEMM_REG")
++            if _reg is None:
++                _reg = []
++                globals()["_KIMI_DRAFT_GEMM_REG"] = _reg
++
++                @torch.library.custom_op("kimi_moon::draft_gemm", mutates_args=())
++                def _kimi_draft_gemm_op(x: torch.Tensor, idx: int) -> torch.Tensor:
++                    g = _reg[idx]
++                    out = torch.empty(x.shape[0], g.n, dtype=x.dtype, device=x.device)
++                    return g.run(x.contiguous(), out)
++
++                @_kimi_draft_gemm_op.register_fake
++                def _kimi_draft_gemm_fake(x: torch.Tensor, idx: int) -> torch.Tensor:
++                    g = _reg[idx]
++                    return x.new_empty((x.shape[0], g.n))
++
++            class _CompiledDraftLinearMethod(UnquantizedLinearMethod):
++                def __init__(self, layer, inner, gemm):
++                    self.inner = inner
++                    self.weight = layer.weight
++                    self.idx = len(_reg)
++                    _reg.append(gemm)
++
++                def __getattr__(self, name):
++                    return getattr(self.__dict__["inner"], name)
++
++                def apply(self, layer, x, bias=None):
++                    if (
++                        bias is not None
++                        or x.dim() != 2
++                        or x.dtype != torch.bfloat16
++                        or layer.weight is not self.weight
++                    ):
++                        return self.inner.apply(layer, x, bias)
++                    return torch.ops.kimi_moon.draft_gemm(x, self.idx)
++
++            for _name, _sub in self.model.named_modules():
++                if not isinstance(_sub, LinearBase):
++                    continue
++                _method = getattr(_sub, "quant_method", None)
++                if type(_method) is not UnquantizedLinearMethod:
++                    continue
++                _w = getattr(_sub, "weight", None)
++                if _w is None or _w.dtype != torch.bfloat16 or _w.dim() != 2:
++                    continue
++                _g = DraftGemm(_w)
++                if not _g.eligible:
++                    continue
++                _sub.quant_method = _CompiledDraftLinearMethod(_sub, _method, _g)
++                n_gemm += 1
++
++            _fkv = getattr(self.model, "_fused_kv_weight", None)
++            if _fkv is not None and _fkv.dtype == torch.bfloat16 and _fkv.dim() == 2:
++                _gkv = DraftGemm(_fkv)
++                if _gkv.eligible:
++                    self.model._fused_kv_gemm = _gkv
++                    fused_kv = True
++
++        comm = None
++        if use_comm:
++            from vllm.distributed import (
++                get_tp_group,
++                tensor_model_parallel_all_gather,
++            )
++            from vllm.model_executor.layers.linear import ColumnParallelLinear
++            from vllm.models.kimi_k3.nvidia.specialized_decode.drafter import (
++                comm as _comm_mod,
++            )
++
++            comm = _comm_mod.build(self, get_tp_group())
++            if comm is not None:
++                self._drafter_comm = comm
++                _fc = getattr(self.model, "fc", None)
++                if isinstance(_fc, ColumnParallelLinear) and getattr(_fc, "gather_output", False):
++                    _fc.gather_output = False
++                    _orig_fwd = _fc.forward
++
++                    def _fc_gathered_forward(input_, _f=_orig_fwd, _c=comm):
++                        shard = _f(input_)
++                        if isinstance(shard, tuple):
++                            shard, bias = shard
++                            out = _c.gather_context(shard)
++                            return (
++                                tensor_model_parallel_all_gather(shard) if out is None else out,
++                                bias,
++                            )
++                        out = _c.gather_context(shard)
++                        return tensor_model_parallel_all_gather(shard) if out is None else out
++
++                    _fc.forward = _fc_gathered_forward
++
++        logger.info_once(
++            "Qwen3DSpark turbo installed: %d linears on DraftGemm, fused_kv=%s, "
++            "comm=%s, fused_markov=%s",
++            n_gemm,
++            fused_kv,
++            "unicast_mailbox" if comm is not None else "stock",
++            use_markov,
++        )
+ 
+     def map_draft_to_target(self, draft_ids: torch.Tensor) -> torch.Tensor:
+         # Map draft-vocab ids to target ids (identity for full-vocab drafts).
+diff --git a/vllm/model_executor/warmup/kernel_warmup.py b/vllm/model_executor/warmup/kernel_warmup.py
+--- a/vllm/model_executor/warmup/kernel_warmup.py
++++ b/vllm/model_executor/warmup/kernel_warmup.py
+@@ -451,7 +451,8 @@
+         _b_tuple = tuple(int(x) for x in _only_b.split(",") if x.strip())
+         _max_b = max(_b_tuple)
+         logger.info("KIMI_FI_ONLY_BUCKETS: tuning ONLY %s (num_tokens=%d)", _b_tuple, _max_b)
+-        with fi_utils.autotune(tuning_buckets=_b_tuple, round_up=True):
++        # KIMI_OPT_9_SKIP_BF16_GEMM
++        with fi_utils.autotune(tuning_buckets=_b_tuple, round_up=True, skip_ops={"bf16_gemm"}):
+             runner._dummy_run(num_tokens=_max_b, skip_eplb=True, is_profile=True, randomize_inputs=True, **dummy_run_kwargs)
+         return
+     for num_tokens in _flashinfer_autotune_token_counts(runner):
+@@ -598,7 +599,11 @@
+     else:
+         cache_path = resolve_rank_flashinfer_autotune_file(runner)
+         # KIMI_OPT_FI_PRELOAD_v1
++        # KIMI_OPT_9_EXACT_CACHE_FIRST
++        _exact_dir = __import__("os").environ.get("KIMI_FI_EXACT_CACHE_DIR", "")
+         _preload_dir = __import__("os").environ.get("KIMI_FI_PRELOAD_DIR", "")
++        if _exact_dir and (__import__("os").path.exists(__import__("os").path.join(_exact_dir, __import__("os").path.basename(cache_path))) or __import__("os").path.exists(__import__("os").path.join(_exact_dir, "autotune_configs_dp0_rank0.json"))):
++            _preload_dir = _exact_dir
+         if _preload_dir:
+             import os as _os, shutil as _shutil
+             _src = _os.path.join(_preload_dir, _os.path.basename(cache_path))
+@@ -633,7 +638,22 @@
+                 # HiSparse hot-buffer attention is bounded by decode batch
+                 # size, not the prefill-sized batch used for the full model.
+                 autotune_hisparse_flashinfer_attention(runner)
+-            if not cache_hit:
++            # KIMI_OPT_9_FORCE_INCREMENTAL_TUNE
++            _need_inc = False
++            if cache_hit and __import__("os").environ.get("KIMI_FI_FORCE_TUNE", "0") == "1":
++                _ob = __import__("os").environ.get("KIMI_FI_ONLY_BUCKETS", "").strip()
++                if _ob:
++                    _need_ms = [int(x) for x in _ob.split(",") if x.strip()]
++                    _cache_keys_str = " ".join(str(k) for k in tuner.profiling_cache.keys())
++                    # KIMI_OPT_11_CACHE_KEY_CHECK: match both tuple shape and opt=m representations
++                    _missing = [m for m in _need_ms if (f"({m}, 3584)" not in _cache_keys_str and f"opt={m}" not in _cache_keys_str)]
++                    if _missing:
++                        _need_inc = True
++                        if is_leader:
++                            logger.info("[kimi-fi-moe] missing finalized MoE buckets %s in cache -> running incremental autotune!", _missing)
++                    elif is_leader:
++                        logger.info("[kimi-fi-moe] all target buckets %s already present in cache (0s load)!", _need_ms)
++            if not cache_hit or _need_inc:
+                 _run_flashinfer_autotune_dummy_runs(runner, skip_attn=skip_attn)
+             replayssm_autotune_warmup(runner)
+             # KIMI_OPT_FI_PRELOAD_SKIP_QKVG_v1
+@@ -653,3 +673,18 @@
+             world.barrier()
+     elif tuner._dirty:
+         tuner.save_configs(str(cache_path))
++        # KIMI_OPT_9_PERSIST_AND_LOG
++        _exact_dir = __import__("os").environ.get("KIMI_FI_EXACT_CACHE_DIR", "")
++        if _exact_dir:
++            import os as _os, shutil as _shutil
++            try:
++                _os.makedirs(_exact_dir, exist_ok=True)
++                _shutil.copy2(str(cache_path), _os.path.join(_exact_dir, _os.path.basename(str(cache_path))))
++            except OSError:
++                pass
++            if is_leader:
++                logger.info("[kimi-fi-moe] saved enriched autotune cache -> %s", _exact_dir)
++                for _k, _v in sorted((str(k), v) for k, v in tuner.profiling_cache.items()):
++                    if "trtllm_fp4_block_scale_moe" in _k and any(f"(({m}, 3584)," in _k for m in (160, 320, 480)):
++                        if ", 640)," in _k or ", 896)," in _k or ", 600)," in _k:
++                            logger.info("[kimi-fi-moe] tuned %s -> %s", _k[:110], _v)
+diff --git a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/lamport_copy.py b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/lamport_copy.py
+--- a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/lamport_copy.py
++++ b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/lamport_copy.py
+@@ -172,6 +172,9 @@
+     )
+ 
+ 
++_LAMPORT_HOIST_PEERS = __import__("os").environ.get("VLLM_KIMI_K3_LAMPORT_HOIST_PEERS", "0") == "1"  # KIMI_OPT_12B_HOIST_FLAG
++
++
+ class LamportCopyUnicast:
+     """Unicast build of LamportCopy: forward this rank's shard, then consume.
+ 
+@@ -242,6 +245,18 @@
+         row_vectors = cutlass.Int64(self.row_vectors)
+         own_first_vector = cutlass.Int64(self.rank * self.shard_vectors)
+ 
++        # KIMI_OPT_12B_HOIST_PEERS: hoist 7 peer mailbox pointers into registers once per thread!
++        peer_bases = []
++        if cutlass.const_expr(_LAMPORT_HOIST_PEERS):
++            for step in cutlass.range_constexpr(1, self.tp_size):
++                peer = (self.rank + step) % self.tp_size
++                peer_bases.append(
++                    cute.arch.load(
++                        (peer_ptrs.iterator + peer).llvm_ptr,
++                        cutlass.Int64,
++                    )
++                )
++
+         # Phase 1: this rank's shard, written by the local up-projection.
+         own_fragments = cutlass.Int64(m) * shard_vectors
+         fragment = thread
+@@ -261,13 +276,17 @@
+ 
+             # Same offset in every peer's mailbox; start at rank + 1 so the
+             # ranks spread over different peers.
+-            for step in cutlass.range_constexpr(1, self.tp_size):
+-                peer = (self.rank + step) % self.tp_size
+-                peer_base = cute.arch.load(
+-                    (peer_ptrs.iterator + peer).llvm_ptr,
+-                    cutlass.Int64,
+-                )
+-                store_global_u32x4(peer_base + element * 2, packed, volatile=True)
++            if cutlass.const_expr(_LAMPORT_HOIST_PEERS):
++                for step in cutlass.range_constexpr(self.tp_size - 1):
++                    store_global_u32x4(peer_bases[step] + element * 2, packed, volatile=True)
++            else:
++                for step in cutlass.range_constexpr(1, self.tp_size):
++                    peer = (self.rank + step) % self.tp_size
++                    peer_base = cute.arch.load(
++                        (peer_ptrs.iterator + peer).llvm_ptr,
++                        cutlass.Int64,
++                    )
++                    store_global_u32x4(peer_base + element * 2, packed, volatile=True)
+ 
+             destination = cutlass.Int64((local_output.iterator + element).toint())
+             store_global_u32x4(destination, packed, volatile=False)
+diff --git a/vllm/models/kimi_k3/nvidia/ops/latent_moe_tail.py b/vllm/models/kimi_k3/nvidia/ops/latent_moe_tail.py
+--- a/vllm/models/kimi_k3/nvidia/ops/latent_moe_tail.py
++++ b/vllm/models/kimi_k3/nvidia/ops/latent_moe_tail.py
+@@ -20,9 +20,10 @@
+ _MMA_TILER_MN = (64, 32)
+ _GEMM_CLUSTER_MN = (1, 8)
+ _B_PRIME_STAGES = 2
+-_COLLECTIVE_TOKEN_CTAS = 32
+-_LAMPORT_COPY_CTAS = 32
+-_LAMPORT_COPY_THREADS = 128
++# KIMI_OPT_12B_TAIL_CTAS: env-controlled collective & LamportCopy CTA/thread geometry
++_COLLECTIVE_TOKEN_CTAS = int(__import__("os").environ.get("KIMI_TAIL_COLLECTIVE_CTAS", "32"))
++_LAMPORT_COPY_CTAS = int(__import__("os").environ.get("KIMI_TAIL_LAMPORT_CTAS", "32"))
++_LAMPORT_COPY_THREADS = int(__import__("os").environ.get("KIMI_TAIL_LAMPORT_THREADS", "128"))
+ _SUPPORTED_TP_SIZES = (8, 16)
+ 
+ 
+diff --git a/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/commit.py b/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/commit.py
+--- a/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/commit.py
++++ b/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/commit.py
+@@ -52,11 +52,19 @@
+ MAX_HEADS_PER_CTA = 8
+ 
+ 
++_COMMIT_EVICT = __import__("os").environ.get("VLLM_KIMI_K3_KDA_TC_EVICT_FIRST", "0") == "1"  # KIMI_OPT_12_COMMIT_EVICT
++
++
+ @asm()
+ def store_bulk(dst, src, size):
+     """Bulk store of ``size`` bytes from shared memory, in this thread's bulk group."""
+-    code = "cp.async.bulk.global.shared::cta.bulk_group [$0], [$1], $2; "
+-    code += "cp.async.bulk.commit_group;"
++    if _COMMIT_EVICT:
++        code = "{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
++        code += "cp.async.bulk.global.shared::cta.bulk_group.L2::cache_hint [$0], [$1], $2, pol; "
++        code += "cp.async.bulk.commit_group; }"
++    else:
++        code = "cp.async.bulk.global.shared::cta.bulk_group [$0], [$1], $2; "
++        code += "cp.async.bulk.commit_group;"
+     return code, "l,r,r,~{memory}", (dst, src, Int32(size))
+ 
+ 
+@@ -167,7 +175,7 @@
+                     cute.AddressSpace.gmem,
+                     assumed_align=16,
+                 )
+-                copy_g2s(tiles.iterator, page0, size=PAGE_BYTES, barrier=bars.iterator)
++                copy_g2s(tiles.iterator, page0, size=PAGE_BYTES, barrier=bars.iterator, evict_first=_COMMIT_EVICT)  # KIMI_OPT_12_COMMIT_G2S0
+ 
+             for h in cutlass.range(HEADS_PER_CTA):
+                 head = first_head + h
+@@ -193,6 +201,7 @@
+                             page,
+                             size=PAGE_BYTES,
+                             barrier=bars.iterator + nxt,
++                            evict_first=_COMMIT_EVICT,  # KIMI_OPT_12_COMMIT_G2SN
+                         )
+ 
+                 corr = cute.make_tensor(
+diff --git a/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/verify_ws.py b/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/verify_ws.py
+--- a/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/verify_ws.py
++++ b/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/verify_ws.py
+@@ -66,7 +66,14 @@
+ # Compute threads that load and activate the betas: past the Q * Q + 2 Q (at
+ # most 80) threads that reduce the couplings and norms.
+ BETA_TID = 96
+-CTAS_PER_SM = 3  # shared memory bound (~60 KB per CTA)
++CTAS_PER_SM = int(__import__("os").environ.get("VLLM_KIMI_K3_KDA_TC_CTAS_PER_SM", "3"))  # KIMI_OPT_12_KDA_TC_CTAS
++_EVICT_FIRST = __import__("os").environ.get("VLLM_KIMI_K3_KDA_TC_EVICT_FIRST", "0") == "1"
++
++
++@asm(Int64, pure=True)
++def l2_evict_first():
++    """64-bit L2::evict_first cache policy for one-time-use streaming SSM states."""
++    return "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;", "=l", ()
+ CONV_W = 4  # conv taps
+ 
+ 
+@@ -188,7 +195,11 @@
+             cute.group_modes(s_state, 0, 2),
+             cute.group_modes(g_state, 0, 2),
+         )
+-        cute.copy(tma_atom, t_gmem, t_smem, tma_bar_ptr=barrier)
++        # KIMI_OPT_12_KDA_TC_EVICT_LOAD
++        if cutlass.const_expr(_EVICT_FIRST):
++            cute.copy(tma_atom, t_gmem, t_smem, tma_bar_ptr=barrier, cache_policy=l2_evict_first())
++        else:
++            cute.copy(tma_atom, t_gmem, t_smem, tma_bar_ptr=barrier)
+ 
+     @cute.kernel
+     def kernel(self, args, tma_atom: cute.CopyAtom, tma_tensor: cute.Tensor):
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/primitives.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/primitives.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/primitives.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/primitives.py
+@@ -657,6 +657,28 @@
+ 
+ 
+ @asm()
++def store_bf16x4(pointer, values, when=None, *, evict: bool = False):
++    """KIMI_KDA_BF16_STORE: pack 4 FP32 values to 4 BF16 (2x u32) and store 8 bytes."""
++    body = (
++        "{ .reg .b32 p0, p1; "
++        "cvt.rn.bf16x2.f32 p0, $2, $1; "
++        "cvt.rn.bf16x2.f32 p1, $4, $3; "
++    )
++    if evict:
++        body += ".reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
++        st = "st.global.L2::cache_hint.v2.u32 [$0], {p0, p1}, pol;"
++    else:
++        st = "st.global.v2.u32 [$0], {p0, p1};"
++    if when is None:
++        return body + st + " }", "l,f,f,f,f", (pointer, *values)
++    return (
++        body + ".reg .pred p; setp.ne.b32 p, $5, 0; @p " + st + " }",
++        "l,f,f,f,f,r",
++        (pointer, *values, Int32(when)),
++    )
++
++
++@asm()
+ def store_gate_mailbox(pointer, bits: Uint16):
+     return "st.relaxed.gpu.global.u16 [$0], $1;", "l,h,~{memory}", (pointer, bits)
+ 
+@@ -752,8 +774,9 @@
+         policy = ".reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
+         hint, tail = ".L2::cache_hint", ", pol"
+     if barrier is None:
+-        assert size == 16
+-        code = f"cp.async.cg.shared.global{hint} [$0], [$1], 16{tail};"
++        assert size in (8, 16)
++        cache_op = "cg" if size == 16 else "ca"
++        code = f"cp.async.{cache_op}.shared.global{hint} [$0], [$1], {size}{tail};"
+     else:
+         operands.append(barrier)
+         if not isinstance(size, int):
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_fi.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_fi.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_fi.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_fi.py
+@@ -72,8 +72,8 @@
+ # heads (TP) the policy's prims_ts batches err as trtllm-gen's (0.91-1.0x).
+ FI_KERNEL = {
+     "tp": "1-9:trtllm,10-16:prims_ts,17-29:trtllm,30-39:prims_ts,40-63:trtllm,"
+-    "64:prims_ts,65-320:trtllm",
+-    "dcp": "1-19:prims_ts,20-39:trtllm,40-320:prims_ts",
++    "64:prims_ts,65-1024:trtllm",  # KIMI_DSA_FI_KERNEL_1024
++    "dcp": "1-19:prims_ts,20-39:trtllm,40-1024:prims_ts",
+ }
+ # prims_ts plans: a plan serves any batch up to its rows, and FlashInfer picks its
+ # split-KV schedule from them and from the top-k width, so a batch runs on the plan
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/overlap.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/overlap.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/overlap.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/overlap.py
+@@ -78,11 +78,12 @@
+ #   (MlaQuery front 147.0); R32 fork 169.9 / 184.7, wait 183.6 / 190.6; R48 wait
+ #   207.5 / 219.4, fork 233.6 / 249.8; R64 wait 250.0, fork 295.5, front 320.1
+ #   (MlaQuery front 271.8).
++# KIMI_DSA_OVERLAP_1024
+ QUERY_OVERLAP = {
+-    "tp": "1-20:late_front,21-320:fork",
+-    "dcp": "1-320:front",
+-    "dcp_split": "1-239:fork,240-320:wait",
+-    "tp1": "1-320:fork",
++    "tp": "1-20:late_front,21-1024:fork",
++    "dcp": "1-1024:front",
++    "dcp_split": "1-239:fork,240-1024:wait",
++    "tp1": "1-1024:fork",
+ }
+ # TP without the fused indexer (the late modes follow its select): the TP table the
+ # stack ran before them.
+@@ -105,7 +106,11 @@
+     topology = "tp1" if wide else "dcp" if dcp else "tp"
+     if split and dcp and not wide:
+         topology = "dcp_split"
+-    policy = policy or QUERY_OVERLAP[topology]
++    # KIMI_OPT_9B_DSA_OVERLAP_SPLIT
++    if policy is None and topology == "dcp_split":
++        policy = __import__("os").environ.get("VLLM_KIMI_K3_DSA_OVERLAP_SPLIT") or QUERY_OVERLAP[topology]
++    else:
++        policy = policy or QUERY_OVERLAP[topology]
+     mode = policy if policy in MODES else batch_table(policy).get(batch, "fork")
+     modes = WIDE_MODES if wide else MODES
+     if mode not in modes:
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/kernel.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/kernel.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/kernel.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/kernel.py
+@@ -24,8 +24,9 @@
+     mma_into,
+     push_float,
+     smem_words,
++    store_bf16x4,
+     store_f32x4,
+-    unpack_bf16,
++    unpack_bf16,  # KIMI_KDA_BF16_KERNEL_IMP
+     wait,
+     warp_sum,
+     zeros,
+@@ -38,6 +39,9 @@
+ load_staged = partial(
+     load_words, count=4, shared=True, mutable=True, result_type=Float32, word_type="f32"
+ )
++# KIMI_KDA_BF16_LOADERS
++load_state_bf16x4 = partial(load_words, count=2, mutable=True, word_type="u32")
++load_staged_bf16x4 = partial(load_words, count=2, shared=True, mutable=True, word_type="u32")
+ 
+ 
+ # The stock composed decode's Triton math (causal_conv1d_update, fused_recurrent_kda,
+@@ -168,14 +172,16 @@
+         self.early, self.staged = bool(early), early >= 2
+         self.gate_staged, self.tokens = early == 3, tokens
+         assert gate_mode != 2 or not (early or cluster)
+-        assert tokens == 1 or not (self.staged or gate_mode == 2 or cluster == 16)
++        # KIMI_OPT_11_KDA_SPEC_STAGED_INIT: allow early=2 TMA state staging for T>1 when all passes fit in history
++        assert tokens == 1 or not (self.gate_staged or gate_mode == 2 or cluster == 16)
+         # B1 releases dependents at entry.
+         self.trigger_at_entry = batch == 1
+         self.cluster = cluster or (8 if batch == 1 else 4)
+         self.lanes_per_row = lanes or (8 if batch <= (4 if heads == 6 else 2) else 16)
+         self.rows, self.groups = 128 // self.cluster, 128 // self.lanes_per_row
+         self.passes = (self.rows + self.groups - 1) // self.groups
+-        self.wave = min(4, self.passes) if self.staged else self.passes
++        assert tokens == 1 or not self.staged or self.passes <= 4
++        self.wave = self.passes if self.tokens > 1 else (min(4, self.passes) if self.staged else self.passes)
+         self.chunks = 32 // self.lanes_per_row
+         assert not self.gate_staged or self.rows >= 64
+         self.evict = bool(evict)  # staged state traffic marked L2 evict-first
+@@ -231,8 +237,9 @@
+             if cutlass.const_expr(owned > 1):  # one output barrier per owned token
+                 barrier = smem.allocate(8 * owned, 8)
+                 barrier = cute.recast_ptr(barrier, dtype=cutlass.Uint64)
++            is_bf16: cutlass.Constexpr = state.element_type == BFloat16  # KIMI_KDA_BF16_STAGED
+             if cutlass.const_expr(self.staged):
+-                staged = alloc(smem, Float32, (self.rows, 128), align=128)
++                staged = alloc(smem, BFloat16 if is_bf16 else Float32, (self.rows, 128), align=128)
+                 state_barrier = smem.allocate(cutlass.Uint64, 8)
+             gate_rows = None
+             if cutlass.const_expr(self.gate_staged):  # [copy, lane] 16-byte slots
+@@ -261,7 +268,7 @@
+                     if thread == 0:
+                         cute.arch.mbarrier_init(state_barrier, 1)
+                         cute.arch.mbarrier_init_fence()
+-                        size = self.rows * 512
++                        size = self.rows * (256 if is_bf16 else 512)  # KIMI_KDA_BF16_STATE_LOAD
+                         cute.arch.mbarrier_arrive_and_expect_tx(state_barrier, size)
+                         src, policy = state_row(0, 0), dict(evict_first=self.evict)
+                         copy_g2s(staged.iterator, src, size, state_barrier, **policy)
+@@ -270,7 +277,13 @@
+                     if row < self.rows:
+                         for j in cutlass.range_constexpr(self.chunks):
+                             column = 4 * (group_lane + self.lanes_per_row * j)
+-                            values = load_f32x4(state_row(row, column))
++                            if cutlass.const_expr(is_bf16):
++                                w0, w1 = load_state_bf16x4(state_row(row, column))
++                                v0, v1 = unpack_bf16(w0)
++                                v2, v3 = unpack_bf16(w1)
++                                values = (v0, v1, v2, v3)
++                            else:
++                                values = load_f32x4(state_row(row, column))
+                             for e in cutlass.range_constexpr(4):
+                                 history[p, j, e] = values[e]
+                 # BF16 or FP32 conv state (every tap a BF16 input, exact in both).
+@@ -406,9 +419,10 @@
+                     current, ready = ready, operands(t + 1) if t + 1 < T else None
+                     # Butterfly order: interleave rows per level, publish before state.
+                     dots = cute.make_rmem_tensor(self.passes, Float32)
+-                    if cutlass.const_expr(self.staged):
++                    # KIMI_OPT_11_KDA_SPEC_STAGED_T0: load TMA-staged state only on t == 0; t >= 1 evolve history in regs!
++                    if cutlass.const_expr(self.staged and t == 0):
+                         wait(state_barrier)
+-                    source = staged if self.staged else None
++                    source = staged if (self.staged and t == 0) else None
+                     owner, bar = t % self.cluster, advance(barrier, t // self.cluster)
+                     for start in cutlass.range_constexpr(0, self.passes, self.wave):
+                         stop = min(start + self.wave, self.passes)
+@@ -446,7 +460,7 @@
+                             rows = partial(state_row, s=page(writes[t]))
+                             when = None if T == 1 else writes[t] > 0
+                             span = (start, stop)
+-                            self.store_rows(history, rows, span, lanes, when)
++                            self.store_rows(history, rows, span, lanes, when, is_bf16=is_bf16)  # KIMI_KDA_BF16_STORECALL
+                 if thread < self.rows:
+                     channel = 2 * dim + value_channel
+                     window = (
+@@ -484,9 +498,8 @@
+                                     conv_page[channel, i] = conv_type(value)
+ 
+     @cute.jit
+-    def store_rows(self, history, state_row, span, lanes, when=None):
+-        """Store the passes in ``span`` of the CTA's state rows (``when``: predicated
+-        on it, without branches)."""
++    def store_rows(self, history, state_row, span, lanes, when=None, is_bf16: cutlass.Constexpr[bool] = False):
++        """KIMI_KDA_BF16_STOREROWS: Store the passes in ``span`` of the CTA's state rows."""
+         (start, stop), (group, group_lane) = span, lanes
+         for p in cutlass.range_constexpr(start, stop):
+             row = p * self.groups + group
+@@ -495,13 +508,18 @@
+                     column = 4 * (group_lane + self.lanes_per_row * j)
+                     values = [history[p, j, e] for e in range(4)]
+                     pointer = state_row(row % self.rows, column)
+-                    store_f32x4(pointer, values, when=when & (row < self.rows))
++                    if cutlass.const_expr(is_bf16):
++                        store_bf16x4(pointer, values, when=when & (row < self.rows))
++                    else:
++                        store_f32x4(pointer, values, when=when & (row < self.rows))
+             elif row < self.rows:
+                 for j in cutlass.range_constexpr(self.chunks):
+                     column = 4 * (group_lane + self.lanes_per_row * j)
+                     pointer = state_row(row, column)
+                     row_values = [history[p, j, e] for e in range(4)]
+-                    if cutlass.const_expr(self.evict):
++                    if cutlass.const_expr(is_bf16):
++                        store_bf16x4(pointer, row_values, evict=self.evict)
++                    elif cutlass.const_expr(self.evict):
+                         store_evict_f32x4(pointer, row_values)
+                     else:
+                         store_f32x4(pointer, row_values)
+@@ -519,7 +537,14 @@
+                 row = (p * self.groups + group) % self.rows
+                 for j in cutlass.range_constexpr(self.chunks):
+                     column = 4 * (lane + self.lanes_per_row * j)
+-                    values = load_staged(staged.iterator + (row * 128 + column))
++                    # KIMI_KDA_BF16_STAGED_READ
++                    if cutlass.const_expr(staged.element_type == BFloat16):
++                        w0, w1 = load_staged_bf16x4(staged.iterator + (row * 128 + column))
++                        v0, v1 = unpack_bf16(w0)
++                        v2, v3 = unpack_bf16(w1)
++                        values = (v0, v1, v2, v3)
++                    else:
++                        values = load_staged(staged.iterator + (row * 128 + column))
+                     for e in cutlass.range_constexpr(4):
+                         history[p, j, e] = values[e]
+         for p in cutlass.range_constexpr(start, stop):
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/prepared.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/prepared.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/prepared.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/prepared.py
+@@ -172,6 +172,18 @@
+                 return KdaFusedWS(heads, tokens, mode, has_bias, *streamed, ctas)
+         return KdaFused(heads, tokens, gate_mode % 2, has_bias, fused_split(items))
+     sms = torch.cuda.get_device_properties(device).multi_processor_count
++    # KIMI_KDA_BF16_CORE_DISPATCH: route BF16 state directly to BF16-enabled KdaWide / KdaSplit
++    if specs[9][2] == torch.bfloat16:
++        mode = gate_mode % 2
++        if wide(heads, requests, tokens, record):
++            return KdaWide(heads, tokens, record, mode, has_bias, 2 * sms)
++        table = SCHEDULE if tokens == 1 else SPEC_SCHEDULE
++        _spec_ov = __import__("os").environ.get("VLLM_KIMI_K3_KDA_SPEC_SCHEDULE") if (tokens > 1 and heads == 12) else None  # KIMI_OPT_11_KDA_SPEC_SCHED
++        schedule = batch_table(_spec_ov if _spec_ov is not None else table.get(heads, ""))
++        schedule = schedule.get(requests, (0, 0, 0)) if gate_mode != 2 else (0,) * 3
++        if schedule[0] >= 2 and specs[9][1][-2:] != (128, 1):
++            schedule = (1, *schedule[1:4])
++        return KdaSplit(heads, requests, gate_mode, has_bias, schedule, tokens, record)
+     streamed = stream_layout(specs, tokens)
+     mode = gate_mode % 2
+     small = kind == "record" and WS_SMALL <= items < WS_SMALL_END
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/wide.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/wide.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/wide.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/wide.py
+@@ -33,8 +33,10 @@
+     mma_into,
+     mul2,
+     prefetch_bytes,
++    store_bf16x4,
+     store_f32x4,
+-    warp_sum,
++    unpack_bf16,
++    warp_sum,  # KIMI_KDA_BF16_WIDE_IMP
+     zeros,
+ )
+ from .kernel import (
+@@ -52,6 +54,8 @@
+ load_shared_f32x4 = partial(
+     load_words, count=4, shared=True, mutable=True, result_type=Float32, word_type="f32"
+ )
++# KIMI_KDA_BF16_WIDE_LOADER
++load_shared_bf16x4 = partial(load_words, count=2, shared=True, mutable=True, word_type="u32")
+ 
+ THREADS = 256  # 8 warps; thread 2 i + h owns keys 8 c + 4 h + [0, 4) of state row i
+ ROWS = 2  # state rows per thread: g and g + 64
+@@ -122,15 +126,16 @@
+             # State rows first, independent of the predecessor: cp.async into
+             # thread-private slots [chunk, thread] (conflict-free reads later), so
+             # the registers stay free for the input phase.
++            is_bf16: cutlass.Constexpr = state.element_type == BFloat16  # KIMI_KDA_BF16_WIDE_G2S_LOAD
+             base_row, lane_in = tid // LANES, tid % LANES
+             page = state[Int64(slot), None, None, None]
+-            staged = alloc(smem, Float32, (ROWS * KCHUNKS, THREADS, 4), align=128)
++            staged = alloc(smem, BFloat16 if is_bf16 else Float32, (ROWS * KCHUNKS, THREADS, 4), align=128)
+             for r in cutlass.range_constexpr(ROWS):
+                 for c in cutlass.range_constexpr(KCHUNKS):
+                     source = at(
+                         page, head, base_row + 64 * r, 4 * (lane_in + LANES * c)
+                     )
+-                    copy_g2s(staged[r * KCHUNKS + c, tid, None].iterator, source)
++                    copy_g2s(staged[r * KCHUNKS + c, tid, None].iterator, source, 8 if is_bf16 else 16)
+             cute.arch.cp_async_commit_group()
+ 
+             # Convolution operands: threads 0-127 the q and k channels, 128-255 v.
+@@ -256,9 +261,16 @@
+             history = cute.make_rmem_tensor((ROWS, KCHUNKS, 4), Float32)
+             for r in cutlass.range_constexpr(ROWS):
+                 for c in cutlass.range_constexpr(KCHUNKS):
+-                    values = load_shared_f32x4(
+-                        staged[r * KCHUNKS + c, tid, None].iterator
+-                    )
++                    # KIMI_KDA_BF16_WIDE_UNPACK
++                    if cutlass.const_expr(is_bf16):
++                        w0, w1 = load_shared_bf16x4(staged[r * KCHUNKS + c, tid, None].iterator)
++                        v0, v1 = unpack_bf16(w0)
++                        v2, v3 = unpack_bf16(w1)
++                        values = (v0, v1, v2, v3)
++                    else:
++                        values = load_shared_f32x4(
++                            staged[r * KCHUNKS + c, tid, None].iterator
++                        )
+                     for e in cutlass.range_constexpr(4):
+                         history[r, c, e] = values[e]
+             for t in cutlass.range_constexpr(T):
+@@ -315,7 +327,11 @@
+                                 row_values = [history[r, c, e] for e in range(4)]
+                                 key = 4 * (lane_in + LANES * c)
+                                 pointer = at(destination, head, base_row + 64 * r, key)
+-                                store_f32x4(pointer, row_values)
++                                # KIMI_KDA_BF16_WIDE_STORE
++                                if cutlass.const_expr(is_bf16):
++                                    store_bf16x4(pointer, row_values)
++                                else:
++                                    store_f32x4(pointer, row_values)
+             cute.arch.barrier()
+             cute.arch.barrier()
+ 
+@@ -357,7 +373,8 @@
+                 slot = slots[r, args[17][r] - 1]
+             if slot > 0:
+                 page = state[Int64(slot), None, None, None]
+-                prefetch_bytes(at(page, h, 0, 0), 128 * 128 * 4)
++                # KIMI_KDA_BF16_WIDE_PREFETCH
++                prefetch_bytes(at(page, h, 0, 0), 128 * 128 * (2 if state.element_type == BFloat16 else 4))
+ 
+     @cute.jit
+     def lane_sum(self, value):
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/dcp.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/dcp.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/dcp.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/dcp.py
+@@ -77,7 +77,11 @@
+ # served numerics stay those of the BF16 exchange until a gsm8k run gates "proj"
+ # (then lower it to 40). The DcpBox allocates the "proj" mailbox and the layers
+ # gather W_UV only when a batch up to its cap uses "proj".
+-PARTIALS_DEFAULT = {"mla": "1-64:bf16,65-320:proj", "dsa": "1-159:bf16,160-320:proj"}
++# KIMI_DSA_PARTIALS_ENV
++PARTIALS_DEFAULT = {
++    "mla": "1-64:bf16,65-1024:proj",
++    "dsa": __import__("os").environ.get("VLLM_KIMI_K3_DSA_PARTIALS", "1-159:bf16,160-1024:proj"),
++}
+ 
+ 
+ def resolve_partials(spec, kind):
+@@ -277,11 +281,24 @@
+         self.tiles = tiles = (batch + 15) // 16
+         if self.projected:
+             # Rows each projecting step stages and pushes (16-row MMA blocks).
+-            self.prows = min(PROJ_ROWS, tiles * 16)
+-            merge = min(tiles, max(1, (sms - size * heads) // heads))
+-            self.grid = (heads, size + merge, 1)
+-            # One CTA per SM at most (the progress argument above).
+-            assert heads * (size + merge) <= sms, (self.grid, sms)
++            # KIMI_OPT_11_DCP_PROJ_ROWS_WIDE
++            _pr_wide = int(__import__("os").environ.get("VLLM_KIMI_K3_DCP_PROJ_ROWS_WIDE", "32"))
++            _pr = _pr_wide if batch >= 256 else PROJ_ROWS
++            self.prows = min(_pr, tiles * 16)
++            # KIMI_OPT_12_DCP_PREPROJ_2CTA: when preprojected=True (all 23 DSA layers), SMEM is 512 B (not 44-87 KB),
++            # so 2 CTAs/SM fit concurrently and merge CTAs can scale up to 4x!
++            _p2 = self.preprojected and __import__("os").environ.get("VLLM_KIMI_K3_DCP_PREPROJ_2CTA", "0") == "1"
++            if _p2:
++                _max_m = int(__import__("os").environ.get("VLLM_KIMI_K3_DCP_PREPROJ_MAX_MERGE", "16"))
++                _cap_ctas = 2 * sms
++                merge = min(tiles, _max_m, max(1, (_cap_ctas - size * heads) // heads))
++                self.grid = (heads, size + merge, 1)
++                assert heads * (size + merge) <= _cap_ctas, (self.grid, _cap_ctas)
++            else:
++                merge = min(tiles, max(1, (sms - size * heads) // heads))
++                self.grid = (heads, size + merge, 1)
++                # One CTA per SM at most (the progress argument above).
++                assert heads * (size + merge) <= sms, (self.grid, sms)
+             return
+         if batch > 64:
+             tiles = min(tiles, max(1, sms // heads))
+@@ -381,8 +398,10 @@
+         H, D, R = self.heads, self.size, self.prows
+         merges: cutlass.Constexpr = self.grid[1] - D
+         smem = cutlass.utils.SmemAllocator()
+-        latent = alloc(smem, BFloat16, (R, 544), 128)
+-        values = alloc(smem, BFloat16, (R, 136), 16)
++        # KIMI_OPT_12_DCP_PREPROJ_SMEM: skip unused latent/values SMEM (44-87 KB) when preprojected=True!
++        if cutlass.const_expr(not self.preprojected):
++            latent = alloc(smem, BFloat16, (R, 544), 128)
++            values = alloc(smem, BFloat16, (R, 136), 16)
+         scales = alloc(smem, Float32, (16, D))
+         tid, _, _ = cute.arch.thread_idx()
+         head, y, _ = cute.arch.block_idx()
+@@ -793,7 +812,13 @@
+     args: tuple = (rows, rows_lse, lens, box, lbox, peers, peers, mailbox, w_uv)
+     args += (gate, totals, output, Int32(0), Int32(0), make_fake_stream())
+     with torch.accelerator.device_index(device):
+-        return cute.compile(value, *args)
++        code = cute.compile(value, *args)
++    # KIMI_OPT_12_DCP_PREPROJ_RESIDENCY: verify entire grid is strictly co-resident when > sms CTAs!
++    if value.preprojected and value.grid[0] * value.grid[1] > sms:
++        from ..common.host import check_residency
++        _dev_idx = device.index if hasattr(device, "index") else int(device)
++        check_residency(code, _dev_idx, value.grid[0] * value.grid[1], 512, "Kimi K3 DcpValue preproj 2CTA")
++    return code
+ 
+ 
+ _WORKSPACE: dict[tuple[torch.device, int], torch.Tensor] = {}
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/experts.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/experts.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/experts.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/experts.py
+@@ -715,6 +715,13 @@
+             if fc2:
+                 lo = cta * self.jobs * count // self.grid
+                 hi = (cta + 1) * self.jobs * count // self.grid
++                # KIMI_OPT_12_LIST_WINDOWS_STEAL: extend window 3 to cta+victims (identical to fetch_windows!)
++                if cutlass.const_expr(self.steal):
++                    stop = cta + self.victims + 1
++                    if stop > self.grid:
++                        stop = Int32(self.grid)
++                    if group:
++                        hi = stop * self.jobs * count // self.grid
+                 first, last = (start + lo // self.jobs, start + (hi - 1) // self.jobs)
+             unit = first + tid % 16
+             if (lo < hi) & (unit <= last):
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/experts_runtime.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/experts_runtime.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/experts_runtime.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/experts_runtime.py
+@@ -44,7 +44,8 @@
+     """B>8 experts read the unit table a one-CTA kernel builds after routing, beside
+     the fused shared expert (hidden at B9-32; at B64 its ~2.3 us after routing outlast
+     the shared expert)."""
+-    table = batch_table(PREGROUP[tp])
++    _pg_ov = __import__("os").environ.get("VLLM_KIMI_K3_PREGROUP") if tp == 8 else None  # KIMI_OPT_11_PREGROUP
++    table = batch_table(_pg_ov if _pg_ov is not None else PREGROUP[tp])
+     return batch > 64 or batch > 8 and bool(table.get(batch, 0))
+ 
+ 
+@@ -61,7 +62,8 @@
+ 
+ def stealing(batch):
+     """B>8 experts balance the FC2(B) tail by claims."""
+-    return batch > 8 and bool(batch_table(STEAL).get(batch, 0))
++    _st_ov = __import__("os").environ.get("VLLM_KIMI_K3_EXPERTS_STEAL")  # KIMI_OPT_12_EXPERTS_STEAL
++    return batch > 8 and bool(batch_table(_st_ov if _st_ov is not None else STEAL).get(batch, 0))
+ 
+ 
+ STEAL = "9-64:1"
+@@ -163,6 +165,10 @@
+         # one-wave tail; grouped B9-64 on 152.
+         grids = "3-4:148,5-6:128,7:132,9-64:152" if self.tp == 8 else ""
+         grids += f",65-{WIDE_ROWS}:152"  # wide: every SM
++        # KIMI_OPT_12_EXPERTS_GRIDS: optional env override for TP8 persistent expert grids
++        _gr_ov = __import__("os").environ.get("VLLM_KIMI_K3_EXPERTS_GRIDS") if self.tp == 8 else None
++        if _gr_ov is not None:
++            grids = _gr_ov
+         _sms = torch.cuda.get_device_properties(self.device).multi_processor_count
+         self.grid = min(self.grid, _sms)
+         self.grids = {k: min(v, _sms) for k, v in batch_table(grids).items()}
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/front.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/front.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/front.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/front.py
+@@ -462,18 +462,24 @@
+         self.scalars = tuple(map(c.Float32, (scale, beta, linear_beta)))
+         self.box: tuple = (to_cute(box.buffer), c.Int64(box.mc))
+         self.box += (c.Int32(box.rank * valid), c.Int32(box.rank * shard))
+-        from ...runtime.providers import padded_router
+-        bias = to_cute(padded_router(moe)[1])
++        if __import__("os").environ.get("VLLM_KIMI_K3_FREE_PADDED_ROUTER", "0") == "1":
++            from ...runtime.providers import padded_router_bias
++            bias = to_cute(padded_router_bias(moe))
++        else:
++            from ...runtime.providers import padded_router
++            bias = to_cute(padded_router(moe)[1])
+         dev, n = packed.device.index, packed.shape[0]
+         fused = batch_table(FUSED)
+         fused = {b for b in batches if b > 8 and counters is not None and fused.get(b)}
+         verify = q > 1
+-        split = batch_table(f"{SPLIT},{SPLITS[tp][verify]}")
++        _sp_ov = __import__("os").environ.get("VLLM_KIMI_K3_FRONT_SPLITS") if (tp == 8 and verify) else None  # KIMI_OPT_9B_FRONT_SPLITS
++        split = batch_table(f"{SPLIT},{_sp_ov if _sp_ov is not None else SPLITS[tp][verify]}")
+         self.split = {b: split[b] for b in fused if split.get(b)}  # down SMs
+         if fused:  # TMA maps and counters of the fused kernel
+             self.maps = weight_maps(gate_up, down)
+             self.fused = to_cute(self.maps, 64), to_cute(counters)
+-        merged = batch_table(MERGED[tp])
++        _m_spec = __import__("os").environ.get("VLLM_KIMI_K3_FRONT_MERGED") if tp == 8 else None  # KIMI_OPT_8B_FRONT_MERGED
++        merged = batch_table(_m_spec if _m_spec is not None else MERGED[tp])
+         self.merged = {b for b in self.split if merged.get(b)}
+         if self.merged:  # gate/up, down and front maps; unused RS arguments
+             self.merged_maps = weight_maps(gate_up, down, front=packed)
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail_runtime.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail_runtime.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail_runtime.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail_runtime.py
+@@ -54,7 +54,9 @@
+ 
+ 
+ def twoshot_batches(tp):
+-    table = batch_table(TWOSHOT.get(tp, ""))
++    # KIMI_CC_MOE_TAIL_TWOSHOT
++    spec = __import__("os").environ.get("VLLM_KIMI_K3_MOE_TAIL_TWOSHOT") if tp == 8 else None
++    table = batch_table(spec if spec is not None else TWOSHOT.get(tp, ""))
+     return {batch for batch, on in table.items() if on and batch > 8}
+ 
+ 
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py
+@@ -340,6 +340,8 @@
+         self.mailbox = OprojMailbox(*owner, (1, max(cap, 1), 3584 + 2 * 896))
+         empty = lambda s, t=torch.bfloat16: torch.empty(s, dtype=t, device=self.device)
+         self.ids, self.weights = empty((cap, 16), torch.int32), empty((cap, 16))
++        # KIMI_OPT_12_WIDE_ID_MAP: pre-allocated route_major identity map [cap, 16] int32 for fused unicast tail (32 KB)
++        self._kimi_id_map = torch.arange(cap * 16, dtype=torch.int32, device=self.device).view(cap, 16)
+         self.expanded = empty((0, 3584))  # the spec engine's rows (``reserve``)
+         self.bound = False
+         self.latent = empty((cap, 3584))  # this rank's routed latent partial
+@@ -387,21 +389,38 @@
+         self.norm = module.routed_expert_norm
+         self.routed = routed = module.experts.routed_experts
+         monolithic = getattr(routed.quant_method, "is_monolithic", False)
+-        from ...runtime.providers import padded_router
+-        self._padded_router_w, _padded_bias = padded_router(module)
+-        bias = to_cute(_padded_bias)
++        if __import__("os").environ.get("VLLM_KIMI_K3_FREE_PADDED_ROUTER", "0") == "1":
++            from ...runtime.providers import padded_router_bias
++            self._padded_router_w = None
++            bias = to_cute(padded_router_bias(module))
++        else:
++            from ...runtime.providers import padded_router
++            self._padded_router_w, _padded_bias = padded_router(module)
++            bias = to_cute(_padded_bias)
+         scale, renorm = module.routed_scaling_factor, module.moe_renormalize
+         scalars = tuple(map(cutlass.Float32, (scale, beta, linear_beta)))
+         dev = state.device.index
+         self.plans = {}
+         names = {}
+         _rt_spec = __import__("os").environ.get("VLLM_KIMI_K3_WIDE_ROUTING", ROUTING)
+-        self.shared, self.routing = batch_table(SHARED), batch_table(_rt_spec)
++        _sh_spec = __import__("os").environ.get("VLLM_KIMI_K3_WIDE_SHARED", SHARED)  # KIMI_CC_WIDE_SHARED
++        self.shared, self.routing = batch_table(_sh_spec), batch_table(_rt_spec)
++        # KIMI_OPT_12B_WIDE_TRTLLM_DEFER_INIT: when WIDE_TAIL_FUSION=1, WideMoE handles UnfinalizedMoEOutput
++        # from BOTH spec AND trtllm up to _k3_latent_moe_tail_op.contract.max_num_tokens!
++        _tail_op_init = getattr(module.experts, "_k3_latent_moe_tail_op", None)
++        _wide_tail_init = (
++            _tail_op_init is not None
++            and __import__("os").environ.get("VLLM_KIMI_K3_WIDE_TAIL_FUSION", "0") == "1"
++        )
+         for b in state.batches:
+             defers = routed.moe_config.should_defer_moe_finalize(b)
+-            names[b] = engine(b, defers or not monolithic)
++            _force_spec = (
++                defers
++                and not (_wide_tail_init and 1 <= b <= _tail_op_init.contract.max_num_tokens)
++            ) or not monolithic
++            names[b] = engine(b, _force_spec)
+             if names[b] == "spec" and self.shared.get(b) == "beside":
+-                experts.grids[b] = BESIDE_GRID
++                experts.grids[b] = int(__import__("os").environ.get("VLLM_KIMI_K3_BESIDE_GRID", str(BESIDE_GRID)))  # KIMI_OPT_11_BESIDE_GRID
+         state.reserve(max((b for b, n in names.items() if n == "spec"), default=0))
+         for b in state.batches:
+             name = names[b]
+@@ -504,8 +523,19 @@
+             routed = self.routed.forward_monolithic(latent, logits)
+             if where == "tail":
+                 shared = shared_expert(late)
++            # KIMI_OPT_12B_WIDE_TRTLLM_UNFINALIZED_TAIL: pass TRTLLM UnfinalizedMoEOutput straight into fused unicast tail!
++            from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
++            if isinstance(routed, UnfinalizedMoEOutput):
++                main.wait_event(state.events[2])
++                return module.experts._small_batch_tail(routed, shared, None)
+         else:
+-            logits = torch.mm(x, self._padded_router_w.t(), out_dtype=torch.float32)
++            # KIMI_OPT_10_WIDE_LAZY_MATMUL  # KIMI_OPT_11_WIDE_ZERO_VRAM_PRUNED_ROUTER: use native [E_l, 7168] (30% fewer FLOPs & 0 GiB copy!)
++            if self._padded_router_w is None:
++                _gw = self.module.gate.weight
++                _raw = torch.mm(x, _gw.t(), out_dtype=torch.float32)
++                logits = _raw if _gw.shape[0] == 896 else torch.nn.functional.pad(_raw, (0, 896 - _gw.shape[0]))
++            else:
++                logits = torch.mm(x, self._padded_router_w.t(), out_dtype=torch.float32)
+             kind, route, route_args, finalize, out, ids = plan
+             if kind == "listed":  # the plan is written from the latent: wait first
+                 main.wait_event(down_done)
+@@ -521,6 +551,24 @@
+             self.experts.run(latent, ids)
+             if where == "tail":
+                 shared = shared_expert(late)
++            _tail_op = getattr(module.experts, "_k3_latent_moe_tail_op", None)
++            if (
++                _tail_op is not None
++                and __import__("os").environ.get("VLLM_KIMI_K3_WIDE_TAIL_FUSION", "0") == "1"
++                and 1 <= b <= _tail_op.contract.max_num_tokens
++            ):
++                from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
++                main.wait_event(state.events[2])
++                return module.experts._small_batch_tail(
++                    UnfinalizedMoEOutput(
++                        gemm2_permuted=state.expanded[: b * 16],
++                        expert_weights=state.weights[:b],
++                        expanded_idx_to_permuted_idx=state._kimi_id_map[:b],
++                        route_major=True,
++                    ),
++                    shared,
++                    None,
++                )
+             finalize(*out, stream(state.device))
+             routed = state.latent[:b]
+         return self.tail(routed, shared)
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/prepared.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/prepared.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/prepared.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/prepared.py
+@@ -58,7 +58,9 @@
+ 
+ 
+ def twoshot_batches(tp):
+-    table = batch_table(TWOSHOT.get(tp, ""))
++    # KIMI_CC_OPROJ_TWOSHOT
++    spec = __import__("os").environ.get("VLLM_KIMI_K3_OPROJ_TWOSHOT") if tp == 8 else None
++    table = batch_table(spec if spec is not None else TWOSHOT.get(tp, ""))
+     return {batch for batch, on in table.items() if on}
+ 
+ 
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py b/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py
+@@ -282,7 +282,7 @@
+     """CTAs per gathered row: about one fragment per thread, at most ~1.5 waves of
+     256-thread CTAs in all (every CTA of the grid must be resident or done)."""
+     want = -(-frags_per_row // GATHER_THREADS)
+-    return max(1, min(want, 32, 192 // max(1, rows)))
++    return max(1, min(want, 32, 148 // max(1, rows)))
+ 
+ 
+ class LamportRows:
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/markov.py b/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/markov.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/markov.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/markov.py
+@@ -289,7 +289,7 @@
+ # scheduler, L2 at 17 %). They keep the last log, so that the keys round as in
+ # ``gumbel_noised_argmax`` (bit-equal; a fully precomputed noise is 1 ulp off on
+ # about a fifth of the keys). R1 k=4 graph with the noise kernel, us: 94 -> 82.
+-NOISE_ROWS = 32
++NOISE_ROWS = int(__import__("os").environ.get("VLLM_KIMI_K3_MARKOV_NOISE_ROWS", "32"))  # KIMI_OPT_11_MARKOV_NOISE_ROWS
+ NOISE_BLOCK = 1024
+ 
+ 
+@@ -303,6 +303,9 @@
+         self.nb = triton.cdiv(vocab, self.vb)
+         self.nb_pow2 = triton.next_power_of_2(self.nb)
+         dt = torch.float64 if use_fp64 else torch.float32
++        # KIMI_OPT_11_INIT_NO_FRAG: flush temporary dspark warmup segments before permanent FusedMarkov allocs
++        if not torch.cuda.is_current_stream_capturing():
++            torch.cuda.empty_cache()
+         self.bufs = (
+             torch.empty(max_rows, self.nb, dtype=dt, device=device),
+             torch.empty(max_rows, self.nb, dtype=torch.int64, device=device),
+@@ -323,6 +326,9 @@
+         on the seeds, the positions and the token ids, not on any logits), so it
+         runs beside the lm_head; ``join`` before the steps read it."""
+         if self.noise is None:
++            # KIMI_OPT_11_NOISE_NO_FRAG: flush temporary dspark warmup segments before permanent noise alloc
++            if not torch.cuda.is_current_stream_capturing():
++                torch.cuda.empty_cache()
+             self.noise = torch.empty(
+                 NOISE_ROWS * self.vocab, dtype=torch.float32, device=self.device
+             )
+@@ -367,7 +373,9 @@
+             noise_strides = (0, 0)
+         else:
+             noise_strides = (noise.stride(0), noise.stride(1))
+-        rb = RB
++        # KIMI_OPT_9B_MARKOV_RB: wider tensor-core tile (e.g. RB=32) for num_reqs > 16
++        _rb_wide = int(__import__("os").environ.get("VLLM_KIMI_K3_MARKOV_RB", "16"))
++        rb = _rb_wide if (_rb_wide > RB and num_reqs > RB) else RB
+         grid = (triton.cdiv(num_reqs, rb), self.nb)
+         idx_map = spec.sample_idx_mapping[: num_reqs * n_spec].view(num_reqs, n_spec)
+         sample_pos = spec.sample_pos[: num_reqs * n_spec].view(num_reqs, n_spec)
+@@ -455,6 +463,10 @@
+         return "a quantized Markov head"
+     if num_reqs < 1:
+         return "no requests"
++    # KIMI_OPT_8D_MARKOV_MAX_REQS
++    _max_r = int(__import__("os").environ.get("VLLM_KIMI_K3_MARKOV_MAX_REQS", "0"))
++    if _max_r > 0 and num_reqs > _max_r:
++        return f"num_reqs {num_reqs} > VLLM_KIMI_K3_MARKOV_MAX_REQS={_max_r}"
+     return None
+ 
+ 
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
+@@ -256,7 +256,9 @@
+         )
+         twoshot = TwoShot(*owner)
+         front_box = OprojMailbox(*owner, (1, 64, 3584 + 2 * 896))
+-        small_batch = small_batch_chain.SmallBatchBox(*owner)
++        # KIMI_OPT_10_DISABLE_SMALL_BATCH_BOX
++        _no_sb = __import__("os").environ.get("VLLM_KIMI_K3_DISABLE_SMALL_BATCH", "0") == "1"
++        small_batch = None if _no_sb else small_batch_chain.SmallBatchBox(*owner)
+         self.attention: dict[int, Attention] = {}
+         self.feed_forward: dict[int, Any] = {}
+         # Wide steps' MoE layers (moe.wide), sharing one scratch.
+@@ -288,9 +290,11 @@
+             moe = PreparedMoE(
+                 front, experts, tail, state, prefetch=prefetch, layer_idx=index
+             )
+-            moe.small_batch = small_batch_chain.SmallBatchChain(
+-                small_batch, module, experts, tail, index, beta, linear_beta, prefetch
+-            )
++            # KIMI_OPT_10_DISABLE_SMALL_BATCH_CHAIN
++            if small_batch is not None:
++                moe.small_batch = small_batch_chain.SmallBatchChain(
++                    small_batch, module, experts, tail, index, beta, linear_beta, prefetch
++                )
+             self.feed_forward[index] = moe
+             if wide_state is not None:
+                 args = (module, experts, wide_state, beta, linear_beta)
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/prefetch.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/prefetch.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/prefetch.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/prefetch.py
+@@ -161,7 +161,8 @@
+         self.events, self.pending, self.tables = {}, False, {}
+         self.ahead_tables: dict[tuple[int, int], torch.Tensor] = {}
+         urgent = partial(PreparedWeightRanges, carveout=100, priority=True)
+-        ahead = batch_table(EXPERTS_AHEAD[tp])
++        _ah_spec = __import__("os").environ.get("VLLM_KIMI_K3_EXPERTS_AHEAD") if tp == 8 else None  # KIMI_OPT_9B_EXPERTS_AHEAD
++        ahead = batch_table(_ah_spec if _ah_spec is not None else EXPERTS_AHEAD[tp])
+         following = batch_table(NEXT_ATTENTION[tp])
+         following = {b: cap for b, cap in following.items() if b not in ahead}
+         for position, layer in enumerate(layers):
+@@ -182,7 +183,8 @@
+                 # This layer's o-projection first: it runs right after the core.
+                 weights = (attention.o_proj.weight, packed[index], *shared, *up)
+                 ranges = urgent(weights, grid=32)
+-                batches = range(5, 9) if hasattr(attention, "in_proj_qkvgfab") else (8,)
++                _dsa_b5 = __import__("os").environ.get("VLLM_KIMI_K3_PREFETCH_DSA_B5", "0") == "1"  # KIMI_OPT_9B_PREFETCH_DSA_B5
++                batches = range(5, 9) if (_dsa_b5 or hasattr(attention, "in_proj_qkvgfab")) else (8,)
+                 self._add("attention_moe", index, batches, ranges)
+             if position + 1 < len(layers):
+                 weights = attention_weights(layers[position + 1].self_attn)
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
+@@ -30,7 +30,7 @@
+ # Rows the attention cores (MLA, DSA, their DCP mailboxes and scratch) can prepare:
+ # 64 requests x 5 DSpark verify tokens. The step stays at PREPARED_MAX rows until the
+ # KDA, MoE, o-projection and AttnRes providers serve wider batches.
+-ATTENTION_MAX = 320
++ATTENTION_MAX = int(__import__("os").environ.get("VLLM_KIMI_K3_ATTENTION_MAX", "320"))  # KIMI_DSA_ATTN_MAX
+ # Rows up to which the specialized attention layer beats the stock one at every measured
+ # context (8K, 32K, 128K, AgentX; GB300, DSpark q5, fp8 KV, input projection through
+ # o_proj, us per layer), per (layer kind, DCP):
+@@ -183,8 +183,18 @@
+         pitch = weight.shape[0]
+         from vllm.config import get_current_vllm_config as _gcvc
+         from . import kda_dtypes as _kda_dtypes
+-        _kda_bf16 = kind == "kda" and _kda_dtypes(_gcvc())[1] == torch.bfloat16
+-        self.wide = () if _kda_bf16 else tuple(runtime.wide_batches(kind))
++        _kda_is_bf16 = kind == "kda" and _kda_dtypes(_gcvc())[1] == torch.bfloat16
++        _kda_bf16 = _kda_is_bf16 and __import__("os").environ.get("VLLM_KIMI_K3_BF16_PREPARED_KDA", "0") != "1"
++        _kda_wide_off = _kda_is_bf16 and __import__("os").environ.get("VLLM_KIMI_K3_BF16_KDA_WIDE", "1") == "0"
++        _kda_wide_max = int(__import__("os").environ.get("VLLM_KIMI_K3_BF16_KDA_WIDE_MAX_B", "0")) if _kda_is_bf16 else 0  # KIMI_OPT_10_KDA_WIDE_MAX_B
++        if _kda_bf16:
++            self.wide = ()
++        elif _kda_wide_max > 0:
++            self.wide = tuple(b for b in runtime.wide_batches(kind) if b <= _kda_wide_max)
++        elif _kda_wide_off:
++            self.wide = ()
++        else:
++            self.wide = tuple(runtime.wide_batches(kind))
+         batches = (*runtime.batches, *self.wide)
+         policies = projection_policies(tp, pitch, batches)
+         self.projection = DecodeProjection(weight, batches, policies)
+@@ -236,7 +246,7 @@
+             self.core = PreparedMla(attention, pitches, query, **policy)
+         parity = decoder.layer_idx % 2
+         front: tuple | None = None
+-        if decoder.is_moe_layer:
++        if decoder.is_moe_layer and small_batch is not None:  # KIMI_OPT_10_PROVIDERS_NO_SB
+             front = small_batch.front_views[parity], small_batch.hint_views[parity]
+             front += (small_batch.batches,)
+         self.output = PreparedOproj(
+@@ -460,11 +470,41 @@
+     return cached
+ 
+ 
++# KIMI_OPT_10_FREE_PADDED_ROUTER
++def padded_router_bias(moe):
++    """Return bias[896] (3.5 KB!) masking pruned experts >= E_l with -1e9 without allocating [896, 7168] weights."""
++    cached = getattr(moe, "_spec_padded_bias_896", None)
++    if cached is not None:
++        return cached
++    b = moe.gate.e_score_correction_bias
++    e = b.shape[0]
++    if e < 896:
++        b896 = b.new_full((896,), -1e9)
++        b896[:e].copy_(b)
++        cached = b896.detach()
++    else:
++        cached = b
++    moe._spec_padded_bias_896 = cached
++    return cached
++
++
+ def pack_front(moe, rank, tp):
+     """[this rank's router rows (padded to 16); this rank's latent down shard]."""
+-    router, _ = padded_router(moe)
+     down = moe.routed_expert_down_proj.weight
+     rows, shard = 896 // tp, 3584 // tp
+-    router = router[rank * rows : (rank + 1) * rows]
++    if __import__("os").environ.get("VLLM_KIMI_K3_FREE_PADDED_ROUTER", "0") == "1":
++        w = moe.gate.weight
++        start, end = rank * rows, (rank + 1) * rows
++        e = w.shape[0]
++        if end <= e:
++            router = w[start:end]
++        elif start >= e:
++            router = w.new_zeros((rows, w.shape[1]))
++        else:
++            router = w.new_zeros((rows, w.shape[1]))
++            router[: e - start].copy_(w[start:e])
++    else:
++        router, _ = padded_router(moe)
++        router = router[rank * rows : (rank + 1) * rows]
+     down = down[rank * shard : (rank + 1) * shard]
+     return torch.cat((router, router.new_zeros((-rows % 16, 7168)), down)).detach()
+diff --git a/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py b/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
+--- a/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
+@@ -114,7 +114,9 @@
+         return model
+ 
+     def supports_batch_sharded_draft_logits(self) -> bool:
+-        # A model's own sample_sequential kernels write the full-size cache.
++        # KIMI_OPT_8B_MARKOV_SHARDED: FusedMarkov natively handles row_mapping via draft_logits_row
++        if __import__("os").environ.get("VLLM_KIMI_K3_QWEN3_DSPARK_MARKOV_SHARDED", "0") == "1":
++            return True
+         return not hasattr(self.model, "sample_sequential")
+ 
+     def _sample_logits(
+diff --git a/vllm/v1/worker/gpu/spec_decode/dspark/utils.py b/vllm/v1/worker/gpu/spec_decode/dspark/utils.py
+--- a/vllm/v1/worker/gpu/spec_decode/dspark/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/dspark/utils.py
+@@ -154,4 +154,7 @@
+             del draft_model.lm_head
+         draft_model.lm_head = target_lm_head
+ 
++    # KIMI_DSPARK_LOAD_HOOK
++    if hasattr(draft_model, "_install_kimi_dspark_turbo"):
++        draft_model._install_kimi_dspark_turbo()
+     return draft_model

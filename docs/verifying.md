@@ -122,6 +122,7 @@ workflow's existing signatures stay valid for the images it published.
 | `publish-vllm-v0.34.0-dsv41-r14.yaml` | `.github/workflows/publish-vllm-v0.34.0-dsv41-r14.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.34.0-pd-router-r8.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r8.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.34.0-pd-router-r9.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r9.yaml@refs/heads/main` | `nearaidev/vllm` | active |
+| `publish-vllm-v0.34.0-pd-router-r11.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r11.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-sglang-v0.5.23-secure-r2.yaml` | `.github/workflows/publish-sglang-v0.5.23-secure-r2.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-sglang-v0.5.23-glm53-r3.yaml` | `.github/workflows/publish-sglang-v0.5.23-glm53-r3.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-glm53-v0523.yaml` | `.github/workflows/publish-glm53-v0523.yaml@refs/heads/main` | `nearaidev/sglang` | retired |
@@ -173,6 +174,7 @@ can no longer be followed.
 | `b8854fb1c5a9743267b074a1b2375b0478d4e4234c86ffc0271dcaf621f70280` | `v0.34.0-dsv41-r14` | `vllm-v0.34.0-dsv41-r14` | `f75831e00c282573918e3e497c352accebfac63e` | upstream vLLM |
 | `f8e5480cd41f1ef4806ef232dbf49c777e422d12eb1eacd57b27ee20c3e7e9e8` | `v0.34.0-pd-router-r8` | `vllm-v0.34.0-pd-router-r8` | `484ef073cff04bac01773ab20eb4641dd049b5b6` | upstream vLLM |
 | `278f4e3269d9e4004e6fd60c929d6caa5a14e603f5b4c9a92c2e7e64c19c4d0e` | `v0.34.0-pd-router-r9` | `vllm-v0.34.0-pd-router-r9` | `645448e52b7229383f28cb241646c5f76168888d` | upstream vLLM |
+| `8546fff84d0c8acfd3c3f1dbbc8167f68ea51178fd18e2bdb85087abe29d21ea` | `v0.34.0-pd-router-r11` | `vllm-v0.34.0-pd-router-r11` | `73d558808618aca75af3ade235b6b8dbd488b7a0` | upstream vLLM |
 | `2d0f065eff326629b3e8938e36b1b31b1541b8b9b9c0f2ae85da68c12be20f05` | `v0.33.0-request-bounds-r1` | `vllm-v0.33.0-request-bounds-r1` | `c8ad48bbc65da1cc28dae72211356b1a51fac177` | upstream vLLM |
 | `5eaa0d4637080c10958b6cd8a371ae2ebb749b7a1e19c85bcb1abb89ee2540e4` | - | `vllm-dsv41-lora` | `c87715224cc5712f5f302ac0e486f533c99ce5c5` | upstream vLLM |
 | `9c6ddd4319c4ab00e351d8650459e68b8830e36ffcc029d67fa5e19d0ac3ed17` | `glm53-hicache-w4afp8-v6` | `sglang-glm53-hicache-w4afp8` | `678a6b5ee3e4e7b83340f810c76530958eecc499` | `3eccc307…` |
@@ -207,11 +209,10 @@ file and the matched value. Counts per rule:
 | rule | entries | what it waives |
 |---|---|---|
 | `layout.ext`, `layout.size` | 1 each | the adapter weights file in `adapters/` |
-| `names.serving` | 1 | a file name whose topology token differs while its pairs run different engine layouts |
 | `pins.digest` | 13 | image references pinned by tag, or defined inline |
 | `pins.raw-key` | 4 | images defined inline in a deployable |
-| `privacy.secret` | 10 | secret variables without a required-value check |
-| `public.domain` | 10 | domain names outside the public allowlist |
+| `privacy.secret` | 11 | secret variables without a required-value check |
+| `public.domain` | 11 | domain names outside the public allowlist |
 | `public.host` | 7 | host names in config values, labels or service names |
 | `stack.engine-backend` | 2 | a proxy backend list set at deploy time |
 | `status.key-set` | 2 | candidates whose services differ from their live files |
