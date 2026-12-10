@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Image tag; configurations use the resulting digest
+        description: Docker Hub tag; production must use the resulting digest
         required: true
         type: string
         default: v0.34.0-dsv41-r15
@@ -72,7 +72,7 @@ jobs:
           git merge-base --is-ancestor "$SOURCE_REVISION" origin/main
           test "$GITHUB_REF" = refs/heads/main
           test "$(sha256sum "$BUILD_CONTEXT/Dockerfile" | awk '{print $1}')" = \
-            bc291f41cfde137fb35b47211a4e215975426b0ed2f26fd2b101cfa97d778ae9
+            60efbc729ef9b7638ad49e5e985457a97d30e4b4aa6e9a2d51f2bfb3b3c63e0d
           test "$(sha256sum "$BUILD_CONTEXT/SHA256SUMS" | awk '{print $1}')" = \
             640d69951f6c6c60de774a6bac9a9a481634cca0a1133ff824d087b0a392e53d
           (cd "$BUILD_CONTEXT" && sha256sum --check --strict SHA256SUMS)
@@ -86,6 +86,8 @@ jobs:
           grep -Fq 'FLASHINFER_VERSION = "0.7.3"' "$BUILD_CONTEXT/apply-patches.py"
           echo "IMAGE_REF=${REGISTRY}/${IMAGE_REPOSITORY}:${IMAGE_TAG}" >> "$GITHUB_ENV"
 
+      # The build peaks at about 35 GB on /. Remove preinstalled toolchains this job never uses
+      # and stop before building unless 60 GB is free.
       - name: Free runner disk
         run: |
           set -euo pipefail
@@ -167,7 +169,7 @@ jobs:
             '.config.Labels["nearai.vllm.base"] == "vllm/vllm-openai:v0.34.0" and
              .config.Labels["nearai.build.recipe"] == "docker/vllm-v0.34.0-dsv41-r15/Dockerfile" and
              .config.Labels["nearai.vllm.patch_series"] == "01-36" and
-             .config.Labels["nearai.os.linux_libc_dev"] == "6.8.0-151.151" and
+             .config.Labels["nearai.os.linux_libc_dev"] == "6.8.0-155.155" and
              .config.Labels["nearai.vllm.patched_files_sha256"] == $patched_files' \
             image-config.json
 
@@ -322,7 +324,7 @@ jobs:
             echo "- tag: \`$IMAGE_REF\`"
             echo "- immutable: \`$IMAGE_IMMUTABLE_REF\`"
             echo "- base: \`vllm/vllm-openai:v0.34.0\` (20fdb089)"
-            echo "- patches: 01-36; scalar warning and error diagnostics"
+            echo "- patches: 01-36 (docker/vllm-v0.34.0-dsv41-r15/patches): LoRA, confidential-compute, bounded request handling, opt-in Engram prestage, opt-in LoRA decoder replay, opt-in DP-global prefill cadence, quantized GLM-5.3-Flash MTP draft loading, opt-in KDA fp8 projections and contiguous slices, NIXL agent thread sync, opt-out of the NIXL UCX progress thread, FlashInfer workspace check under confidential computing, opt-in class-aware admission with HTTP 429, mid-block state caching and copy-on-write deferral for hybrid prefix caching with a prefix match unit, NIXL P/D transfers that stop at the Mamba checkpoint with a connector re-query after a hybrid prefix-hit reconcile, opt-in reject-all admission for long requests, opt-in one-pass prompt checkpoints, opt-in stable-prefix checkpoint marker, opt-in Mamba-aware eviction, opt-in pinned host pool for the CPU KV offload connector, host-tier prefix hits in the admission estimate, metadata-only warning and error log records"
             echo "- embedded BuildKit provenance: verified"
             echo "- Trivy fixed HIGH findings: $TRIVY_HIGH"
             echo "- Trivy fixed CRITICAL findings: $TRIVY_CRITICAL"
