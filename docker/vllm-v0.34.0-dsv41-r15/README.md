@@ -3,7 +3,7 @@
 Stock `vllm/vllm-openai` v0.34.0, pinned by digest, with the DS4.1 LoRA and confidential-computing
 patches, a FlashInfer workspace check fix, quantized GLM-5.3-Flash MTP draft loading, opt-in GLM-5.3-Flash KDA changes, opt-in prefix-cache checkpoint and
 eviction changes for hybrid Mamba/KDA models, an opt-in pinned host pool for the CPU KV offload connector, bounded request handling, metadata-only warning and
-error log records, and pinned OpenSSL and glibc versions. Upstream numbers are vllm-project/vllm pull requests or commits and name where a patch comes from.
+error records from vLLM's `init_logger` loggers, and pinned OpenSSL and glibc versions. Upstream numbers are vllm-project/vllm pull requests or commits and name where a patch comes from.
 
 r15 = r14 (`docker/vllm-v0.34.0-dsv41-r14`) + patch 36, with openssl/libssl3t64 raised from 3.0.13-0ubuntu3.16 to
 3.0.13-0ubuntu3.18, libc6/libc-bin/libc6-dev/libc-dev-bin from 2.39-0ubuntu8.12 to 2.39-0ubuntu8.13 and linux-libc-dev
@@ -52,7 +52,7 @@ the series gap-free, and patches 16 to 22 are new. The "v0.33 no." column gives 
 | 33-mamba-aware-evict | (new) | with `VLLM_NEAR_MAMBA_AWARE_EVICT` set, a hybrid model's Mamba/KDA group keeps a request's prompt-boundary state referenced until the request is freed and frees attention groups before Mamba groups (`hold`), and a finished request moves the Mamba states it superseded to the front of the eviction queue (`lru`); new module `near_mamba_evict.py`; off by default | new | NEAR, from #61282 and #63808 |
 | 34-cpu-offload-host-alloc | (new) | with `VLLM_NEAR_CPU_OFFLOAD_HOSTALLOC=1`, the host pool of `SimpleCPUOffloadConnector` is one `cudaHostAlloc` allocation, carved into the per-layer views, instead of an mmap that is pinned in chunks; freed with `cudaFreeHost` at worker shutdown; off by default | new | NEAR |
 | 35-admission-host-tier-hits | (new) | patch 25's uncached estimate subtracts the host-tier prefix hit of the CPU offload connector as well as the GPU hit, read with a probe that pins and records nothing; see "Patch 25" below | new | NEAR |
-| 36-metadata-diagnostics | (new) | a record at WARNING or above, or with exception info, from a logger created by `vllm.logger.init_logger` carries only an event name and an exception category; the engine-error report logs three counts; model-execution and engine-process failures raise `RuntimeError` with a fixed message; worker failures report a fixed message; see "Patch 36" below | new | NEAR |
+| 36-metadata-diagnostics | (new) | a record at WARNING or above, or with exception info, from a logger created by `vllm.logger.init_logger` has a message with only an event name and an exception class; the engine-error report adds up to three counts; model-execution and `run_engine_core` failures raise `RuntimeError` with a fixed message; multiprocess-executor workers send no exception text with a failure; see "Patch 36" below | new | NEAR |
 | (none) | 17 | keeps the EP fault flag referenced until the copy stream has read it | upstream-obsolete: v0.34.0 holds the flag itself | upstream fbcadab2 |
 
 Defaults this image sets, which differ from stock v0.34.0: 08 takes cached-token counts from the
@@ -60,8 +60,9 @@ engine; 09 caps stop lists and changes tool-message rendering for DeepSeek chat 
 flushes detokenization after 16 incomplete tokens; 11 rejects out-of-range `top_k` and
 `stream_interval`; 12 rejects a `uuid` over 128 characters; 13 resolves engine-side media fetches
 to public unicast IPs only and ignores `HTTP_PROXY`/`HTTPS_PROXY`; 14 keeps no cookies; 15 turns
-confidential-compute mode on only from `VLLM_CONFIDENTIAL_COMPUTE=1`; 36 reduces warning and error log records
-from vLLM's own loggers to an event name and an exception category.
+confidential-compute mode on only from `VLLM_CONFIDENTIAL_COMPUTE=1`; 36 reduces warning and error records from
+loggers created by `vllm.logger.init_logger` to an event name and an exception class, and replaces
+model-execution, `run_engine_core` and worker failure text with fixed messages.
 
 `VLLM_CONFIDENTIAL_COMPUTE_KEEP_UVA=1` (patch 15) affects only the runner buffers.
 `VLLM_NEAR_DISABLE_UVA=1` (patch 03) takes precedence over it.
@@ -255,27 +256,29 @@ Always on; no variable changes it.
 
 - Every logger created with `vllm.logger.init_logger` passes each record at WARNING or above, and each record with
   exception info at any level, through one function before the record is created. The message becomes a JSON object
-  with `event` (`vllm_diagnostic`) and `exception_class`: `MemoryError`, `TimeoutError`, `ValueError`, `TypeError`,
-  `AssertionError`, `RuntimeError` or `OSError` when the exception is an instance of one of them (checked in that
-  order), `Exception` for any other exception and `none` without one. Message arguments, exception text, tracebacks,
-  `extra` fields and stack information are dropped. The record keeps its level, logger name, timestamp and source file
-  and line.
+  with `event` (`vllm_diagnostic`, or `engine_execution_error` for the engine-error report below) and
+  `exception_class`: `MemoryError`, `TimeoutError`, `ValueError`, `TypeError`, `AssertionError`, `RuntimeError` or
+  `OSError` when the exception is an instance of one of them (checked in that order), `Exception` for any other
+  exception and `none` without one. Message arguments, exception text, tracebacks, `extra` fields and stack
+  information are dropped. The record keeps its level, logger name, timestamp and source file and line.
 - INFO and DEBUG records without exception info are unchanged, and so are records from loggers not created with
   `init_logger`.
-- When model execution raises, the engine core logs one record with `event` `engine_execution_error` and three counts,
-  `new_requests`, `cached_requests` and `scheduled_tokens`, then raises `RuntimeError("Model execution failed") from None`.
-  When the engine core process fails, at start-up or while running, it raises
-  `RuntimeError("Engine process failed") from None`.
-- A worker of the multiprocess executor reports a failed call with the fixed message `Worker execution failed`, also
-  when the failure carries KV connector output. With that executor, a runtime LoRA load whose adapter is missing
-  returns HTTP 500 (`InternalServerError`).
+- When model execution raises, the engine core logs one record with `event` `engine_execution_error` and, when it can
+  read them, three counts (`new_requests`, `cached_requests` and `scheduled_tokens`), then raises
+  `RuntimeError("Model execution failed") from None`; with engine fault tolerance on, the `fault_info` in the
+  engine's fault-tolerance status is `RuntimeError` for every model-execution failure. An engine core process
+  started by `run_engine_core` raises `RuntimeError("Engine process failed") from None` when it fails, at start-up
+  or while running.
+- A worker of the multiprocess executor reports a failed call with the fixed message `Worker execution failed`; a
+  failure that carries KV connector output sends that output and no message. With that executor, a runtime LoRA load
+  whose adapter is missing returns HTTP 500 (`InternalServerError`).
 
 `tests/test_metadata_diagnostics.py` (12 tests) is copied into the image and runs against the installed package during
 the build. It checks that the diagnostics are emitted with their counts; that request fields, token ids, exception
 text, chained exceptions and notes stay out of the record the first logging handler receives; that INFO records are
 unchanged; and the worker failure responses. With `--source-root` pointing at a patched source tree, it runs the same
 checks on the patched functions read from that tree, with stand-ins for vLLM's dependencies. It checks the records
-vLLM's loggers create; it does not start a server.
+that loggers created with `init_logger` produce; it does not start a server.
 
 ## OS packages and build checks
 
