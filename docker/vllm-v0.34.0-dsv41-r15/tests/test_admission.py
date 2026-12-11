@@ -512,7 +512,7 @@ def test_manager_resolved_once_negative_cached():
     assert c._host_manager(sch) is None
 
 
-def test_host_probe_exception_fails_open_and_logs_class_only(caplog):
+def test_host_probe_exception_fails_open_and_logs_once_without_detail(caplog):
     mgr = FakeMgr()
     mgr.cpu_coordinator.raises = RuntimeError("secret detail")
     sch, c = host_sched(mgr), ctl()
@@ -523,12 +523,11 @@ def test_host_probe_exception_fails_open_and_logs_class_only(caplog):
         assert sch.admit(c, FakeReq("b", 10000, hit=4000)) is None
     msgs = [m.getMessage() for m in caplog.records]
     assert len(msgs) == 1  # once
-    assert "RuntimeError" in msgs[0]
     assert "secret detail" not in msgs[0]
     assert all(m.exc_info is None for m in caplog.records)
 
 
-def test_gpu_probe_exception_admits_and_logs_class_only(caplog):
+def test_gpu_probe_exception_admits_and_logs_once_without_detail(caplog):
     sch, c = FakeSched(), ctl()
     sch.kv_cache_manager = SimpleNamespace(
         get_num_cached_tokens=lambda r: (_ for _ in ()).throw(KeyError("hidden"))
@@ -536,7 +535,7 @@ def test_gpu_probe_exception_admits_and_logs_class_only(caplog):
     with caplog.at_level(logging.WARNING):
         assert c.verdict(sch, FakeReq("a", 10**6)) is None
     msgs = [m.getMessage() for m in caplog.records]
-    assert len(msgs) == 1 and "KeyError" in msgs[0] and "hidden" not in msgs[0]
+    assert len(msgs) == 1 and "hidden" not in msgs[0]
     assert all(m.exc_info is None for m in caplog.records)
 
 

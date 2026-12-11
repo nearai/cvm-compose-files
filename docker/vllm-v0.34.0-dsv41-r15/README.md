@@ -131,7 +131,7 @@ read these variables, so set them on the same container.
   `find_longest_cache_hit` with the scheduler's own arguments (GPU hit rounded down to a block, hashes after it,
   `num_tokens - 1` as the limit; no hit when the request skips external reads or a chunked-local group is misaligned).
   It never calls `get_num_new_matched_tokens`, so nothing is pinned or recorded. The connector is looked up once per
-  engine core. If the host probe raises, the GPU-only count is used and the exception class name is logged once. Each
+  engine core. If the host probe raises, the GPU-only count is used and one warning is logged, in patch 36's form. Each
   add re-probes the host tier for at most 64 not-started queued requests; the rest keep their stored estimate.
 - A refused request gets an `overloaded_short`, `overloaded_long_count` or `overloaded_long_yield` error from the engine
   core before the request is added, so it holds no KV blocks or connector state. The API server answers 429 with
@@ -263,12 +263,12 @@ Always on; no variable changes it.
   information are dropped. The record keeps its level, logger name, timestamp and source file and line.
 - INFO and DEBUG records without exception info are unchanged, and so are records from loggers not created with
   `init_logger`.
-- When model execution raises, the engine core logs one record with `event` `engine_execution_error` and, when it can
+- When model execution raises with the multiprocess executor or with async scheduling on, the engine core logs one record with `event` `engine_execution_error` and, when it can
   read them, three counts (`new_requests`, `cached_requests` and `scheduled_tokens`), then raises
   `RuntimeError("Model execution failed") from None`; with engine fault tolerance on, the `fault_info` in the
   engine's fault-tolerance status is `RuntimeError` for every model-execution failure. An engine core process
-  started by `run_engine_core` raises `RuntimeError("Engine process failed") from None` when it fails, at start-up
-  or while running.
+  started by `run_engine_core` raises `RuntimeError("Engine process failed") from None` when building the
+  engine core or its busy loop raises.
 - A worker of the multiprocess executor reports a failed call with the fixed message `Worker execution failed`; a
   failure that carries KV connector output sends that output and no message. With that executor, a runtime LoRA load
   whose adapter is missing returns HTTP 500 (`InternalServerError`).
