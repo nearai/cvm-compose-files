@@ -263,10 +263,12 @@ Always on; no variable changes it.
   information are dropped. The record keeps its level, logger name, timestamp and source file and line.
 - INFO and DEBUG records without exception info are unchanged, and so are records from loggers not created with
   `init_logger`.
-- When model execution raises with the multiprocess executor or with async scheduling on, the engine core logs one record with `event` `engine_execution_error` and, when it can
-  read them, three counts (`new_requests`, `cached_requests` and `scheduled_tokens`), then raises
+- An exception caught by the engine core's model-execution error handler (`log_error_detail`, around the wait for
+  a step's model output) is logged as one record with `event` `engine_execution_error` and, when it can read them,
+  three counts (`new_requests`, `cached_requests` and `scheduled_tokens`), then raised as
   `RuntimeError("Model execution failed") from None`; with engine fault tolerance on, the `fault_info` in the
-  engine's fault-tolerance status is `RuntimeError` for every model-execution failure. An engine core process
+  engine's fault-tolerance status is then `RuntimeError`. An exception raised outside that handler, such as while
+  a step is submitted, keeps its own class there. An engine core process
   started by `run_engine_core` raises `RuntimeError("Engine process failed") from None` when building the
   engine core or its busy loop raises.
 - A worker of the multiprocess executor reports a failed call with the fixed message `Worker execution failed`; a
