@@ -12,7 +12,7 @@ LABEL nearai.vllm.patched_files_sha256="53a7f4f3e38212ce89c085f2be1424898753a680
 LABEL nearai.os.linux_libc_dev="6.8.0-155.155"
 LABEL nearai.os.packages="openssl=3.0.13-0ubuntu3.18 libssl3t64=3.0.13-0ubuntu3.18 libc6=2.39-0ubuntu8.13 libc-bin=2.39-0ubuntu8.13 libc6-dev=2.39-0ubuntu8.13 libc-dev-bin=2.39-0ubuntu8.13 linux-libc-dev=6.8.0-155.155"
 
-COPY PROVENANCE SHA256SUMS PATCHED-FILES.sha256 apply-patches.py /usr/share/nearai/vllm-v0.1.0-kimi-k31-r3/
+COPY PROVENANCE SHA256SUMS PATCHED-FILES.sha256 apply-patches.py trivy-ignore.yaml /usr/share/nearai/vllm-v0.1.0-kimi-k31-r3/
 COPY patches/ /usr/share/nearai/vllm-v0.1.0-kimi-k31-r3/patches/
 COPY fi-autotune/ /usr/share/nearai/vllm-v0.1.0-kimi-k31-r3/fi-autotune/
 
