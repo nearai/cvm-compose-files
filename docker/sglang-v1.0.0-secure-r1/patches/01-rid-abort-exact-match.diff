@@ -1,0 +1,228 @@
+diff --git a/python/sglang/srt/managers/abort_match.py b/python/sglang/srt/managers/abort_match.py
+new file mode 100644
+index 0000000000..f5226ea905
+--- /dev/null
++++ b/python/sglang/srt/managers/abort_match.py
+@@ -0,0 +1,58 @@
++"""Which queued/running requests an AbortReq targets.
++
++An AbortReq matches the exact rid. A client can choose its
++own ``rid`` (OpenAI ``rid`` body field, ``x-override-rid`` header, ``/generate``),
++so an abort for a short rid such as ``"a"`` (sent on a client disconnect)
++reaches only the request whose rid is exactly ``"a"``, never a request whose
++server-minted uuid4-hex rid starts with ``a``.
++
++Every in-process abort producer (client disconnect, timeouts, session close,
++the scheduler itself) sends the exact rid of a request it owns, or
++``abort_all``. The only legitimate wider match is the batch expansion in
++``GenerateReqInput._normalize_rid``, which turns a string rid ``X`` for k
++prompts / n samples into children ``X_0 .. X_{k-1}``; an operator aborting
++``X`` through ``POST /abort_request`` on a tokenizer worker that does not own
++``X`` (multi-tokenizer mode) relies on reaching those children. That wider
++match is opt-in per AbortReq (``match_children``), set only by the tokenizer
++when it forwards an rid it does not own, so a client disconnect can never
++widen its abort beyond its own rid.
++
++
++Stdlib only, so it can be unit tested without the engine.
++"""
++
++from typing import Any, Optional
++
++
++def rid_matches_abort(
++    req_rid: Optional[str],
++    abort_rid: Optional[str],
++    *,
++    abort_all: bool = False,
++    match_children: bool = False,
++) -> bool:
++    if abort_all:
++        return True
++    if not isinstance(req_rid, str) or not isinstance(abort_rid, str):
++        return False
++    if not abort_rid:
++        # An empty rid must never match (upstream's startswith("") matched all).
++        return False
++    if req_rid == abort_rid:
++        return True
++    if match_children and req_rid.startswith(abort_rid + "_"):
++        suffix = req_rid[len(abort_rid) + 1 :]
++        # Only the `<rid>_<i>` children GenerateReqInput._normalize_rid mints.
++        return suffix.isascii() and suffix.isdigit()
++    return False
++
++
++def abort_req_matches(recv_req: Any, req_rid: Optional[str]) -> bool:
++    """Whether AbortReq ``recv_req`` targets the request whose rid is ``req_rid``."""
++    return rid_matches_abort(
++        req_rid,
++        getattr(recv_req, "rid", None),
++        # `is True`: tolerate duck-typed/mock AbortReqs without the field.
++        abort_all=getattr(recv_req, "abort_all", False) is True,
++        match_children=getattr(recv_req, "match_children", False) is True,
++    )
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+index 5f74aed82f..d28325b75e 100644
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -55,6 +55,7 @@ from pydantic import PlainValidator
+ from sglang.srt.beam_search.types import BeamSearchSequence
+ from sglang.srt.environ import envs
+ from sglang.srt.lora.lora_registry import LoRARef
++from sglang.srt.managers.abort_match import abort_req_matches
+ from sglang.srt.managers.embed_types import PositionalEmbeds
+ from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
+ from sglang.srt.managers.kv_hints import KvHintsEnvelope, decode_kv_hints_envelope
+@@ -2533,6 +2534,9 @@ class AbortReq(BaseReq, kw_only=True):
+     abort_message: Optional[str] = None
+     weight_versions: Optional[WeightVersionSpans] = None
+     prefill_weight_versions: Optional[WeightVersionSpans] = None
++    # Also abort `<rid>_<i>` batch children; set only for an rid the sender does not own.
++    # Last field with a default, so a shorter array_like encoding still decodes.
++    match_children: bool = False
+ 
+     def __post_init__(self):
+         # FIXME: This is a hack to keep the same with the old code
+@@ -2541,7 +2545,7 @@ class AbortReq(BaseReq, kw_only=True):
+ 
+     def matches(self, rid: str) -> bool:
+         """Whether this abort targets the request `rid`."""
+-        return self.abort_all or rid.startswith(self.rid)
++        return abort_req_matches(self, rid)
+ 
+ 
+ class EncoderDispatchErrorReq(BaseReq, kw_only=True):
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 4ac9f3023e..f583856442 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -2557,7 +2557,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 state.abort_sent = True
+             elif get_serving().tokenizer_worker_num == 1:
+                 return
+-        req = AbortReq(rid=rid, abort_all=abort_all)
++        # An rid this worker owns matches exactly. Another rid may name a batch parent,
++        # so the abort also reaches its `<rid>_<i>` children.
++        req = AbortReq(
++            rid=rid,
++            abort_all=abort_all,
++            match_children=not abort_all and state is None,
++        )
+         try:
+             self._dispatch_to_scheduler(req)
+         except BaseException:
+diff --git a/test/registered/unit/constrained/test_grammar_manager.py b/test/registered/unit/constrained/test_grammar_manager.py
+index 8094554423..e73a9bebe7 100644
+--- a/test/registered/unit/constrained/test_grammar_manager.py
++++ b/test/registered/unit/constrained/test_grammar_manager.py
+@@ -531,8 +531,8 @@ class TestAbortRequests(unittest.TestCase):
+         abort_req = AbortReq(rid="", abort_all=True)
+         mgr.grammar_queue.abort(abort_req)  # Should not raise
+ 
+-    def test_abort_prefix_match(self):
+-        """rid.startswith means prefix matching, not exact matching."""
++    def test_abort_does_not_prefix_match(self):
++        """A short rid must not abort other requests sharing its prefix."""
+         mgr = self._make_mgr_with_queue()
+         req = _make_req(rid="req-123-suffix")
+         req.grammar = MagicMock(spec=Future)
+@@ -541,7 +541,19 @@ class TestAbortRequests(unittest.TestCase):
+         abort_req = AbortReq(rid="req-123", abort_all=False)
+ 
+         mgr.grammar_queue.abort(abort_req)
+-        req.set_finish_with_abort.assert_called_once()
++        req.set_finish_with_abort.assert_not_called()
++
++    def test_abort_batch_children_only_when_requested(self):
++        mgr = self._make_mgr_with_queue()
++        child = _make_req(rid="req-123_0")
++        child.grammar = MagicMock(spec=Future)
++        move([child], mgr.grammar_queue)
++
++        mgr.grammar_queue.abort(AbortReq(rid="req-123", match_children=False))
++        child.set_finish_with_abort.assert_not_called()
++
++        mgr.grammar_queue.abort(AbortReq(rid="req-123", match_children=True))
++        child.set_finish_with_abort.assert_called_once()
+ 
+ 
+ class TestGetReadyGrammarRequests(unittest.TestCase):
+diff --git a/test/registered/unit/managers/test_abort_rid_match.py b/test/registered/unit/managers/test_abort_rid_match.py
+new file mode 100644
+index 0000000000..afdf8589b7
+--- /dev/null
++++ b/test/registered/unit/managers/test_abort_rid_match.py
+@@ -0,0 +1,55 @@
++"""AbortReq rid matching.
++
++An abort for a short client ``rid`` reaches only the request with exactly that
++rid, not other requests whose rid starts with it.
++Matching is exact, with the
++``<rid>_<i>`` batch children reachable only when the AbortReq opts in.
++"""
++
++import unittest
++from types import SimpleNamespace
++
++from sglang.srt.managers.abort_match import abort_req_matches, rid_matches_abort
++from sglang.test.ci.ci_register import register_cpu_ci
++
++register_cpu_ci(est_time=2, suite="base-a-test-cpu")
++
++
++class TestRidMatchesAbort(unittest.TestCase):
++    def test_exact_match(self):
++        self.assertTrue(rid_matches_abort("a1b2", "a1b2"))
++
++    def test_short_client_rid_does_not_match_other_requests(self):
++        # e.g. uuid4().hex rids minted by the server for other requests.
++        for victim in ("a3f9c0de", "ab", "a_x", "a-0", "a_0"):
++            self.assertFalse(rid_matches_abort(victim, "a"), victim)
++
++    def test_empty_rid_matches_nothing(self):
++        self.assertFalse(rid_matches_abort("abc", ""))
++        self.assertFalse(rid_matches_abort("", ""))
++        self.assertFalse(rid_matches_abort("abc", None))
++
++    def test_abort_all(self):
++        self.assertTrue(rid_matches_abort("abc", "", abort_all=True))
++
++    def test_batch_children_only_on_request(self):
++        self.assertTrue(rid_matches_abort("X_0", "X", match_children=True))
++        self.assertTrue(rid_matches_abort("X_17", "X", match_children=True))
++        for other in ("X_", "X_a", "X_0_1", "X_١", "Xa_0", "X0"):
++            self.assertFalse(rid_matches_abort(other, "X", match_children=True), other)
++
++    def test_abort_req_wrapper(self):
++        exact = SimpleNamespace(rid="X", abort_all=False, match_children=False)
++        self.assertTrue(abort_req_matches(exact, "X"))
++        self.assertFalse(abort_req_matches(exact, "X_0"))
++        self.assertFalse(abort_req_matches(exact, "Xyz"))
++        parent = SimpleNamespace(rid="X", abort_all=False, match_children=True)
++        self.assertTrue(abort_req_matches(parent, "X_0"))
++        everything = SimpleNamespace(rid="", abort_all=True)
++        self.assertTrue(abort_req_matches(everything, "anything"))
++        # Duck-typed requests without the field fall back to exact matching.
++        self.assertFalse(abort_req_matches(SimpleNamespace(rid="X"), "X_0"))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/mem_cache/test_dllm_fdfo_kv_reuse.py b/test/registered/unit/mem_cache/test_dllm_fdfo_kv_reuse.py
+index 2204280bc0..279a53b2fe 100644
+--- a/test/registered/unit/mem_cache/test_dllm_fdfo_kv_reuse.py
++++ b/test/registered/unit/mem_cache/test_dllm_fdfo_kv_reuse.py
+@@ -242,7 +242,12 @@ class TestDllmFdfoKvReuse(unittest.TestCase):
+         )
+         move([first, second, keep], manager.waiting_queue)
+ 
++        # Exact match only: a shared prefix aborts nothing.
+         manager.waiting_queue.abort(AbortReq(rid="abort"))
++        retirer.abort.assert_not_called()
++
++        manager.waiting_queue.abort(AbortReq(rid="abort-1"))
++        manager.waiting_queue.abort(AbortReq(rid="abort-2"))
+ 
+         self.assertEqual(
+             [c.args[0] for c in retirer.abort.call_args_list], [first, second]
