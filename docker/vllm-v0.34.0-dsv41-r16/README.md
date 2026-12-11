@@ -6,11 +6,10 @@ eviction changes for hybrid Mamba/KDA models, an opt-in pinned host pool for the
 error records from vLLM's `init_logger` loggers, an xgrammar native module whose log lines hold only the time, source
 location and level, and pinned OpenSSL and glibc versions. Upstream numbers are vllm-project/vllm pull requests or commits and name where a patch comes from.
 
-r16 = r15 (`docker/vllm-v0.34.0-dsv41-r15`) with xgrammar's native module rebuilt from the xgrammar 0.2.8 sdist; see
-"xgrammar native module" below. Patches 01 to 36, `PATCHED-FILES.sha256` and the OS packages are the same as r15's.
-r15 is r14 (`docker/vllm-v0.34.0-dsv41-r14`) plus patch 36, with openssl/libssl3t64 raised from 3.0.13-0ubuntu3.16 to
+r16 = r14 (`docker/vllm-v0.34.0-dsv41-r14`) plus patch 36, with openssl/libssl3t64 raised from 3.0.13-0ubuntu3.16 to
 3.0.13-0ubuntu3.18, libc6/libc-bin/libc6-dev/libc-dev-bin from 2.39-0ubuntu8.12 to 2.39-0ubuntu8.13 and linux-libc-dev
-from 6.8.0-151.151 to 6.8.0-155.155. Patches 01 to 14 and 16 to 35 are byte-identical to r14's; patch 15 differs only
+from 6.8.0-151.151 to 6.8.0-155.155, and with xgrammar's native module rebuilt from the xgrammar 0.2.8 sdist (see
+"xgrammar native module" below). Patches 01 to 14 and 16 to 35 are byte-identical to r14's; patch 15 differs only
 in a docstring. r14 is r13 (`docker/vllm-v0.34.0-dsv41-r13`) plus patch 35. r13 is r12 (`docker/vllm-v0.34.0-dsv41-r12`) plus patches 31 to 34. r12 is r10 (`docker/vllm-v0.34.0-dsv41-r10`) plus patches 28 to 30. r10 is r9 (`docker/vllm-v0.34.0-dsv41-r9`) plus patches 26 and 27. r9 is r8 (`docker/vllm-v0.34.0-dsv41-r8`) plus patch 25. r8 is r7 (`docker/vllm-v0.34.0-dsv41-r7`) plus patch 24; r7 is r6 (`docker/vllm-v0.34.0-dsv41-r6`) plus patch 23. r6 is r5 (`docker/vllm-v0.34.0-dsv41-r5`) plus patch 22. r5 is r4 (`docker/vllm-v0.34.0-dsv41-r4`) with linux-libc-dev raised from 6.8.0-149.149
 to 6.8.0-151.151. r4 is r3 (`docker/vllm-v0.34.0-dsv41-r3`) plus patches 20 and 21.
 The series is carried forward from the v0.33.0 build (`docker/vllm-v0.33.0-dsv41-r3`). Two of
