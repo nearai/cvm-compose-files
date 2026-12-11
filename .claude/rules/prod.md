@@ -25,7 +25,7 @@ CI derives the name from the rendered file (`ci/checks/names.py`); paths in `ci/
 - Service keys: `model-sg-*`, `model-vllm-*`, `proxy-*`, `model-proxy-registrar*`, `model-downloader*`,
   `nginx*`, `dcgm-*`, `sidecar-*`, `otelcol-contrib`.
 - Engine labels: `served_model`, `model_path`, `deployment` (= file stem), `engine_image`, `instance`,
-  `config_variant`; change `config_variant` when image, command or env changes.
+  `config_variant`; change `config_variant` when image, command or env changes, other than by a comment edit.
 - Model pin: the engine loads `models--<org>--<repo>/snapshots/<40hex>` offline; the downloader
   fetches the same repo at the same `--revision`. Env names `UPPER_SNAKE`.
 - Comment wording follows [docs.md](docs.md).
@@ -39,8 +39,9 @@ CI derives the name from the rendered file (`ci/checks/names.py`); paths in `ci/
 - Everything else not in production is deleted. Rollback = redeploy an older tag.
 - Never rename a deployed file in place: its labels and project name would change. A functional change
   (the rendered config differs) to a legacy file ships as a new standard-named candidate, except a fix
-  that closes a waiver or known gap in docs/verifying.md, moves a literal to a deploy-time variable, or
-  rewrites a script without changing what it does (shown in the PR). Comment- or doc-only edits stay.
+  that closes a waiver or known gap in docs/verifying.md, moves a literal to a deploy-time variable, only
+  drops log records or removes or redacts log fields, or rewrites a script without changing what it does
+  (shown in the PR). Comment- or doc-only edits stay.
 - Moving a deployed file takes two PRs: add the new file as candidate; the promotion PR deletes the
   old file, its table row, its legacy line and its doc.
 - Before deleting a file a host may run, check the deployment manager and say so in the PR.

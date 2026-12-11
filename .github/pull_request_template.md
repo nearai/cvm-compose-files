@@ -21,7 +21,8 @@ Title: `<prod|docker|ci|docs|repo>: <imperative summary>`, at most 72 chars with
 
 - [ ] `python3 ci/run.py --base origin/main` is green
 - [ ] `prod/` changes: rendered diff read (`python3 ci/run.py --render <file>`)
-- [ ] comment-only or refactor changes: `python3 ci/run.py --noop origin/main` output (empty)
+- [ ] comment-only or refactor changes: `python3 ci/run.py --noop origin/main` output (empty for comment-only
+      changes, except the edited comment lines inside a block scalar)
 - [ ] deletions: deployment manager checked, nothing runs the deleted file
 
 ## Pins and identity
