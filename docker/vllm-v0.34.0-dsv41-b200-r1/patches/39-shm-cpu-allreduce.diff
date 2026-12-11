@@ -1,0 +1,220 @@
+--- /dev/null
++++ b/vllm/distributed/near_shm_ar.py
+@@ -0,0 +1,199 @@
++# NEAR lock-free /dev/shm CPU all-reduce (VLLM_NEAR_SHM_ALLREDUCE=1)
++import ctypes
++import mmap
++import os
++import secrets
++import subprocess
++import time
++import weakref
++from datetime import timedelta
++
++import torch
++
++_SHM_ENABLED = os.environ.get("VLLM_NEAR_SHM_ALLREDUCE", "0") == "1"
++_SHM_SPIN_US = int(os.environ.get("VLLM_NEAR_SHM_AR_SPIN_US", "500"))
++_SHM_CHECK = int(os.environ.get("VLLM_NEAR_SHM_AR_CHECK", "0"))
++_SHM_BUF_SIZE = 4 * 16 * 512  # 32 KiB
++_C_SRC = '\n#include <stdint.h>\n#include <stddef.h>\n#include <stdatomic.h>\n#include <time.h>\n#include <unistd.h>\n#include <string.h>\n#if defined(__x86_64__) || defined(__i386__)\n#include <immintrin.h>\nstatic inline void cpu_relax(void) { _mm_pause(); }\n#else\nstatic inline void cpu_relax(void) { __asm__ __volatile__("" ::: "memory"); }\n#endif\n\n#define RING_SLOTS 4\n#define MAX_RANKS 16\n#define MAX_PAYLOAD_BYTES 448\n\ntypedef struct __attribute__((aligned(512))) {\n    _Atomic uint64_t seq;\n    uint8_t data[MAX_PAYLOAD_BYTES];\n} ShmRankSlot;\n\ntypedef struct {\n    ShmRankSlot slots[RING_SLOTS][MAX_RANKS];\n} ShmAllReduceBuf;\n\nstatic inline uint64_t mono_ns(void) {\n    struct timespec ts;\n    clock_gettime(CLOCK_MONOTONIC, &ts);\n    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;\n}\n\nstatic int wait_peers(\n    ShmAllReduceBuf *buf,\n    int slot_idx,\n    int world_size,\n    uint64_t seq,\n    uint64_t spin_ns,\n    uint64_t timeout_ns\n) {\n    uint64_t t0 = 0;\n    int spin_iters = 0;\n    for (int k = 0; k < world_size; ++k) {\n        while (atomic_load_explicit(&buf->slots[slot_idx][k].seq, memory_order_acquire) < seq) {\n            if (++spin_iters < 64) {\n                cpu_relax();\n                continue;\n            }\n            if (t0 == 0) t0 = mono_ns();\n            uint64_t elapsed = mono_ns() - t0;\n            if (timeout_ns > 0 && elapsed > timeout_ns) {\n                return -1;\n            }\n            if (elapsed < spin_ns) {\n                for (int i = 0; i < 32; ++i) cpu_relax();\n            } else {\n                usleep(10);\n            }\n        }\n    }\n    return 0;\n}\n\nint near_shm_allreduce_i32(\n    void *base,\n    int rank,\n    int world_size,\n    uint64_t seq,\n    int32_t *data,\n    int numel,\n    int spin_us,\n    int64_t timeout_ms\n) {\n    if (world_size > MAX_RANKS || (size_t)numel * sizeof(int32_t) > MAX_PAYLOAD_BYTES) return -2;\n    ShmAllReduceBuf *buf = (ShmAllReduceBuf *)base;\n    int sidx = (int)(seq & (RING_SLOTS - 1));\n    memcpy(buf->slots[sidx][rank].data, data, (size_t)numel * sizeof(int32_t));\n    atomic_store_explicit(&buf->slots[sidx][rank].seq, seq, memory_order_release);\n\n    uint64_t spin_ns = (spin_us > 0) ? (uint64_t)spin_us * 1000ULL : 0ULL;\n    uint64_t timeout_ns = (timeout_ms > 0) ? (uint64_t)timeout_ms * 1000000ULL : 0ULL;\n    int rc = wait_peers(buf, sidx, world_size, seq, spin_ns, timeout_ns);\n    if (rc != 0) return rc;\n\n    int32_t acc[MAX_PAYLOAD_BYTES / sizeof(int32_t)];\n    memcpy(acc, buf->slots[sidx][0].data, (size_t)numel * sizeof(int32_t));\n    for (int k = 1; k < world_size; ++k) {\n        const int32_t *src = (const int32_t *)buf->slots[sidx][k].data;\n        for (int i = 0; i < numel; ++i) acc[i] += src[i];\n    }\n    memcpy(data, acc, (size_t)numel * sizeof(int32_t));\n    return 0;\n}\n\nint near_shm_allreduce_i64(\n    void *base,\n    int rank,\n    int world_size,\n    uint64_t seq,\n    int64_t *data,\n    int numel,\n    int spin_us,\n    int64_t timeout_ms\n) {\n    if (world_size > MAX_RANKS || (size_t)numel * sizeof(int64_t) > MAX_PAYLOAD_BYTES) return -2;\n    ShmAllReduceBuf *buf = (ShmAllReduceBuf *)base;\n    int sidx = (int)(seq & (RING_SLOTS - 1));\n    memcpy(buf->slots[sidx][rank].data, data, (size_t)numel * sizeof(int64_t));\n    atomic_store_explicit(&buf->slots[sidx][rank].seq, seq, memory_order_release);\n\n    uint64_t spin_ns = (spin_us > 0) ? (uint64_t)spin_us * 1000ULL : 0ULL;\n    uint64_t timeout_ns = (timeout_ms > 0) ? (uint64_t)timeout_ms * 1000000ULL : 0ULL;\n    int rc = wait_peers(buf, sidx, world_size, seq, spin_ns, timeout_ns);\n    if (rc != 0) return rc;\n\n    int64_t acc[MAX_PAYLOAD_BYTES / sizeof(int64_t)];\n    memcpy(acc, buf->slots[sidx][0].data, (size_t)numel * sizeof(int64_t));\n    for (int k = 1; k < world_size; ++k) {\n        const int64_t *src = (const int64_t *)buf->slots[sidx][k].data;\n        for (int i = 0; i < numel; ++i) acc[i] += src[i];\n    }\n    memcpy(data, acc, (size_t)numel * sizeof(int64_t));\n    return 0;\n}\n'
++
++_LIB = None
++_LIB_FAILED = False
++_GROUPS = {}  # id(group) -> dict or False
++
++
++def _load_lib():
++    global _LIB, _LIB_FAILED
++    if _LIB is not None:
++        return _LIB
++    if _LIB_FAILED:
++        return None
++    try:
++        so = f"/tmp/libnear_shm_ar_{os.getpid()}.so"
++        cfile = f"/tmp/near_shm_ar_{os.getpid()}.c"
++        with open(cfile, "w") as f:
++            f.write(_C_SRC)
++        subprocess.run(
++            ["gcc", "-O3", "-march=native", "-shared", "-fPIC", cfile, "-o", so],
++            check=True,
++            capture_output=True,
++        )
++        lib = ctypes.CDLL(so)
++        for fn in ("near_shm_allreduce_i32", "near_shm_allreduce_i64"):
++            f = getattr(lib, fn)
++            f.argtypes = [
++                ctypes.c_void_p,
++                ctypes.c_int,
++                ctypes.c_int,
++                ctypes.c_uint64,
++                ctypes.c_void_p,
++                ctypes.c_int,
++                ctypes.c_int,
++                ctypes.c_int64,
++            ]
++            f.restype = ctypes.c_int
++        _LIB = lib
++        return lib
++    except Exception as e:
++        _LIB_FAILED = True
++        print(f"NEAR shm_ar: gcc/load failed ({e}), falling back to gloo", flush=True)
++        return None
++
++
++def _init_group(group, gloo_fn, timeout):
++    ws = group.size()
++    rank = group.rank()
++    if ws < 2 or ws > 16 or not os.path.isdir("/dev/shm"):
++        return False
++    lib = _load_lib()
++    if lib is None:
++        return False
++
++    shm_id = (secrets.randbits(62) | 1) if rank == 0 else 0
++    path = None
++    if rank == 0:
++        path = f"/dev/shm/near_ar_{shm_id:016x}"
++        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_EXCL, 0o666)
++        os.fchmod(fd, 0o666)
++        os.ftruncate(fd, _SHM_BUF_SIZE)
++        os.close(fd)
++
++    id_t = torch.tensor([shm_id], dtype=torch.int64, device="cpu")
++    gloo_fn(id_t, group, timeout)
++    shm_id = int(id_t.item())
++    path = f"/dev/shm/near_ar_{shm_id:016x}"
++
++    mm = None
++    ok = 0
++    try:
++        fd = os.open(path, os.O_RDWR)
++        try:
++            mm = mmap.mmap(fd, _SHM_BUF_SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
++            ok = 1
++        finally:
++            os.close(fd)
++    except Exception:
++        ok = 0
++
++    ok_t = torch.tensor([ok], dtype=torch.int32, device="cpu")
++    gloo_fn(ok_t, group, timeout)
++    all_ok = int(ok_t.item()) == ws
++
++    if rank == 0:
++        try:
++            os.unlink(path)
++        except OSError:
++            pass
++
++    if not all_ok:
++        if mm is not None:
++            mm.close()
++        return False
++
++    base_addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
++    st = {
++        "group_ref": weakref.ref(group),
++        "mm": mm,
++        "base": base_addr,
++        "rank": rank,
++        "ws": ws,
++        "seq": 0,
++        "calls": 0,
++        "sum_us": 0.0,
++        "checked": 0,
++        "mismatches": 0,
++    }
++    if rank == 0:
++        print(
++            f"NEAR shm_ar installed [port={os.environ.get('DS_PORT', '?')}]: "
++            f"ws={ws} spin_us={_SHM_SPIN_US} check={_SHM_CHECK}",
++            flush=True,
++        )
++    return st
++
++
++def near_shm_cpu_all_reduce_(tensor, group, timeout, gloo_fn):
++    if not _SHM_ENABLED:
++        return gloo_fn(tensor, group, timeout)
++    ws = group.size()
++    if ws <= 1 or tensor.device.type != "cpu" or not tensor.is_contiguous():
++        return gloo_fn(tensor, group, timeout)
++    dt = tensor.dtype
++    if dt not in (torch.int32, torch.int64):
++        return gloo_fn(tensor, group, timeout)
++    nbytes = tensor.numel() * tensor.element_size()
++    if nbytes == 0 or nbytes > 448:
++        return gloo_fn(tensor, group, timeout)
++
++    gid = id(group)
++    st = _GROUPS.get(gid)
++    if st is None or (st is not False and st["group_ref"]() is not group):
++        st = _init_group(group, gloo_fn, timeout)
++        _GROUPS[gid] = st
++    if st is False:
++        return gloo_fn(tensor, group, timeout)
++
++    do_check = st["checked"] < _SHM_CHECK
++    ref = tensor.clone() if do_check else None
++
++    st["seq"] += 1
++    timeout_ms = int(timeout.total_seconds() * 1000) if timeout else 0
++    fn = _LIB.near_shm_allreduce_i32 if dt == torch.int32 else _LIB.near_shm_allreduce_i64
++    t0 = time.perf_counter()
++    rc = fn(
++        st["base"],
++        st["rank"],
++        st["ws"],
++        st["seq"],
++        tensor.data_ptr(),
++        tensor.numel(),
++        _SHM_SPIN_US,
++        timeout_ms,
++    )
++    dt_us = (time.perf_counter() - t0) * 1e6
++    if rc != 0:
++        raise RuntimeError(f"NEAR shm_ar failed rc={rc} rank={st['rank']} seq={st['seq']}")
++
++    st["calls"] += 1
++    st["sum_us"] += dt_us
++    if do_check:
++        gloo_fn(ref, group, timeout)
++        st["checked"] += 1
++        if not torch.equal(tensor, ref):
++            st["mismatches"] += 1
++            print(
++                f"NEAR shm_ar MISMATCH at call {st['checked']} rank={st['rank']}!",
++                flush=True,
++            )
++        elif st["rank"] == 0 and st["checked"] in (1, 10, _SHM_CHECK):
++            print(
++                f"NEAR shm_ar check {st['checked']}/{_SHM_CHECK}: mismatches={st['mismatches']} "
++                f"avg_us={st['sum_us']/st['calls']:.1f}",
++                flush=True,
++            )
++    elif st["rank"] == 0 and st["calls"] in (1000, 5000) or (st["rank"] == 0 and st["calls"] % 20000 == 0):
++        print(
++            f"NEAR shm_ar [port={os.environ.get('DS_PORT', '?')}]: calls={st['calls']} "
++            f"avg_us={st['sum_us']/st['calls']:.1f}",
++            flush=True,
++        )
++    return tensor
+--- a/vllm/distributed/utils.py
++++ b/vllm/distributed/utils.py
+@@ -77,6 +77,15 @@
+     group: ProcessGroup,
+     timeout: timedelta | None = None,
+ ) -> torch.Tensor:
++    from vllm.distributed.near_shm_ar import near_shm_cpu_all_reduce_
++    return near_shm_cpu_all_reduce_(tensor, group, timeout, _orig_cpu_all_reduce_)
++
++
++def _orig_cpu_all_reduce_(
++    tensor: torch.Tensor,
++    group: ProcessGroup,
++    timeout: timedelta | None = None,
++) -> torch.Tensor:
+     """Low-latency in-place SUM all-reduce of a small CPU tensor over a gloo group.
+ 
+     Recursive doubling within power-of-two blocks, then one concurrent exchange
