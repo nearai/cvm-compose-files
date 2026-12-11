@@ -1680,10 +1680,21 @@ configs:
 
   nginx_conf:
     content: |
+      map $$request_method $$method_label {
+        GET GET;
+        HEAD HEAD;
+        POST POST;
+        PUT PUT;
+        PATCH PATCH;
+        DELETE DELETE;
+        OPTIONS OPTIONS;
+        default other;
+      }
+
       log_format json_combined escape=json
         '{'  '"time":"$$time_iso8601"'
         ',"request_id":"$$request_id"'
-        ',"method":"$$request_method"'
+        ',"method":"$$method_label"'
         ',"status":$$status'
         ',"request_length":$$request_length'
         ',"bytes_sent":$$bytes_sent'
@@ -1691,7 +1702,8 @@ configs:
         ',"upstream_addr":"$$upstream_addr"'
         '}';
 
-      access_log /var/log/nginx/access.log json_combined;
+      access_log off;
+      error_log /dev/null;
 
       proxy_http_version 1.1;
       proxy_set_header Host $$host;
@@ -1711,6 +1723,7 @@ configs:
 
       server {
         listen 8000;
+        access_log /var/log/nginx/access.log json_combined;
         location = /v1/models { default_type application/json; add_header x-nearai-verbatim-request 1 always; return 200 '{"object":"list","data":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1017","object":"model","owned_by":"vllm","max_model_len":1048576}]}'; }
         location / {
           set $$proxy_dsv41 http://proxy-dsv41:8000;
@@ -1720,6 +1733,7 @@ configs:
 
       server {
         listen 8002;
+        access_log /var/log/nginx/access.log json_combined;
         location = /v1/models { default_type application/json; add_header x-nearai-verbatim-request 1 always; return 200 '{"object":"list","data":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated","object":"model","owned_by":"vllm","max_model_len":1048576}]}'; }
         location / {
           set $$proxy_dsv41_abliterated http://proxy-dsv41-abliterated:8000;
@@ -1734,6 +1748,7 @@ configs:
 
       server {
         listen 8001 ssl http2;
+        access_log /var/log/nginx/access.log json_combined;
         server_name deepseek-v4-1-flash.completions.near.ai
                     deepseek-v4-1-flash.completions-stg.near.ai
                     ~^deepseek-v4-1-flash-i\d+\.completions(-stg)?\.near\.ai$$;
@@ -1750,6 +1765,7 @@ configs:
 
       server {
         listen 8003 ssl http2;
+        access_log /var/log/nginx/access.log json_combined;
         server_name deepseek-v4-1-flash-abliterated.completions.near.ai
                     deepseek-v4-1-flash-abliterated.completions-stg.near.ai
                     ~^deepseek-v4-1-flash-abliterated-i\d+\.completions(-stg)?\.near\.ai$$;

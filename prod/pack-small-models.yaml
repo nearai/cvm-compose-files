@@ -3714,14 +3714,21 @@ configs:
       done
   nginx_conf:
     content: |
+      map $$request_method $$method_label {
+        GET GET;
+        HEAD HEAD;
+        POST POST;
+        PUT PUT;
+        PATCH PATCH;
+        DELETE DELETE;
+        OPTIONS OPTIONS;
+        default other;
+      }
+
       log_format json_combined escape=json
         '{'  '"time":"$$time_iso8601"'
-        ',"request_id":"$$http_x_request_id"'
-        ',"org_id":"$$http_x_org_id"'
-        ',"workspace_id":"$$http_x_workspace_id"'
-        ',"http_host":"$$host"'
-        ',"method":"$$request_method"'
-        ',"uri":"$$uri"'
+        ',"request_id":"$$request_id"'
+        ',"method":"$$method_label"'
         ',"status":$$status'
         ',"request_length":$$request_length'
         ',"bytes_sent":$$bytes_sent'
@@ -3729,7 +3736,8 @@ configs:
         ',"upstream_addr":"$$upstream_addr"'
         '}';
 
-      access_log /var/log/nginx/access.log json_combined;
+      access_log off;
+      error_log /dev/null;
 
       # Common proxy settings
       proxy_http_version 1.1;
@@ -3753,6 +3761,7 @@ configs:
       # :8002 - FLUX (single proxy, 4 backends)
       server {
           listen 8002;
+          access_log /var/log/nginx/access.log json_combined;
           location / {
               set $$proxy_flux2_klein_4b http://proxy-flux2-klein-4b:8000;
               proxy_pass $$proxy_flux2_klein_4b;
@@ -3762,6 +3771,7 @@ configs:
       # :8003 - Qwen3-VL
       server {
           listen 8003;
+          access_log /var/log/nginx/access.log json_combined;
           location / {
               set $$proxy_qwen3vl_30b_a3b http://proxy-qwen3vl-30b-a3b:8000;
               proxy_pass $$proxy_qwen3vl_30b_a3b;
@@ -3771,6 +3781,7 @@ configs:
       # :8004 - Embeddings
       server {
           listen 8004;
+          access_log /var/log/nginx/access.log json_combined;
           location / {
               set $$proxy_qwen3_embedding_0_6b http://proxy-qwen3-embedding-0.6b:8000;
               proxy_pass $$proxy_qwen3_embedding_0_6b;
@@ -3780,6 +3791,7 @@ configs:
       # :8005 - Reranker
       server {
           listen 8005;
+          access_log /var/log/nginx/access.log json_combined;
           location / {
               set $$proxy_qwen3_reranker_0_6b http://proxy-qwen3-reranker-0.6b:8000;
               proxy_pass $$proxy_qwen3_reranker_0_6b;
@@ -3789,6 +3801,7 @@ configs:
       # :8006 - Whisper
       server {
           listen 8006;
+          access_log /var/log/nginx/access.log json_combined;
           location / {
               set $$proxy_whisper_large_v3 http://proxy-whisper-large-v3:8000;
               proxy_pass $$proxy_whisper_large_v3;
@@ -3798,6 +3811,7 @@ configs:
       # :8007 - Privacy-filter
       server {
           listen 8007;
+          access_log /var/log/nginx/access.log json_combined;
           location / {
               set $$proxy_privacy_filter http://proxy-privacy-filter:8000;
               proxy_pass $$proxy_privacy_filter;
@@ -3807,6 +3821,7 @@ configs:
       # :8008 - Qwen3.6-35B-A3B-FP8
       server {
           listen 8008;
+          access_log /var/log/nginx/access.log json_combined;
           location / {
               set $$proxy_qwen36_35b_a3b http://proxy-qwen36-35b-a3b:8000;
               proxy_pass $$proxy_qwen36_35b_a3b;
@@ -3818,6 +3833,7 @@ configs:
       # /healthz and /v1/metrics on this port directly.
       server {
           listen 8009;
+          access_log /var/log/nginx/access.log json_combined;
           location / {
               set $$proxy_glm53 http://proxy-glm53:8000;
               proxy_pass $$proxy_glm53;
@@ -3836,6 +3852,7 @@ configs:
 
       server {
           listen 443 ssl http2;
+          access_log /var/log/nginx/access.log json_combined;
           server_name flux2-klein.completions.near.ai
                       flux2-klein.completions-stg.near.ai
                       ~^flux2-klein-i\d+\.completions(-stg)?\.near\.ai$$;
@@ -3852,6 +3869,7 @@ configs:
 
       server {
           listen 443 ssl http2;
+          access_log /var/log/nginx/access.log json_combined;
           server_name qwen3-vl-30b.completions.near.ai
                       qwen3-vl-30b.completions-stg.near.ai
                       ~^qwen3-vl-30b-i\d+\.completions(-stg)?\.near\.ai$$;
@@ -3872,6 +3890,7 @@ configs:
 
       server {
           listen 443 ssl http2;
+          access_log /var/log/nginx/access.log json_combined;
           server_name qwen3-embedding.completions.near.ai
                       qwen3-embedding.completions-stg.near.ai
                       ~^qwen3-embedding-i\d+\.completions(-stg)?\.near\.ai$$;
@@ -3888,6 +3907,7 @@ configs:
 
       server {
           listen 443 ssl http2;
+          access_log /var/log/nginx/access.log json_combined;
           server_name qwen3-reranker.completions.near.ai
                       qwen3-reranker.completions-stg.near.ai
                       ~^qwen3-reranker-i\d+\.completions(-stg)?\.near\.ai$$;
@@ -3904,6 +3924,7 @@ configs:
 
       server {
           listen 443 ssl http2;
+          access_log /var/log/nginx/access.log json_combined;
           server_name whisper-large-v3.completions.near.ai
                       whisper-large-v3.completions-stg.near.ai
                       ~^whisper-large-v3-i\d+\.completions(-stg)?\.near\.ai$$;
@@ -3920,6 +3941,7 @@ configs:
 
       server {
           listen 443 ssl http2;
+          access_log /var/log/nginx/access.log json_combined;
           server_name privacy-filter.completions.near.ai
                       privacy-filter.completions-stg.near.ai
                       ~^privacy-filter-i\d+\.completions(-stg)?\.near\.ai$$;
@@ -3939,6 +3961,7 @@ configs:
       # legacy SNI must match here.
       server {
           listen 443 ssl http2;
+          access_log /var/log/nginx/access.log json_combined;
           server_name qwen3-6-35b.completions.near.ai
                       qwen3-6-35b.completions-stg.near.ai
                       qwen3-30b.completions.near.ai
@@ -3962,6 +3985,7 @@ configs:
 
       server {
           listen 443 ssl http2;
+          access_log /var/log/nginx/access.log json_combined;
           # Base names only (canonical, staging, rotation -i<N>, per-backend -b<hex12>); no -long-* names.
           server_name glm-5-3-flash.completions.near.ai
                       glm-5-3-flash.completions-stg.near.ai
@@ -3979,14 +4003,21 @@ configs:
 
   nginx_qwen38_conf:
     content: |
+      map $$request_method $$method_label {
+        GET GET;
+        HEAD HEAD;
+        POST POST;
+        PUT PUT;
+        PATCH PATCH;
+        DELETE DELETE;
+        OPTIONS OPTIONS;
+        default other;
+      }
+
       log_format json_combined escape=json
         '{'  '"time":"$$time_iso8601"'
-        ',"request_id":"$$http_x_request_id"'
-        ',"org_id":"$$http_x_org_id"'
-        ',"workspace_id":"$$http_x_workspace_id"'
-        ',"http_host":"$$host"'
-        ',"method":"$$request_method"'
-        ',"uri":"$$uri"'
+        ',"request_id":"$$request_id"'
+        ',"method":"$$method_label"'
         ',"status":$$status'
         ',"request_length":$$request_length'
         ',"bytes_sent":$$bytes_sent'
@@ -3994,7 +4025,8 @@ configs:
         ',"upstream_addr":"$$upstream_addr"'
         '}';
 
-      access_log /var/log/nginx/access.log json_combined;
+      access_log off;
+      error_log /dev/null;
 
       proxy_http_version 1.1;
       proxy_set_header Host $$host;
@@ -4011,6 +4043,7 @@ configs:
       # :8000 - Qwen3.8-27B (registrar probe + health)
       server {
           listen 8000;
+          access_log /var/log/nginx/access.log json_combined;
           location / {
               resolver 127.0.0.11 valid=5s ipv6=off;
               set $$proxy_qwen38_27b http://proxy-qwen38-27b:8000;
@@ -4025,6 +4058,7 @@ configs:
       # starts and reloads without the abliterated proxy.
       server {
           listen 8000;
+          access_log /var/log/nginx/access.log json_combined;
           server_name qwen3-8-27b-abliterated.completions.near.ai;
           location / {
               resolver 127.0.0.11 valid=5s ipv6=off;
@@ -4044,6 +4078,7 @@ configs:
       # the staging zone.
       server {
           listen 8001 ssl http2;
+          access_log /var/log/nginx/access.log json_combined;
           server_name qwen3-8-27b.completions.near.ai
                       qwen3-8-27b.completions-stg.near.ai
                       ~^qwen3-8-27b-i\d+\.completions(-stg)?\.near\.ai$$;
@@ -4062,6 +4097,7 @@ configs:
       # model-proxy maps the adapter id (listed by the base probe) to HOST_IP:8001.
       server {
           listen 8001 ssl http2;
+          access_log /var/log/nginx/access.log json_combined;
           server_name qwen3-8-27b-abliterated.completions.near.ai
                       qwen3-8-27b-abliterated.completions-stg.near.ai
                       ~^qwen3-8-27b-abliterated-i\d+\.completions(-stg)?\.near\.ai$$;
