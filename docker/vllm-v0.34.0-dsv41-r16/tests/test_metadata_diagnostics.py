@@ -228,6 +228,10 @@ class DiagnosticsTests(unittest.TestCase):
                 stack_info=True,
             )
         self.assert_safe()
+        self.assertEqual(
+            [record["levelno"] for record in self.capture.records],
+            [logging.WARNING, logging.ERROR, logging.CRITICAL],
+        )
 
     def test_chained_exception_notes_and_lower_level_exc_info(self):
         try:
@@ -242,8 +246,8 @@ class DiagnosticsTests(unittest.TestCase):
             self.logger.info("SYNTHETIC_INFO", exc_info=True)
         self.assert_safe()
         self.assertEqual(
-            json.loads(self.capture.records[0]["msg"])["exception_class"],
-            "RuntimeError",
+            [json.loads(record["msg"])["exception_class"] for record in self.capture.records],
+            ["RuntimeError", "RuntimeError"],
         )
 
     def test_unknown_exception_class_and_explicit_exc_info(self):
@@ -252,7 +256,8 @@ class DiagnosticsTests(unittest.TestCase):
         self.logger.error("SYNTHETIC_MESSAGE", exc_info=(type(error), error, None))
         self.assert_safe()
         self.assertEqual(
-            json.loads(self.capture.records[-1]["msg"])["exception_class"], "Exception"
+            [json.loads(record["msg"])["exception_class"] for record in self.capture.records],
+            ["Exception", "Exception"],
         )
 
     def test_metadata_types_are_checked(self):

@@ -768,6 +768,10 @@ def make_tokenizer():
     return PreTrainedTokenizerFast(tokenizer_object=tokenizer, eos_token="<|endoftext|>")
 
 
+class Refused(Exception):
+    """A check returned False."""
+
+
 def outcome(call, error_type):
     try:
         call()
@@ -842,7 +846,8 @@ def entry_child():
 
             def api(body=body, parser_name=parser_name, produced=produced):
                 if body is None:
-                    response_template_grammar._json_compiles(json.dumps(value))
+                    if not response_template_grammar._json_compiles(json.dumps(value)):
+                        raise Refused
                     return
                 request = ChatCompletionRequest(
                     model="test", messages=[{"role": "user", "content": "x"}], **body
@@ -853,7 +858,7 @@ def entry_child():
                 params.verify(model_config, None, StructuredOutputsConfig(), tokenizer)
                 produced.append(params.structured_outputs)
 
-            result = outcome(api, VLLMValidationError)
+            result = outcome(api, (VLLMValidationError, Refused))
             option = None
             if produced:
                 structured = produced[0]
@@ -874,7 +879,8 @@ def entry_child():
 
 
 def library_child():
-    """Every case straight into xgrammar, as vLLM passes it on."""
+    """Every case whose engine input is a JSON schema, grammar, regex or structural tag,
+    straight into xgrammar's from_* and compile calls, as vLLM passes it on."""
     import xgrammar as xgr
 
     tokenizer = make_tokenizer()
@@ -904,39 +910,37 @@ def library_child():
             ]
         elif kind == "STRUCTURAL_TAG":
             calls = [xgr.Grammar.from_structural_tag, compiler.compile_structural_tag]
-        results[case] = [outcome(lambda: call(spec), Exception)["result"] for call in calls]
+        results[case] = [outcome(lambda: call(spec), RuntimeError)["result"] for call in calls]
     return results
 
 
 def run_child(kind):
-    """Run one child with fd 1 and fd 2 on a file; return its exit code, results, the ids
-    of cases whose needle is in that file and the file's lines that start like xgrammar's."""
+    """Run one child with fd 1 and fd 2 on two files; return its exit code, results, the ids
+    of cases whose needle is in either file and the lines on fd 2."""
     with tempfile.TemporaryDirectory() as tmp:
         results = Path(tmp, "results.json")
-        output = Path(tmp, "output")
-        with open(output, "wb") as sink:
+        stdout, stderr = Path(tmp, "stdout"), Path(tmp, "stderr")
+        with open(stdout, "wb") as out, open(stderr, "wb") as err:
             process = subprocess.run(
                 [sys.executable, str(Path(__file__).resolve()), "--child", kind, "--results", str(results)],
                 stdin=subprocess.DEVNULL,
-                stdout=sink,
-                stderr=subprocess.STDOUT,
+                stdout=out,
+                stderr=err,
                 cwd=tmp,
                 env=dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONUNBUFFERED="1"),
                 timeout=1200,
             )
         data = json.loads(results.read_text()) if results.exists() else {}
-        text = output.read_bytes()
+        texts = stdout.read_bytes(), stderr.read_bytes()
     found = sorted(
         case
         for index, (case, *_) in enumerate(CASES)
-        if needle(index) is not None and needle(index).encode() in text
+        if needle(index) is not None and any(needle(index).encode() in text for text in texts)
     )
-    lines = [line for line in text.splitlines() if XGRAMMAR_TIME.match(line)]
-    return process.returncode, data, found, lines
+    return process.returncode, data, found, texts[1].splitlines()
 
 
 # An xgrammar log line: "[HH:MM:SS] file:line: ", then the level name ("Warning: ", "Debug: ") if any.
-XGRAMMAR_TIME = re.compile(rb"\[\d\d:\d\d:\d\d\] ")
 XGRAMMAR_LINE = re.compile(rb"\[\d\d:\d\d:\d\d\] \S+:\d+: (?:(?:Warning|Debug): )?")
 
 
@@ -950,6 +954,19 @@ EXPECTED = {
     "tool-nonstrict-order/deepseek_v41-auto": ("ok", None, "skipped"),
     "tool-nonstrict-lookahead/deepseek_v41-auto": ("ok", None, "skipped"),
     **{f"{case}/response-template": ("ok", None, "ok") for case, form, _ in CASES if form == "tool"},
+}
+
+
+DIRECT_DEFAULT = ["ok", "ok"]
+# Outcomes other than DIRECT_DEFAULT, by case: [from_* call, compile call]. json_object and choice
+# have no from_* call here, and engine_input gives nothing for json-api and non-strict tools.
+DIRECT_EXPECTED = {
+    "json-object": [],
+    "choice-anchors": [],
+    "zod3-defaults-full": [],
+    "tool-nonstrict-order": [],
+    "tool-nonstrict-lookahead": [],
+    "zod4-emoji": ["rejected", "rejected"],
 }
 
 
@@ -980,14 +997,24 @@ class RequestPathTests(unittest.TestCase):
         ]
         self.assertEqual(failed, [])
 
-    def test_xgrammar_lines_hold_only_time_location_and_level(self):
-        for _, _, _, lines in (self.entry, self.library):
+    def test_direct_calls_get_the_expected_outcome(self):
+        failed = [
+            case
+            for case, *_ in CASES
+            if self.library[1][case] != DIRECT_EXPECTED.get(case, DIRECT_DEFAULT)
+        ]
+        self.assertEqual(failed, [])
+
+    def test_stderr_holds_only_xgrammar_time_location_and_level(self):
+        for *_, lines in (self.entry, self.library):
             self.assertTrue(lines)
             self.assertEqual(sum(not XGRAMMAR_LINE.fullmatch(line) for line in lines), 0)
 
 
 if __name__ == "__main__":
     if args.child:
+        # Python's own output goes to fd 1, so fd 2 holds only what native code writes.
+        sys.stderr = sys.stdout
         kinds = {"entry": entry_child, "library": library_child}
         args.results.write_text(json.dumps(kinds[args.child]()))
     else:

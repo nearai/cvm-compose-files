@@ -10,7 +10,7 @@ r16 = r14 (`docker/vllm-v0.34.0-dsv41-r14`) plus patch 36, with openssl/libssl3t
 3.0.13-0ubuntu3.18, libc6/libc-bin/libc6-dev/libc-dev-bin from 2.39-0ubuntu8.12 to 2.39-0ubuntu8.13 and linux-libc-dev
 from 6.8.0-151.151 to 6.8.0-155.155, and with xgrammar's native module rebuilt from the xgrammar 0.2.8 sdist (see
 "xgrammar native module" below). Patches 01 to 14 and 16 to 35 are byte-identical to r14's; patch 15 differs only
-in a docstring. r14 is r13 (`docker/vllm-v0.34.0-dsv41-r13`) plus patch 35. r13 is r12 (`docker/vllm-v0.34.0-dsv41-r12`) plus patches 31 to 34. r12 is r10 (`docker/vllm-v0.34.0-dsv41-r10`) plus patches 28 to 30. r10 is r9 (`docker/vllm-v0.34.0-dsv41-r9`) plus patches 26 and 27. r9 is r8 (`docker/vllm-v0.34.0-dsv41-r8`) plus patch 25. r8 is r7 (`docker/vllm-v0.34.0-dsv41-r7`) plus patch 24; r7 is r6 (`docker/vllm-v0.34.0-dsv41-r6`) plus patch 23. r6 is r5 (`docker/vllm-v0.34.0-dsv41-r5`) plus patch 22. r5 is r4 (`docker/vllm-v0.34.0-dsv41-r4`) with linux-libc-dev raised from 6.8.0-149.149
+in a docstring and its `index` line. r14 is r13 (`docker/vllm-v0.34.0-dsv41-r13`) plus patch 35. r13 is r12 (`docker/vllm-v0.34.0-dsv41-r12`) plus patches 31 to 34. r12 is r10 (`docker/vllm-v0.34.0-dsv41-r10`) plus patches 28 to 30. r10 is r9 (`docker/vllm-v0.34.0-dsv41-r9`) plus patches 26 and 27. r9 is r8 (`docker/vllm-v0.34.0-dsv41-r8`) plus patch 25. r8 is r7 (`docker/vllm-v0.34.0-dsv41-r7`) plus patch 24; r7 is r6 (`docker/vllm-v0.34.0-dsv41-r6`) plus patch 23. r6 is r5 (`docker/vllm-v0.34.0-dsv41-r5`) plus patch 22. r5 is r4 (`docker/vllm-v0.34.0-dsv41-r4`) with linux-libc-dev raised from 6.8.0-149.149
 to 6.8.0-151.151. r4 is r3 (`docker/vllm-v0.34.0-dsv41-r3`) plus patches 20 and 21.
 The series is carried forward from the v0.33.0 build (`docker/vllm-v0.33.0-dsv41-r3`). Two of
 its patches are not needed on v0.34.0 and have no file here; the rest are renumbered 01-15 to keep
@@ -73,7 +73,7 @@ the time, source location and level (see "xgrammar native module").
 Patch 16 changes nothing unless `VLLM_NEAR_ENGRAM_PRESTAGE=1` is set.
 Patch 17 changes nothing unless `VLLM_NEAR_LORA_DECODER_REPLAY=1` is set.
 Patch 18 changes nothing unless `VLLM_NEAR_DP_GLOBAL_PREFILL_CADENCE=1` is set.
-Do not enable it with elastic expert parallelism or engine fault tolerance: a rank that restarts or joins starts from the base interval and its collectives would no longer match its peers.
+Patch 18 does not support elastic expert parallelism or engine fault tolerance: a rank that restarts or joins starts from the base interval, so its collectives no longer match its peers'.
 Patch 19 changes only how the GLM-5.3-Flash MTP draft loads its weights.
 Patch 23 changes nothing unless `enable_prog_thread` is set to `false` in `kv_connector_extra_config`.
 Patch 24 relaxes only the pinned-memory check in FlashInfer's workspace validation; it changes nothing else.
@@ -81,15 +81,15 @@ Patch 25 changes nothing unless a `VLLM_ADMIT_*` limit is set.
 Patches 26 and 27 matter only on hybrid models with prefix caching when the server runs with `--prefix-match-unit`; without it they change nothing.
 Patch 28 is on by default for NIXL P/D on a hybrid model with prefix caching and a Mamba or KDA group in `align` mode, and it changes the NIXL connector version for every model; both sides of a P/D pair must run it, or the handshake fails with a compatibility hash mismatch.
 Patch 29 runs only on a decoder whose full-attention and Mamba prefix hits diverge on a connector that allows it (NIXL).
-With patch 28 every decoder recomputes a short prompt tail, so its steps mix prefill and decode tokens. Run decoders with `--compilation-config` `cudagraph_mode` `FULL_AND_PIECEWISE` and capture sizes up to 2048; with `FULL_DECODE_ONLY` those mixed steps run without CUDA graphs and decode slows.
+With patch 28 every decoder recomputes a short prompt tail, so its steps mix prefill and decode tokens. With `--compilation-config` `cudagraph_mode` `FULL_AND_PIECEWISE` and capture sizes up to 2048 those mixed steps run with CUDA graphs; with `FULL_DECODE_ONLY` they run without them and decode slows.
 Patch 30 changes nothing unless `VLLM_ADMIT_LONG_REJECT_ALL` is set.
 Patches 20 and 21 change nothing unless `VLLM_NEAR_KDA_FP8=1` or `VLLM_NEAR_KDA_SLICE=1` is set.
 Patches 31 to 34 change nothing unless `VLLM_NEAR_ONEPASS_CKPT=1`, `VLLM_NEAR_PREFIX_CKPT=1`, `VLLM_NEAR_MAMBA_AWARE_EVICT` or `VLLM_NEAR_CPU_OFFLOAD_HOSTALLOC=1` is set.
 
-Limits of patches 20 and 21. Set the variables before the server starts: `VLLM_NEAR_KDA_SLICE` is read
-once at import and `VLLM_NEAR_KDA_FP8` when each KDA layer is built.
+Limits of patches 20 and 21. The variables take effect at start-up: `VLLM_NEAR_KDA_SLICE` is read once at
+import and `VLLM_NEAR_KDA_FP8` when each KDA layer is built.
 
-- `VLLM_NEAR_KDA_FP8=1` (patch 20) is not checked for shapes at startup; test each tensor-parallel size you deploy.
+- `VLLM_NEAR_KDA_FP8=1` (patch 20) is not checked for shapes at startup.
   The merged `in_proj_qkvbfg_a` projection has, per rank, an output width of
   `3 * (num_heads * head_dim / tp) + num_heads / tp + 2 * head_dim` (the two `head_dim` shards are replicated, not split).
   The fp8 kernels may need `num_heads / tp` to be a multiple of 16. If it is not, kernel selection can fail or fall
@@ -109,7 +109,7 @@ once at import and `VLLM_NEAR_KDA_FP8` when each KDA layer is built.
 ## Patch 25: class-aware admission (HTTP 429 + Retry-After)
 
 Off unless a limit below is set; with none set, behavior is unchanged. The engine core and the API server both
-read these variables, so set them on the same container.
+read these variables from the container's environment.
 
 | variable | default | meaning |
 |---|---|---|
@@ -120,11 +120,10 @@ read these variables, so set them on the same container.
 | `VLLM_ADMIT_RETRY_AFTER_SHORT_S` | 1 | `Retry-After` seconds for a refused short request |
 | `VLLM_ADMIT_RETRY_AFTER_LONG_S` | 10 | `Retry-After` seconds for a refused long request |
 | `VLLM_ADMIT_LONG_REJECT_ALL` | unset (off) | patch 30: `1`, `true`, `yes` or `on` refuses every long request, whatever the in-flight count; meant for a decode engine run with `VLLM_ADMIT_ROLE=prefill`, so that a direct request that misses the decoder's prefix cache is refused while P/D requests stay exempt |
-| `VLLM_ADMIT_ROLE` | unset | forces the role for any engine, including one with no KV connector; set it to `prefill` only on prefill engines (a `kv_producer` engine is enabled without it) |
+| `VLLM_ADMIT_ROLE` | unset | forces the role for any engine, including one with no KV connector; with `prefill` the engine sheds like a prefill engine (a `kv_producer` engine does so without it) |
 
-- A lone short request is always admitted: a short request is refused only if the short backlog is above zero and
-  the backlog plus its own uncached tokens exceed `VLLM_ADMIT_SHORT_MAX_TOKENS`. Size the limit with this in mind;
-  one short request larger than the limit still gets through when nothing is queued.
+- A lone short request is always admitted, even one larger than the limit: a short request is refused only if the
+  short backlog is above zero and the backlog plus its own uncached tokens exceed `VLLM_ADMIT_SHORT_MAX_TOKENS`.
 - Naming: the module (`admission_p26`), its class, the `_p26_*` request attributes and the test variables use
   "p26"/"P26", a historic name; the patch file is number 25 in this series.
 - Class is by uncached tokens: the prompt length minus the GPU and host-tier prefix-cache hits, read with
@@ -143,14 +142,14 @@ read these variables, so set them on the same container.
   cannot leave a stale count.
 - The decode side never sheds: a `kv_consumer` engine, a request that carries remote-prefill parameters, session
   continuations, resumable and pooling requests are admitted. If the GPU probe fails, the request is admitted.
-- A streaming request refused by the engine core gets a 200 with an in-stream error, as in stock vLLM; use it with
-  non-streaming prefill legs.
+- A streaming request refused by the engine core gets a 200 with an in-stream error, as in stock vLLM; the 429 and
+  `Retry-After` reach only non-streaming requests.
 
 `tests/` holds 79 CPU-only tests (`test_admission.py`, `test_real_scheduler.py`). They are hashed in `SHA256SUMS` for
-review and, deliberately, are not copied into the image. Run the tests against a patched vLLM tree with `PYTHONPATH`
-pointing at it and three variables set: `P26_ADMISSION` (path to the patched tree's
+review and, deliberately, are not copied into the image. They run against a patched vLLM tree on `PYTHONPATH` and
+read three variables: `P26_ADMISSION` (path to the patched tree's
 `vllm/v1/core/sched/admission_p26.py`), `P26_UTILS` (vLLM's `tests/v1/core/utils.py`) and `P26_MODEL` (a local model
-directory read only for its config): `python3 -m pytest -q -p no:cacheprovider tests/`.
+directory read only for its config).
 
 Known limits of patch 25:
 
@@ -173,15 +172,14 @@ backports; they apply to v0.34.0 with line offsets only.
 - Patch 27 (vllm-project/vllm#67451, still open upstream, not merged). When a partial prefix hit copies a block
   (copy-on-write) whose source block was keyed in the same scheduling step, the source's KV is not yet written when the
   copy runs. The block pool now remembers the blocks keyed in the current step and the cache manager defers such a
-  request to the next step. Because the pull request is unmerged, upstream may still change it; re-diff against its final
-  form before carrying it into a later image.
+  request to the next step.
 
 Cost: patch 27 adds one scheduling step of latency to each affected partial hit. Patch 26 matters only for resumed
 chunks that reach the block after the next one, which at a 4736-token block means prompts of roughly 9.5k tokens or more.
 
 `tests/` also holds the backport tests: `upstream-67717-test.diff` and `upstream-67451-test.diff` are the upstream test
-hunks for `tests/v1/core/prefix_cache/test_partial_prefix_cache_hits.py` (apply them to vLLM v0.34.0's copy of that
-file), and `test_pmu64_block4736.py` is a scheduler-level regression test at block size 4736 with a prefix match unit of
+hunks for vLLM v0.34.0's `tests/v1/core/prefix_cache/test_partial_prefix_cache_hits.py`, and `test_pmu64_block4736.py`
+is a scheduler-level regression test at block size 4736 with a prefix match unit of
 64; it imports helpers from the patched upstream test file. They are CPU-only, run from a vLLM v0.34.0 source tree with
 patches 26 and 27 applied, and fail without the patches.
 
@@ -206,8 +204,7 @@ patches 26 and 27 applied, and fail without the patches.
 
 `tests/test_nixl_checkpoint_cut.py` holds the CPU tests for patches 28 and 29: the upstream cases, cuts at block
 size 2432, the re-query, the version change and a mixed-pair refusal through the real handshake path. They import the
-patched vLLM and run inside the built image without a GPU:
-`python3 -m pytest -q -p no:cacheprovider tests/test_nixl_checkpoint_cut.py`.
+patched vLLM and run inside the built image without a GPU.
 
 ## Patches 31 to 34: checkpoint, eviction and host-pool options for hybrid models
 
@@ -215,7 +212,7 @@ All four are off by default, and with their variables unset the behaviour is the
 
 | variable | default | meaning |
 |---|---|---|
-| `VLLM_NEAR_ONEPASS_CKPT` | unset (off) | `1` turns on patch 31; read when the cache spec is built, so set it on every engine of a deployment (scheduler and worker read it from the spec) |
+| `VLLM_NEAR_ONEPASS_CKPT` | unset (off) | `1` turns on patch 31 for each engine whose environment sets it; read when the cache spec is built (scheduler and worker read it from the spec) |
 | `VLLM_NEAR_PREFIX_CKPT` | unset (off) | `1` turns on patch 32; read once when the scheduler is built |
 | `VLLM_NEAR_PREFIX_CKPT_MARKER_IDS` | unset | comma-separated token ids; the first occurrence of any of them in a prompt, plus one, is the stable-prefix length (the chat template's first user-turn role token). A request can also set `stable_prefix_tokens` in `vllm_xargs` (0 turns it off for that request) |
 | `VLLM_NEAR_PREFIX_CKPT_MIN_TOKENS` | 512 | a stable prefix shorter than this is ignored |
@@ -237,9 +234,9 @@ All four are off by default, and with their variables unset the behaviour is the
 Image-level requirements, so a deployment that pins only this image does not miss them:
 
 - Prefill engines that use the host pool run `--kv-transfer-config` with a `MultiConnector` holding the NIXL connector
-  and `SimpleCPUOffloadConnector` with `kv_role` `kv_both`, `lazy_offload` `false` and `cpu_bytes_to_use` set; give
-  the container `VLLM_NEAR_CPU_OFFLOAD_HOSTALLOC=1` and an unlimited memlock ulimit. Do not use
-  `--kv-offloading-size`: it replaces the NIXL connector.
+  and `SimpleCPUOffloadConnector` with `kv_role` `kv_both`, `lazy_offload` `false` and `cpu_bytes_to_use` set, in a
+  container with `VLLM_NEAR_CPU_OFFLOAD_HOSTALLOC=1` and an unlimited memlock ulimit, and without
+  `--kv-offloading-size`, which replaces the NIXL connector.
 - Pinned host memory is `cpu_bytes_to_use` per data-parallel rank, not per container; the host must have that much
   physical memory in addition to the engine's other use.
 - The pinned allocation takes longer on first touch than on later runs, so engine start-up takes longer.
@@ -288,7 +285,8 @@ that loggers created with `init_logger` produce; it does not start a server.
 ## xgrammar native module
 
 The `xgrammar-build` stage rebuilds `xgrammar/libxgrammar_bindings.so` from the xgrammar 0.2.8 sdist, and the image
-carries that file in place of the base image's. Every other xgrammar file is the base image's.
+carries that file in place of the base image's. Every other xgrammar file is the base image's, so the `RECORD` file in
+xgrammar's `.dist-info` lists the hash and size of the base image's module.
 
 - `xgrammar/sdist-requirements.txt` pins the sdist by hash, and `xgrammar/build-requirements.txt` pins cmake,
   scikit-build-core and pathspec. The compiler, setuptools-scm and apache-tvm-ffi are the base image's.
@@ -297,16 +295,27 @@ carries that file in place of the base image's. Every other xgrammar file is the
   message text.
 - The build refuses an installed xgrammar other than 0.2.8 and checks the module against `xgrammar/BUILT-FILES.sha256`.
 
-`tests/test_structured_output_requests.py` (4 tests) is copied into the image and runs during the build, after the
-module is replaced, with a byte-level vocabulary built by the test. It sends 69 structured-output cases (JSON schemas,
+`tests/test_structured_output_requests.py` (5 tests) is copied into the image and runs during the build, after the
+module is replaced, with a byte-level vocabulary built by the test. Its 69 structured-output cases are JSON schemas,
 EBNF and Lark grammars, regular expressions, a choice, structural tags and tool parameters, including schemas from
-Pydantic, zod-to-json-schema and the OpenAI SDK's strict mode) through vLLM's chat-completion request model, the
-`deepseek_v41` and `glm47` tool parsers and the sampling-parameter checks, with the backend left at `auto`. It
-compiles what each request produced in the engine's xgrammar backend and takes up to 8 tokens, and it passes each
-case straight to xgrammar's `from_*` and compile functions. Each pass runs in a child process with stdout and stderr
-on one file. It checks that every request completes; that no case's marker text appears in that file; that each
-request gets its listed result, backend and engine result; and that every xgrammar log line in the file holds only
-the time, source location and level. It does not start a server.
+Pydantic, zod-to-json-schema and the OpenAI SDK's strict mode.
+
+- Requests: 118 requests take the cases through vLLM's chat-completion request model, the `deepseek_v41` and `glm47`
+  tool parsers and the sampling-parameter checks, with the backend left at `auto`, and 6 pass a strict tool case's
+  schema to the schema check of vLLM's response-template grammar. The engine's xgrammar backend compiles the grammar
+  of each request that chose xgrammar, or the case itself for a request that produced none, and takes up to 8 tokens.
+- Direct calls: the 64 cases whose engine input is a JSON schema, grammar, regular expression or structural tag go
+  straight to xgrammar's `from_*` and compile functions. `json-object`, `choice-anchors`, `zod3-defaults-full`,
+  `tool-nonstrict-order` and `tool-nonstrict-lookahead` make no direct call.
+- Each pass runs in a child process with stdout and stderr on two files and Python's own output on stdout.
+
+It checks that both passes exit cleanly with a result for every request and case; that each request gets its listed
+result, backend and engine result, a schema the response-template check refuses counting as rejected; that each
+direct call gets its listed result; that no case's marker or pattern appears in either file; and that every stderr
+line is an xgrammar log line holding only the time, source location and level. 54 cases carry a marker and the 5
+generated-pattern cases are searched for by their pattern; these 10 carry neither: `json-object`, `json-ref-root`,
+`pydantic-order`, `openai-strict-order`, `zod3-defaults`, `zod3-defaults-full`, `tag-structures-order`,
+`tool-pydantic-order`, `tool-openai-strict-order` and `tool-nonstrict-order`. It does not start a server.
 
 ## OS packages and build checks
 
@@ -314,12 +323,6 @@ OS: openssl/libssl3t64 3.0.13-0ubuntu3.18, libc6/libc-bin/libc6-dev/libc-dev-bin
 and linux-libc-dev 6.8.0-155.155, pinned by exact version; the `nearai.os.packages` label lists
 all of them. The image needs no Python package upgrades.
 
-To bump an apt pin, change the version in every place it appears: the `pkgs=` list and the
-`apt-get install` arguments in the `Dockerfile`, and the `nearai.os.packages` and
-`nearai.os.linux_libc_dev` labels. Then refresh `SHA256SUMS` and the `Dockerfile` and `SHA256SUMS`
-pins in the publish workflow.
-
 `apply-patches.py` refuses any vLLM other than 0.34.0, any FlashInfer other than 0.7.3 and any original
 `flashinfer/jit/attention/modules.py` other than the expected file, dry-runs and applies the patches in order,
-and checks every touched file against `PATCHED-FILES.sha256`. Publish with
-`.github/workflows/publish-vllm-v0.34.0-dsv41-r16.yaml` from a merged commit on main.
+and checks every touched file against `PATCHED-FILES.sha256`.

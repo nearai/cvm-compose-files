@@ -29,6 +29,12 @@ _PATH = os.environ.get(
 _spec = importlib.util.spec_from_file_location("admission_p26", _PATH)
 A = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(A)
+# Patch 36 turns a warning from vLLM's logger into a metadata record; the stand-in keeps the text.
+METADATA = hasattr(sys.modules["vllm.logger"], "__file__")
+
+
+def probe_warning(text):
+    return '{"event": "vllm_diagnostic", "exception_class": "none"}' if METADATA else text
 
 
 BLOCK = 16
@@ -521,9 +527,9 @@ def test_host_probe_exception_fails_open_and_logs_once_without_detail(caplog):
         assert sch.admit(c, r) is None
         assert r.p26_uncached == 6000  # GPU-only value
         assert sch.admit(c, FakeReq("b", 10000, hit=4000)) is None
-    msgs = [m.getMessage() for m in caplog.records]
-    assert len(msgs) == 1  # once
-    assert "secret detail" not in msgs[0]
+    assert [m.getMessage() for m in caplog.records] == [
+        probe_warning("Patch 26 host-tier probe failed (RuntimeError); using GPU hits only")
+    ]
     assert all(m.exc_info is None for m in caplog.records)
 
 
@@ -534,8 +540,9 @@ def test_gpu_probe_exception_admits_and_logs_once_without_detail(caplog):
     )
     with caplog.at_level(logging.WARNING):
         assert c.verdict(sch, FakeReq("a", 10**6)) is None
-    msgs = [m.getMessage() for m in caplog.records]
-    assert len(msgs) == 1 and "hidden" not in msgs[0]
+    assert [m.getMessage() for m in caplog.records] == [
+        probe_warning("Patch 26 cache probe failed (KeyError); admitting request")
+    ]
     assert all(m.exc_info is None for m in caplog.records)
 
 
