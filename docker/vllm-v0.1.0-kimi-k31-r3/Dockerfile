@@ -1,0 +1,39 @@
+FROM vllm/vllm-openai@sha256:904520f3fefc32414abcedf6ba8dadc9c5978db1bcdaf40f58d6b9036ef30a99
+
+LABEL org.opencontainers.image.title="vLLM Kimi-K3.1 Multi-LoRA confidential-compute production derivative"
+LABEL org.opencontainers.image.description="vLLM kimi-k31 (266e88c05) with per-layer non-uniform routed expert counts, Multi-LoRA support on KimiLinearForCausalLM and KimiK3ForConditionalGeneration with fused-kernel fallbacks, attention-only MoE LoRA, confidential-compute explicit copies and unicast NVLink collectives, specialized decode kernels for pruned checkpoints and BF16 KDA state, opt-in FlashInfer decode autotune preload, bounded request handling, and pinned OpenSSL and glibc versions"
+LABEL org.opencontainers.image.version="v0.1.0"
+LABEL nearai.vllm.base="vllm/vllm-openai:kimi-k31"
+LABEL nearai.vllm.base.linux_amd64.digest="sha256:88175ddf4f59944ccbb24c6b60c1bc535a160be3c4f09a3b08702c5e301a599e"
+LABEL nearai.vllm.upstream.revision="266e88c051ca46607fd9de20216bd58426f80052"
+LABEL nearai.build.recipe="docker/vllm-v0.1.0-kimi-k31-r3/Dockerfile"
+LABEL nearai.vllm.patch_series="01-22"
+LABEL nearai.vllm.patched_files_sha256="53a7f4f3e38212ce89c085f2be1424898753a68050fa55b8799f4866e5f7b847"
+LABEL nearai.os.linux_libc_dev="6.8.0-155.155"
+LABEL nearai.os.packages="openssl=3.0.13-0ubuntu3.18 libssl3t64=3.0.13-0ubuntu3.18 libc6=2.39-0ubuntu8.13 libc-bin=2.39-0ubuntu8.13 libc6-dev=2.39-0ubuntu8.13 libc-dev-bin=2.39-0ubuntu8.13 linux-libc-dev=6.8.0-155.155"
+
+COPY PROVENANCE SHA256SUMS PATCHED-FILES.sha256 apply-patches.py /usr/share/nearai/vllm-v0.1.0-kimi-k31-r3/
+COPY patches/ /usr/share/nearai/vllm-v0.1.0-kimi-k31-r3/patches/
+COPY fi-autotune/ /usr/share/nearai/vllm-v0.1.0-kimi-k31-r3/fi-autotune/
+
+RUN cd /usr/share/nearai/vllm-v0.1.0-kimi-k31-r3 \
+    && sha256sum --check --strict SHA256SUMS \
+    && python3 apply-patches.py \
+    && test -z "$(find /usr/local/lib/python3.12/dist-packages/vllm /usr/local/lib/python3.12/dist-packages/flashinfer \( -name '*.orig' -o -name '*.rej' \) -print -quit)" \
+    && python3 -m compileall -q $(awk '{print "/usr/local/lib/python3.12/dist-packages/" $2}' PATCHED-FILES.sha256) \
+    && if [ -d /usr/local/cuda/include ] && [ -d /usr/local/lib/python3.12/dist-packages/nvidia/cu13/include ]; then \
+         for h in /usr/local/lib/python3.12/dist-packages/nvidia/cu13/include/*.h; do \
+           b="$(basename "$h")"; if [ ! -e "/usr/local/cuda/include/$b" ]; then ln -s "$h" "/usr/local/cuda/include/$b"; fi; \
+         done; \
+       fi \
+    && (cd / && CUDA_VISIBLE_DEVICES= python3 -c "import vllm.connections, vllm.sampling_params, vllm.v1.conf_compute_utils, vllm.v1.engine.async_llm, vllm.v1.engine.output_processor, vllm.model_executor.layers.fused_moe.layer, vllm.model_executor.layers.fused_allreduce_gemma_rms_norm, vllm.model_executor.models.qwen3_dflash, vllm.model_executor.warmup.kernel_warmup, vllm.model_executor.warmup.kimi_k3_triton_warmup, vllm.v1.attention.ops.cp_common, vllm.v1.simple_kv_offload.cuda_mem_ops, vllm.utils.platform_utils, vllm.models.kimi_k3.nvidia.model, vllm.models.kimi_k3.nvidia.kda, vllm.models.kimi_k3.nvidia.kda_metadata, vllm.models.kimi_k3.nvidia.mla, vllm.models.kimi_k3.nvidia.dsa, vllm.models.kimi_k3.nvidia.latent_moe_runner, vllm.models.kimi_k3.nvidia.low_latency_gemm, vllm.models.kimi_k3.nvidia.specialized_decode.runtime, flashinfer.comm.trtllm_ar, flashinfer.fused_moe.utils; from vllm.model_executor.models.interfaces import supports_lora; from vllm.models.kimi_k3.nvidia.model import KimiLinearForCausalLM, KimiK3ForConditionalGeneration; assert supports_lora(KimiLinearForCausalLM) and supports_lora(KimiK3ForConditionalGeneration)")
+
+# libssl and libc6 back the engine's media fetches (TLS, DNS); every version here is pinned exactly.
+RUN pkgs="openssl=3.0.13-0ubuntu3.18 libssl3t64=3.0.13-0ubuntu3.18 libc6=2.39-0ubuntu8.13 libc-bin=2.39-0ubuntu8.13 libc6-dev=2.39-0ubuntu8.13 libc-dev-bin=2.39-0ubuntu8.13 linux-libc-dev=6.8.0-155.155" \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        openssl=3.0.13-0ubuntu3.18 libssl3t64=3.0.13-0ubuntu3.18 \
+        libc6=2.39-0ubuntu8.13 libc-bin=2.39-0ubuntu8.13 libc6-dev=2.39-0ubuntu8.13 libc-dev-bin=2.39-0ubuntu8.13 \
+        linux-libc-dev=6.8.0-155.155 \
+    && rm -rf /var/lib/apt/lists/* \
+    && for pv in $pkgs; do test "$(dpkg-query -W -f='${Version}' "${pv%%=*}")" = "${pv#*=}" || exit 1; done
