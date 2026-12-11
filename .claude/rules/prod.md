@@ -39,8 +39,9 @@ CI derives the name from the rendered file (`ci/checks/names.py`); paths in `ci/
 - Everything else not in production is deleted. Rollback = redeploy an older tag.
 - Never rename a deployed file in place: its labels and project name would change. A functional change
   (the rendered config differs) to a legacy file ships as a new standard-named candidate, except a fix
-  that closes a waiver or known gap in docs/verifying.md, moves a literal to a deploy-time variable, or
-  rewrites a script without changing what it does (shown in the PR). Comment- or doc-only edits stay.
+  that closes a waiver or known gap in docs/verifying.md, moves a literal to a deploy-time variable, only
+  narrows what a service logs, or rewrites a script without changing what it does (shown in the PR).
+  Comment- or doc-only edits stay.
 - Moving a deployed file takes two PRs: add the new file as candidate; the promotion PR deletes the
   old file, its table row, its legacy line and its doc.
 - Before deleting a file a host may run, check the deployment manager and say so in the PR.
