@@ -17,7 +17,7 @@ x-nvidia: &nvidia
       hard: 65535
 
 x-vllm-proxy-common: &vllm-proxy-common
-  image: nearaidev/vllm-proxy-rs@sha256:9d2128e9c275ec6d672be49c8f2505aa9eaa4085840c9feacc0fff4f45c522ec
+  image: nearaidev/vllm-proxy-rs@sha256:5e693c0e712cf2ac463392a6dab5feb826484ca382386fb044ddb59694c0018f
   user: root
   privileged: true
   <<: *nvidia
@@ -1039,7 +1039,7 @@ services:
       nearai.otel.config_variant: "vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"
 
   pd-router-dsv41:
-    image: docker.io/nearaidev/vllm@sha256:278f4e3269d9e4004e6fd60c929d6caa5a14e603f5b4c9a92c2e7e64c19c4d0e
+    image: docker.io/nearaidev/vllm@sha256:8546fff84d0c8acfd3c3f1dbbc8167f68ea51178fd18e2bdb85087abe29d21ea
     container_name: pd-router-dsv41
     init: true
     read_only: true
@@ -1080,6 +1080,8 @@ services:
       - PD_MAX_IMBALANCE_DECODE=2
       - PD_STATS_LOG_S=60
       - ROUTER_DDIRECT=0
+      # Pass prefill prompt token ids to decode so the prompt is tokenized once.
+      - ROUTER_REUSE_PROMPT_IDS=1
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9200/health', timeout=5)"]
       interval: 30s
@@ -1089,7 +1091,7 @@ services:
     restart: unless-stopped
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1017","deployment:deepseek-v4.1-flash-1017-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"]}]'
+      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1017","deployment:deepseek-v4.1-flash-1017-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r11-reuse-ids-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "pd-router"
       nearai.otel.service: "pd-router"
@@ -1105,7 +1107,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"
+      nearai.otel.config_variant: "vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r11-reuse-ids-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"
 
   dcgm-dsv41:
     image: nvcr.io/nvidia/k8s/dcgm-exporter@sha256:ed594cf53fe6942e84b07b0740cdcbb249fa4b39cb21feeebf93881ae51f0b5e
@@ -2243,7 +2245,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1017-vllm-pd4"
-                      config_variant: "vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"
+                      config_variant: "vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r11-reuse-ids-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"
 
         prometheus/self:
           config:
@@ -2574,10 +2576,21 @@ configs:
 
   nginx_conf:
     content: |
+      map $$request_method $$method_label {
+        GET GET;
+        HEAD HEAD;
+        POST POST;
+        PUT PUT;
+        PATCH PATCH;
+        DELETE DELETE;
+        OPTIONS OPTIONS;
+        default other;
+      }
+
       log_format json_combined escape=json
         '{'  '"time":"$$time_iso8601"'
         ',"request_id":"$$request_id"'
-        ',"method":"$$request_method"'
+        ',"method":"$$method_label"'
         ',"status":$$status'
         ',"request_length":$$request_length'
         ',"bytes_sent":$$bytes_sent'
@@ -2585,7 +2598,8 @@ configs:
         ',"upstream_addr":"$$upstream_addr"'
         '}';
 
-      access_log /var/log/nginx/access.log json_combined;
+      access_log off;
+      error_log /dev/null;
 
       proxy_http_version 1.1;
       proxy_set_header Host $$host;
@@ -2605,6 +2619,7 @@ configs:
 
       server {
         listen 8000;
+        access_log /var/log/nginx/access.log json_combined;
         location = /v1/models { default_type application/json; add_header x-nearai-verbatim-request 1 always; return 200 '{"object":"list","data":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1017","object":"model","owned_by":"vllm","max_model_len":1048576}]}'; }
         location / {
           set $$proxy_dsv41 http://proxy-dsv41:8000;
@@ -2614,6 +2629,7 @@ configs:
 
       server {
         listen 8002;
+        access_log /var/log/nginx/access.log json_combined;
         location = /v1/models { default_type application/json; add_header x-nearai-verbatim-request 1 always; return 200 '{"object":"list","data":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated","object":"model","owned_by":"vllm","max_model_len":1048576}]}'; }
         location / {
           set $$proxy_dsv41_abliterated http://proxy-dsv41-abliterated:8000;
@@ -2628,6 +2644,7 @@ configs:
 
       server {
         listen 8001 ssl http2;
+        access_log /var/log/nginx/access.log json_combined;
         server_name deepseek-v4-1-flash.completions.near.ai
                     deepseek-v4-1-flash.completions-stg.near.ai
                     ~^deepseek-v4-1-flash-i\d+\.completions(-stg)?\.near\.ai$$;
@@ -2644,6 +2661,7 @@ configs:
 
       server {
         listen 8003 ssl http2;
+        access_log /var/log/nginx/access.log json_combined;
         server_name deepseek-v4-1-flash-abliterated.completions.near.ai
                     deepseek-v4-1-flash-abliterated.completions-stg.near.ai
                     ~^deepseek-v4-1-flash-abliterated-i\d+\.completions(-stg)?\.near\.ai$$;

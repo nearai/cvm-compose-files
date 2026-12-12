@@ -1,0 +1,791 @@
+diff --git a/vllm/distributed/device_communicators/cuda_wrapper.py b/vllm/distributed/device_communicators/cuda_wrapper.py
+--- a/vllm/distributed/device_communicators/cuda_wrapper.py
++++ b/vllm/distributed/device_communicators/cuda_wrapper.py
+@@ -158,6 +158,21 @@
+     def cudaSetDevice(self, device: int) -> None:
+         self.CUDART_CHECK(self.funcs["cudaSetDevice"](device))
+ 
++    def cudaStreamCreateWithFlags(self, flags: int) -> int:
++        """Create a stream on the current device; returns its raw handle.
++
++        Only used under NVIDIA Confidential Computing, so unlike
++        `exported_functions` it is resolved on use: ROCm and non-CC processes
++        never look it up.
++        """
++        create = self.lib.cudaStreamCreateWithFlags
++        create.restype = cudaError_t
++        create.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint]
++        stream = ctypes.c_void_p()
++        self.CUDART_CHECK(create(ctypes.byref(stream), flags))
++        assert stream.value is not None
++        return stream.value
++
+     def cudaDeviceSynchronize(self) -> None:
+         self.CUDART_CHECK(self.funcs["cudaDeviceSynchronize"]())
+ 
+diff --git a/vllm/envs.py b/vllm/envs.py
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -272,6 +272,7 @@
+     VLLM_SSM_CONV_STATE_LAYOUT: Literal["SD", "DS"] | None = None
+     VLLM_COMPUTE_NANS_IN_LOGITS: bool = False
+     VLLM_RAISE_ON_LOGIT_NANS: bool = False
++    VLLM_CONFIDENTIAL_COMPUTE: str | None = None
+     VLLM_ROCM_QUICK_REDUCE_QUANTIZATION: Literal[
+         "FP", "INT8", "INT6", "INT4", "INT3", "NONE"
+     ] = "NONE"
+@@ -2001,6 +2002,10 @@
+     "VLLM_RAISE_ON_LOGIT_NANS": lambda: bool(
+         int(os.getenv("VLLM_RAISE_ON_LOGIT_NANS", "0"))
+     ),
++    # Override NVIDIA Confidential Computing detection. Unset (default)
++    # auto-detects via NVML; "1" forces it on, "0" forces it off. Gates the
++    # Confidential Computing copy paths (see vllm.v1.conf_compute_utils).
++    "VLLM_CONFIDENTIAL_COMPUTE": lambda: os.getenv("VLLM_CONFIDENTIAL_COMPUTE"),
+     # Timeout (in seconds) for MooncakeConnector in PD disaggregated setup.
+     "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT": lambda: int(
+         os.getenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "480")
+diff --git a/vllm/platforms/cuda.py b/vllm/platforms/cuda.py
+--- a/vllm/platforms/cuda.py
++++ b/vllm/platforms/cuda.py
+@@ -208,6 +208,44 @@
+     return wrapper
+ 
+ 
++@with_nvml_context
++def _nvml_confidential_compute_enabled() -> bool:
++    state = pynvml.nvmlSystemGetConfComputeState()
++    # ccFeature != 0 means Confidential Computing is enabled (ON or devtools).
++    return int(getattr(state, "ccFeature", 0)) != 0
++
++
++@cache
++def _detect_confidential_compute() -> bool:
++    """Whether the GPU runs in NVIDIA Confidential Computing mode.
++
++    Overridable via `VLLM_CONFIDENTIAL_COMPUTE=1/0`; detected once via NVML
++    and cached. Returns False if CUDA is unavailable or NVML fails.
++    """
++    forced = envs.VLLM_CONFIDENTIAL_COMPUTE
++    if forced is not None:
++        enabled = forced == "1"
++        logger.info(
++            "NVIDIA Confidential Computing detection overridden by "
++            "VLLM_CONFIDENTIAL_COMPUTE=%r: %s",
++            forced,
++            "enabled" if enabled else "disabled",
++        )
++        return enabled
++    if not torch.cuda.is_available():
++        return False
++    try:
++        enabled = _nvml_confidential_compute_enabled()
++    except Exception as e:
++        logger.info("NVIDIA Confidential Computing not detected: NVML failed: %r", e)
++        return False
++    logger.info(
++        "NVIDIA Confidential Computing %s via NVML",
++        "detected" if enabled else "not detected",
++    )
++    return enabled
++
++
+ @cache
+ def _get_wsl_kernel_version() -> tuple[int, ...] | None:
+     """Return the WSL2 kernel version as a tuple, or None on parse failure.
+@@ -240,6 +278,10 @@
+         return "vllm.v1.hisparse.backend.CUDAHiSparseBackend"
+ 
+     @classmethod
++    def is_confidential_compute(cls) -> bool:
++        return _detect_confidential_compute()
++
++    @classmethod
+     def import_kernels(cls) -> None:
+         """Import CUDA kernel extensions (_C_stable_libtorch, optional _qutlass_C)."""
+         try:
+diff --git a/vllm/platforms/interface.py b/vllm/platforms/interface.py
+--- a/vllm/platforms/interface.py
++++ b/vllm/platforms/interface.py
+@@ -249,6 +249,12 @@
+         return cumem_available
+ 
+     @classmethod
++    def is_confidential_compute(cls) -> bool:
++        """Whether the device runs in a confidential-computing mode that makes
++        host<->device copies host-synchronous and host mappings incoherent."""
++        return False
++
++    @classmethod
+     def get_pass_manager_cls(cls) -> str:
+         """Get the pass manager class for this platform.
+         It will be registered as a custom pass under the current_platform.pass_key.
+diff --git a/vllm/utils/platform_utils.py b/vllm/utils/platform_utils.py
+--- a/vllm/utils/platform_utils.py
++++ b/vllm/utils/platform_utils.py
+@@ -52,11 +52,13 @@
+     """Check if Unified Virtual Addressing (UVA) is available."""
+     if __import__('os').environ.get('VLLM_DISABLE_UVA', '0') == '1':
+         return False
+-    # UVA requires pinned memory.
+     from vllm.platforms import current_platform
+ 
+-    # TODO: Add more requirements for UVA if needed.
+-    return is_pin_memory_available() or current_platform.is_cpu()
++    if current_platform.is_cpu():
++        return True
++    # Under confidential compute, device-side views of pinned host memory are
++    # not coherent, so fall back to explicit host-to-device copies.
++    return is_pin_memory_available() and not current_platform.is_confidential_compute()
+ 
+ 
+ @cache
+diff --git a/vllm/v1/conf_compute_utils.py b/vllm/v1/conf_compute_utils.py
+--- a/vllm/v1/conf_compute_utils.py
++++ b/vllm/v1/conf_compute_utils.py
+@@ -0,0 +1,411 @@
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Keep non-blocking host<->device copies non-blocking under NVIDIA CC.
++
++Under bounce-buffer Confidential Computing, cudaMemcpyAsync is
++host-synchronous: it returns only after the copy *and all prior work on its
++stream* complete. `install()` patches torch's non_blocking copy entry points
++so that:
++
++- H2D runs on an idle per-device staging stream, so the host waits only for
++  the transfer. The current stream then waits on the staging stream. A copy
++  into an existing tensor lands in a staging tensor and is moved by a D2D on
++  the current stream, so it is ordered exactly like the original copy. This
++  applies to every caller.
++- D2H issued on a stream created with `new_external_d2h_stream()` is issued
++  by a worker thread once the source is ready. Event / stream / device
++  synchronize additionally wait for the D2H copies submitted before the event
++  was recorded (or before the call). Using such a stream asserts that its D2H
++  sources aren't overwritten until the copy is synced (later compute-stream
++  work is never ordered after a side stream anyway), and that their completion
++  is only awaited through the patched torch.cuda / torch.Event methods. D2H on
++  any other stream keeps the original, host-blocking copy, since e.g. a
++  `torch.accelerator.current_stream().synchronize()` can't be patched.
++  A registered stream is ordered after a producer stream by `wait_stream()`
++  and carries only D2H copies, so events marking its position (copy readiness
++  and caller copy events) are recorded on that producer stream directly so
++  they fire as soon as the producer completes.
++
++Copies made while torch.compile is tracing or a CUDA graph is being captured
++are left alone, as are H2D copies into an existing tensor that would need a
++staging buffer larger than `_MAX_STAGED_BYTES` (e.g. KV cache swaps).
++"""
++
++import threading
++import weakref
++from concurrent.futures import Future, ThreadPoolExecutor
++from functools import cache
++from typing import Any
++
++import torch
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++_orig_copy_ = torch.Tensor.copy_
++_orig_to = torch.Tensor.to
++_orig_cuda = torch.Tensor.cuda
++_orig_event_cls = torch.Event
++# The torch.cuda originals are captured by install(): CPU-only torch builds
++# ship a placeholder torch.cuda.Event/Stream without these methods, and this
++# module is imported by the GPU model runner on every platform.
++_orig_cuda_event_record: Any = None
++_orig_cuda_event_synchronize: Any = None
++_orig_stream_synchronize: Any = None
++_orig_stream_wait_stream: Any = None
++_orig_stream_query: Any = None
++_orig_cuda_synchronize: Any = None
++_orig_accel_synchronize: Any = None
++
++# Single worker keeps D2H copies in submission order; created by install().
++_d2h_executor: ThreadPoolExecutor | None = None
++_pending_lock = threading.Lock()
++_pending: list[Future] = []
++# Raw handles of the streams created via new_external_d2h_stream().
++_d2h_streams: set[int] = set()
++# For each registered stream, the producer stream it last waited on.
++_producer_of: dict[int, torch.cuda.Stream] = {}
++# Storage base addresses of the tensors registered via
++# register_inplace_h2d_target(); views of them are matched too.
++_inplace_h2d_storages: set[int] = set()
++# Upper bound on the staging buffer an H2D copy into an existing tensor may use.
++_MAX_STAGED_BYTES = 32 << 20
++
++
++_CUDA_STREAM_NON_BLOCKING = 0x01
++
++
++def _new_external_stream(device: torch.device) -> torch.cuda.Stream:
++    """A stream created outside torch's per-device pool, so `torch.cuda.Stream()`
++    can never hand out its handle again (the pool is 32 streams, round-robin)."""
++    from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
++
++    with torch.cuda.device(device):
++        handle = CudaRTLibrary().cudaStreamCreateWithFlags(_CUDA_STREAM_NON_BLOCKING)
++    return torch.cuda.ExternalStream(handle, device=device)
++
++
++def new_external_d2h_stream(
++    device: torch.device | int | None = None,
++) -> torch.cuda.Stream:
++    """Create a stream whose non_blocking D2H copies go through the worker
++    thread once `install()` has run (see the module docstring). Callers use
++    this through `async_utils.new_d2h_stream()`.
++
++    The stream is created outside torch's stream pool: the patches key on the
++    raw handle, and a pool stream handed out later (e.g. by `graph_capture()`
++    or `aux_stream()`) must never share it, or its events would be redirected
++    to the producer stream. The stream lives for the life of the process.
++
++    Such a stream must only carry copies: readiness is tracked on the stream
++    it last waited on via `wait_stream()`, so a kernel launched on the copy
++    stream itself is not ordered before the copies of its output. Compute such
++    values on the producer stream first.
++    """
++    dev = torch.device("cuda") if device is None else torch.device(device)
++    if dev.index is None:
++        dev = torch.device("cuda", torch.cuda.current_device())
++    stream = _new_external_stream(dev)
++    assert stream.cuda_stream not in _d2h_streams, "duplicate D2H stream handle"
++    _d2h_streams.add(stream.cuda_stream)
++    return stream
++
++
++def register_inplace_h2d_target(tensor: torch.Tensor) -> None:
++    """Let non_blocking H2D copies into `tensor` (or a view of it) land in
++    place on the staging stream once `install()` has run: no staging tensor
++    and no D2D. The caller guarantees that no GPU reader of `tensor` is still
++    in flight whenever it is rewritten (e.g. a round-robin pool slot whose
++    readers retired). The staging stream is ordered once after the current
++    stream, so work that initialized `tensor` (e.g. the zero fill of a fresh
++    allocation) completes before the first in-place upload. The registration
++    lapses with `tensor`, so a later tensor reusing its memory is not matched.
++    """
++    from vllm.platforms import current_platform
++
++    if not tensor.is_cuda or not current_platform.is_confidential_compute():
++        return
++    ptr = tensor.untyped_storage().data_ptr()
++    cur = torch.cuda.current_stream(tensor.device)
++    _staging_stream(cur.device_index).wait_stream(cur)
++    _inplace_h2d_storages.add(ptr)
++    weakref.finalize(tensor, _inplace_h2d_storages.discard, ptr)
++
++
++@cache
++def _staging_stream(device_index: int) -> torch.cuda.Stream:
++    return _new_external_stream(torch.device("cuda", device_index))
++
++
++@cache
++def _d2h_stream(device_index: int) -> torch.cuda.Stream:
++    return _new_external_stream(torch.device("cuda", device_index))
++
++
++def _nbytes(t: torch.Tensor) -> int:
++    return t.numel() * t.element_size()
++
++
++def _bypass() -> bool:
++    return torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()
++
++
++def _h2d(
++    src: torch.Tensor,
++    device: torch.device,
++    dtype: torch.dtype | None = None,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    cur = torch.cuda.current_stream(device)
++    staging = _staging_stream(cur.device_index)
++    with torch.cuda.stream(staging):
++        tmp = _orig_to(src, device=cur.device, dtype=dtype, non_blocking=True)
++    cur.wait_stream(staging)
++    tmp.record_stream(cur)
++    return tmp if out is None else _orig_copy_(out, tmp, non_blocking=True)
++
++
++def _h2d_inplace(out: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
++    cur = torch.cuda.current_stream(out.device)
++    staging = _staging_stream(cur.device_index)
++    with torch.cuda.stream(staging):
++        _orig_copy_(out, src, non_blocking=True)
++    cur.wait_stream(staging)
++    return out
++
++
++def _d2h(src: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor | None:
++    """Returns None if the copy should fall back to the original method."""
++    cur = torch.cuda.current_stream(src.device)
++    if cur.cuda_stream not in _d2h_streams:
++        return None
++    if out is None:
++        out = torch.empty(src.shape, dtype=src.dtype, pin_memory=True)
++    ready = torch.cuda.Event(blocking=True)
++    _orig_cuda_event_record(ready, _producer_of.get(cur.cuda_stream, cur))
++
++    def run() -> None:
++        # Sleep until the producer is done, so the host-synchronous copy only
++        # pays for its own transfer (and doesn't hold driver locks meanwhile).
++        _orig_cuda_event_synchronize(ready)
++        side = _d2h_stream(src.device.index)
++        # Entering the stream also switches this thread to its device.
++        # Inference mode is thread-local, and out may be an inference tensor;
++        # an in-place copy into a normal tensor is allowed in inference mode.
++        with torch.inference_mode(), torch.cuda.stream(side):
++            _orig_copy_(out, src, non_blocking=True)
++            # The closure keeps src alive until here; this keeps the caching
++            # allocator from reusing it before the copy has run.
++            src.record_stream(side)
++        _orig_stream_synchronize(side)
++
++    assert _d2h_executor is not None
++    fut = _d2h_executor.submit(run)
++    with _pending_lock:
++        _pending.append(fut)
++    return out
++
++
++def _pending_snapshot() -> list[Future]:
++    with _pending_lock:
++        # Retain unfinished futures and completed futures with an exception
++        # so the next synchronization point propagates worker errors.
++        _pending[:] = [
++            f for f in _pending if not f.done() or f.cancelled() or f.exception() is not None
++        ]
++        return list(_pending)
++
++
++def _await_futures(pending) -> None:
++    try:
++        for f in pending:
++            f.result()
++    finally:
++        failed = {
++            id(f)
++            for f in pending
++            if f.done() and (f.cancelled() or f.exception() is not None)
++        }
++        if failed:
++            with _pending_lock:
++                _pending[:] = [f for f in _pending if id(f) not in failed]
++
++
++def _wait_pending() -> None:
++    _await_futures(_pending_snapshot())
++
++
++def _copy_(self: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
++    if non_blocking and not _bypass():
++        if self.is_cuda and src.is_cpu:
++            if (
++                _inplace_h2d_storages
++                and self.dtype == src.dtype
++                and self.untyped_storage().data_ptr() in _inplace_h2d_storages
++            ):
++                return _h2d_inplace(self, src)
++            if _nbytes(src) <= _MAX_STAGED_BYTES:
++                return _h2d(src, self.device, out=self)
++        if (
++            self.is_cpu
++            and src.is_cuda
++            and self.shape == src.shape
++            and self.dtype == src.dtype
++            and (out := _d2h(src, out=self)) is not None
++        ):
++            return out
++    return _orig_copy_(self, src, non_blocking)
++
++
++def _to(self: torch.Tensor, *args, **kwargs):
++    if not (kwargs.get("non_blocking") or any(a is True for a in args)) or _bypass():
++        return _orig_to(self, *args, **kwargs)
++    parse_kwargs = {k: v for k, v in kwargs.items() if k != "copy"}
++    device, dtype, _, memory_format = torch._C._nn._parse_to(*args, **parse_kwargs)
++    if device is not None and memory_format is None:
++        if self.is_cpu and device.type == "cuda":
++            return _h2d(self, device, dtype)
++        if (
++            self.is_cuda
++            and device.type == "cpu"
++            and dtype in (None, self.dtype)
++            and (out := _d2h(self)) is not None
++        ):
++            return out
++    return _orig_to(self, *args, **kwargs)
++
++
++def _cuda(
++    self: torch.Tensor,
++    device=None,
++    non_blocking: bool = False,
++    memory_format: torch.memory_format = torch.preserve_format,
++):
++    if (
++        non_blocking
++        and self.is_cpu
++        and memory_format == torch.preserve_format
++        and not _bypass()
++    ):
++        if device is None:
++            device = torch.accelerator.current_device_index()
++        if isinstance(device, int):
++            device = torch.device("cuda", device)
++        return _h2d(self, torch.device(device))
++    return _orig_cuda(self, device, non_blocking, memory_format)
++
++
++def _patch_event_methods(cls: Any) -> dict[str, Any]:
++    """Wrap `cls`'s record/synchronize/query so a recorded event also covers
++    the D2H copies submitted before it was recorded."""
++    orig_record, orig_synchronize, orig_query = (
++        cls.record,
++        cls.synchronize,
++        cls.query,
++    )
++
++    def record(self, stream=None):
++        self._cc_pending = _pending_snapshot()
++        stream = _record_target(stream)
++        if stream is None:
++            return orig_record(self)
++        return orig_record(self, stream)
++
++    def synchronize(self):
++        _await_futures(getattr(self, "_cc_pending", ()))
++        return orig_synchronize(self)
++
++    def query(self):
++        pending = getattr(self, "_cc_pending", ())
++        return all(f.done() for f in pending) and orig_query(self)
++
++    return {"record": record, "synchronize": synchronize, "query": query}
++
++
++def _stream_wait_stream(self, stream):
++    _orig_stream_wait_stream(self, stream)
++    if self.cuda_stream in _d2h_streams:
++        _producer_of[self.cuda_stream] = stream
++
++
++def _record_target(stream):
++    """Where an event recorded on `stream` (None: the current stream) goes:
++    the producer stream of a registered D2H stream, otherwise `stream`."""
++    s = stream if stream is not None else torch.cuda.current_stream()
++    target = _producer_of.get(s.native_handle, stream)
++    if target is not stream and torch.cuda.is_current_stream_capturing():
++        raise RuntimeError(
++            "Confidential Computing: an event is being recorded during CUDA graph "
++            f"capture on a D2H copy stream (handle {s.native_handle:#x}). Copy "
++            "streams must not be shared with capture streams."
++        )
++    return target
++
++
++def _stream_synchronize(self):
++    _wait_pending()
++    return _orig_stream_synchronize(self)
++
++
++def _stream_query(self):
++    return all(f.done() for f in _pending_snapshot()) and _orig_stream_query(self)
++
++
++def _cuda_synchronize(device=None):
++    _wait_pending()
++    return _orig_cuda_synchronize(device)
++
++
++def _accel_synchronize(device_index=None):
++    _wait_pending()
++    return _orig_accel_synchronize(device_index)
++
++
++def _capture_originals() -> None:
++    """Save the torch.cuda methods the patches wrap, once."""
++    global _orig_cuda_event_record, _orig_cuda_event_synchronize
++    global _orig_stream_synchronize, _orig_stream_wait_stream, _orig_stream_query
++    global _orig_cuda_synchronize, _orig_accel_synchronize
++    if _orig_cuda_event_record is not None:
++        return
++    _orig_cuda_event_record = torch.cuda.Event.record
++    _orig_cuda_event_synchronize = torch.cuda.Event.synchronize
++    _orig_stream_synchronize = torch.cuda.Stream.synchronize
++    _orig_stream_wait_stream = torch.cuda.Stream.wait_stream
++    _orig_stream_query = torch.cuda.Stream.query
++    _orig_cuda_synchronize = torch.cuda.synchronize
++    _orig_accel_synchronize = torch.accelerator.synchronize
++
++
++def install() -> None:
++    """Install the patches. Call once per worker process, only under CC.
++
++    torch.Event is an immutable C type, so it is replaced with a subclass:
++    events created through `torch.Event(...)` afterwards are covered, but
++    events created in C (e.g. `torch.Stream.record_event()`) are not, and
++    `isinstance(e, torch.Event)` becomes False for those and for
++    `torch.cuda.Event` instances (which subclass the original). Only D2H
++    copies on registered streams depend on these patches.
++    """
++    global _d2h_executor
++    if _d2h_executor is not None:
++        return
++    _capture_originals()
++    _d2h_executor = ThreadPoolExecutor(1, thread_name_prefix="vllm-cc-d2h")
++    logger.info(
++        "NVIDIA Confidential Computing: issuing non-blocking H2D copies on a "
++        "staging stream and D2H copies from a worker thread."
++    )
++    torch.Tensor.copy_ = _copy_
++    torch.Tensor.to = _to
++    torch.Tensor.cuda = _cuda
++    for name, fn in _patch_event_methods(torch.cuda.Event).items():
++        setattr(torch.cuda.Event, name, fn)
++    torch.Event = type(
++        "Event", (_orig_event_cls,), _patch_event_methods(_orig_event_cls)
++    )
++    torch.cuda.Stream.synchronize = _stream_synchronize
++    torch.cuda.Stream.wait_stream = _stream_wait_stream
++    torch.cuda.Stream.query = _stream_query
++    torch.cuda.synchronize = _cuda_synchronize
++    torch.accelerator.synchronize = _accel_synchronize
+diff --git a/vllm/v1/worker/gpu/async_utils.py b/vllm/v1/worker/gpu/async_utils.py
+--- a/vllm/v1/worker/gpu/async_utils.py
++++ b/vllm/v1/worker/gpu/async_utils.py
+@@ -10,6 +10,7 @@
+ 
+ import vllm.envs as envs
+ from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
++from vllm.platforms import current_platform
+ from vllm.v1.outputs import (
+     AsyncModelRunnerOutput,
+     KVConnectorOutput,
+@@ -134,6 +135,10 @@
+         # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
+         self.copy_event = torch.cuda.Event(blocking=True)
+         self._has_fault: torch.Tensor | None = None
++        self._has_fault_gpu: torch.Tensor | None = None
++        if check_ep_fault:
++            # Computed on the main stream: the copy stream only carries copies.
++            self._has_fault_gpu = get_ep_all2all_manager().query_fault()
+ 
+         with stream(copy_stream, main_stream):
+             copy_stream.wait_stream(main_stream)
+@@ -166,9 +171,8 @@
+                     num_sampled=self.num_sampled_tokens_np,
+                     num_rejected=async_copy_to_np(sampler_output.num_rejected),
+                 )
+-            if check_ep_fault:
+-                has_fault = get_ep_all2all_manager().query_fault()
+-                self._has_fault = has_fault.to("cpu", non_blocking=True)
++            if self._has_fault_gpu is not None:
++                self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
+             self.copy_event.record(copy_stream)
+ 
+     def get_output(self) -> ModelRunnerOutput:
+@@ -274,6 +278,19 @@
+     return x.to("cpu", non_blocking=True, copy=True).numpy()
+ 
+ 
++def new_d2h_stream(device: torch.device | int | None = None) -> torch.cuda.Stream:
++    """Create a stream for non_blocking D2H copies.
++
++    It must only carry copies: compute anything it copies on the producer stream
++    first (see `conf_compute_utils.new_external_d2h_stream()`).
++    """
++    if not current_platform.is_confidential_compute():
++        return torch.cuda.Stream(device)
++    from vllm.v1.conf_compute_utils import new_external_d2h_stream
++
++    return new_external_d2h_stream(device)
++
++
+ @contextlib.contextmanager
+ def stream(to_stream: torch.cuda.Stream, from_stream: torch.cuda.Stream):
+     """Lightweight version of torch.cuda.stream() context manager which
+diff --git a/vllm/v1/worker/gpu/buffer_utils.py b/vllm/v1/worker/gpu/buffer_utils.py
+--- a/vllm/v1/worker/gpu/buffer_utils.py
++++ b/vllm/v1/worker/gpu/buffer_utils.py
+@@ -10,11 +10,12 @@
+ 
+ from vllm.logger import init_logger
+ from vllm.triton_utils import tl, triton
+-from vllm.utils.platform_utils import is_uva_available
++from vllm.utils.platform_utils import is_pin_memory_available, is_uva_available
+ from vllm.utils.torch_utils import (
+     TORCH_DTYPE_TO_ARRAY_TYPECODE,
+     get_accelerator_view_from_cpu_tensor,
+ )
++from vllm.v1.conf_compute_utils import register_inplace_h2d_target
+ 
+ logger = init_logger(__name__)
+ 
+@@ -48,18 +49,36 @@
+ 
+ 
+ class NonUvaBuffer:
+-    """Explicit-copy fallback for platforms without pinned memory."""
++    """Explicit-copy fallback for platforms without UVA."""
+ 
+     def __init__(self, size: int | Sequence[int], dtype: torch.dtype):
+         from vllm.platforms import current_platform
+ 
+-        logger.warning_once(
+-            "Pinned memory is not available on this platform; falling back "
+-            "to device memory for UVA buffers."
+-        )
+-        self.cpu = torch.zeros(size, dtype=dtype, device="cpu")
++        # Pinned memory can be available without UVA, e.g. under NVIDIA
++        # Confidential Computing, where UVA is disabled because the device
++        # view of pinned host memory is not coherent.
++        pin_memory = is_pin_memory_available()
++        if current_platform.is_confidential_compute():
++            logger.info_once(
++                "NVIDIA Confidential Computing detected; using explicit "
++                "host-to-device copies instead of UVA buffers (pinned host "
++                "memory: %s).",
++                "available" if pin_memory else "unavailable",
++            )
++        if not pin_memory:
++            logger.warning_once(
++                "Pinned host memory is not available on this platform; UVA "
++                "buffers fall back to pageable host memory with explicit "
++                "host-to-device copies."
++            )
++        self.cpu = torch.zeros(size, dtype=dtype, device="cpu", pin_memory=pin_memory)
+         self.np = self.cpu.numpy()
+         self._uva = torch.zeros(size, dtype=dtype, device=current_platform.device_type)
++        # Pool slots are only rewritten once their GPU readers have retired
++        # (see UvaBufferPool), so the upload from the pinned host buffer may
++        # land in place under CC.
++        if pin_memory:
++            register_inplace_h2d_target(self._uva)
+ 
+     def uva(self, n: int | None = None) -> torch.Tensor:
+         if n is None:
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -71,6 +71,7 @@
+ from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
+ from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
+ from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
++from vllm.v1.conf_compute_utils import install as install_conf_compute_copy_patches
+ from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+ from vllm.v1.kv_cache_interface import (
+     KVCacheConfig,
+@@ -96,6 +97,7 @@
+     AsyncOutput,
+     AsyncPoolingOutput,
+     StepTimingCollector,
++    new_d2h_stream,
+ )
+ from vllm.v1.worker.gpu.attn_utils import (
+     FastPrefillHelper,
+@@ -234,7 +236,9 @@
+         self.max_num_reqs = self.scheduler_config.max_num_seqs
+         self.is_encoder_decoder = self.model_config.is_encoder_decoder
+ 
+-        self.output_copy_stream = torch.cuda.Stream(self.device)
++        self.output_copy_stream = new_d2h_stream(self.device)
++        if current_platform.is_confidential_compute():
++            install_conf_compute_copy_patches()
+ 
+         # Pipeline parallelism.
+         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
+diff --git a/vllm/v1/worker/gpu/model_states/encoder_decoder.py b/vllm/v1/worker/gpu/model_states/encoder_decoder.py
+--- a/vllm/v1/worker/gpu/model_states/encoder_decoder.py
++++ b/vllm/v1/worker/gpu/model_states/encoder_decoder.py
+@@ -9,7 +9,7 @@
+ 
+ from vllm.config import VllmConfig
+ from vllm.config.compilation import CUDAGraphMode
+-from vllm.utils.torch_utils import PIN_MEMORY
++from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
+ from vllm.v1.kv_cache_interface import CrossAttentionSpec, KVCacheConfig
+ from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
+ from vllm.v1.worker.gpu.input_batch import InputBatch
+@@ -179,7 +179,7 @@
+             # is captured with the correct value for cross-attention.
+             encoder_seq_lens_np[:] = self.max_encoder_len
+ 
+-        self.encoder_seq_lens_gpu[:num_reqs].copy_(encoder_seq_lens, non_blocking=True)
++        async_tensor_h2d(encoder_seq_lens, out=self.encoder_seq_lens_gpu[:num_reqs])
+         self.encoder_seq_lens_gpu[num_reqs:].fill_(0)
+         encoder_seq_lens_gpu = self.encoder_seq_lens_gpu[:num_reqs]
+ 
+diff --git a/vllm/v1/worker/gpu/model_states/encoder_only.py b/vllm/v1/worker/gpu/model_states/encoder_only.py
+--- a/vllm/v1/worker/gpu/model_states/encoder_only.py
++++ b/vllm/v1/worker/gpu/model_states/encoder_only.py
+@@ -8,7 +8,11 @@
+ from vllm.config import VllmConfig, get_layers_from_vllm_config
+ from vllm.config.compilation import CUDAGraphMode
+ from vllm.model_executor.layers.attention import Attention
+-from vllm.utils.torch_utils import PIN_MEMORY, STR_DTYPE_TO_TORCH_DTYPE
++from vllm.utils.torch_utils import (
++    PIN_MEMORY,
++    STR_DTYPE_TO_TORCH_DTYPE,
++    async_tensor_h2d,
++)
+ from vllm.v1.attention.backend import (
+     AttentionCGSupport,
+     AttentionType,
+@@ -142,8 +146,8 @@
+                     request_token_type_ids[start : start + num_tokens]
+                 )
+             offset += num_tokens
+-        model_inputs["token_type_ids"] = token_type_ids_cpu.to(
+-            self.device, non_blocking=True
++        model_inputs["token_type_ids"] = async_tensor_h2d(
++            token_type_ids_cpu, device=self.device
+         )
+         return model_inputs
+ 
+diff --git a/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py b/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py
+--- a/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py
++++ b/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py
+@@ -18,7 +18,7 @@
+ from vllm.utils.torch_utils import async_tensor_h2d
+ from vllm.v1.attention.backend import AttentionCGSupport
+ from vllm.v1.utils import CpuGpuBuffer
+-from vllm.v1.worker.gpu.async_utils import StepTimingSample, stream
++from vllm.v1.worker.gpu.async_utils import StepTimingSample, new_d2h_stream, stream
+ from vllm.v1.worker.gpu.attn_utils import (
+     get_query_lens_mismatch_unsupported_backend,
+     get_varlen_cudagraph_unsupported_backend,
+@@ -236,7 +236,7 @@
+         self.req_states = req_states
+         self.num_speculative_steps = req_states.num_speculative_steps
+         device = req_states.device
+-        self._copy_stream = torch.cuda.Stream(device)
++        self._copy_stream = new_d2h_stream(device)
+ 
+         self.num_bonus_tokens = num_bonus_tokens
+         # Rejection sampling verifies logits in one contiguous chunk; the
+diff --git a/vllm/v1/worker/gpu/spec_decode/utils.py b/vllm/v1/worker/gpu/spec_decode/utils.py
+--- a/vllm/v1/worker/gpu/spec_decode/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/utils.py
+@@ -7,7 +7,7 @@
+ from vllm.distributed import get_pp_group
+ from vllm.logger import init_logger
+ from vllm.v1.outputs import DraftTokenIds
+-from vllm.v1.worker.gpu.async_utils import async_copy_to_np
++from vllm.v1.worker.gpu.async_utils import async_copy_to_np, new_d2h_stream
+ from vllm.v1.worker.gpu.input_batch import InputBatch
+ 
+ logger = init_logger(__name__)
+@@ -48,7 +48,7 @@
+ class DraftTokensHandler:
+     def __init__(self, device: torch.device | None = None):
+         self.device = device
+-        self.copy_stream = torch.cuda.Stream(device)
++        self.copy_stream = new_d2h_stream(device)
+         # Blocking (sleep) event to avoid busy-polling the CUDA driver lock.
+         self.copy_event = torch.cuda.Event(blocking=True)
+ 

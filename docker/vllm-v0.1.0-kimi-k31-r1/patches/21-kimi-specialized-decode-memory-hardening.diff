@@ -1,0 +1,242 @@
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/primitives.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/primitives.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/primitives.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/common/primitives.py
+@@ -439,13 +439,15 @@
+ 
+ @cute.jit
+ def mx_exponent(amax: Float32):
+-    """E8M0 scale of an MXFP8 block: amax's exponent minus 8, plus one when its
+-    mantissa exceeds 448's (1.75), as the trtllm-gen MoE FC1 epilogue and FlashInfer's
+-    mxfp8_quantize round it."""
++    """E8M0 scale of an MXFP8 block (bit-identical on finite
++    non-negative FP32, masks sign bit on -0.0, returns OCP MX E8M0 NaN 255 on Inf/NaN;
++    proved in KimiK3Numerics.lean)."""
+     bits = Uint32(float_bits(amax))
+-    e = Int32(bits >> 23)
++    e = Int32((bits >> 23) & Uint32(0xFF))
+     result = Int32(0)
+-    if e != 0:
++    if e == 255:
++        result = Int32(255)
++    elif e != 0:
+         result = min(max(e - 8 + Int32(bits & 8388607 > 6291456), 0), 254)
+     return result
+ 
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_sparse.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_sparse.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_sparse.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_sparse.py
+@@ -342,7 +342,7 @@
+                     q_row, q_chunk = i // chunks16, i % chunks16
+                     sentinel = (Uint32(Q_SENT),) * 4
+                     q_dst = at(query, b, tile * HEADS + q_row, 16 * q_chunk)
+-                    store_words(q_dst, sentinel)
++                    store_relaxed(q_dst, sentinel)
+ 
+     @cute.jit
+     def merge(self, args, inbox, stats, tile, split, b, tid):
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/dcp.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/dcp.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/dcp.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/dcp.py
+@@ -327,7 +327,7 @@
+         C, P = self.q_chunks, self.q_heads
+         for c in range(me, B * D * H * C, threads):  # 16 B q mailbox chunks
+             row = c // (D * H * C) * P * C + c % (D * H * C)
+-            store_words(mailbox.iterator + row * 16, (Uint32(Q_SENT),) * 4)
++            store_relaxed(mailbox.iterator + row * 16, (Uint32(Q_SENT),) * 4)
+ 
+     @cute.kernel
+     def kernel(self, args):
+@@ -593,7 +593,7 @@
+                 word = load_volatile(source)[0]
+                 while word == Uint32(LSE_SENT):
+                     word = load_volatile(source)[0]
+-                store_words(source, (Uint32(LSE_SENT),))
++                store_relaxed(source, (Uint32(LSE_SENT),))
+                 lse = bits_float(word)
+             top = lse
+             for shift in cutlass.range_constexpr(4, -1, -1):
+@@ -679,7 +679,7 @@
+                 word = load_volatile(source)[0]
+                 while word == Uint32(LSE_SENT):
+                     word = load_volatile(source)[0]
+-                store_words(source, (Uint32(LSE_SENT),))
++                store_relaxed(source, (Uint32(LSE_SENT),))
+                 lse = bits_float(word)
+             top = lse
+             for shift in cutlass.range_constexpr(4, -1, -1):
+@@ -756,7 +756,7 @@
+         it, weighted by ``w``, to ``merged``."""
+         while not published(words):
+             words = load_volatile(source, count=4)
+-        store_words(source, (Uint32(PAIR_SENT),) * 4)
++        store_relaxed(source, (Uint32(PAIR_SENT),) * 4)
+         for e in cutlass.range_constexpr(4):
+             lo, hi = unpack_bf16(words[e])
+             merged[2 * e] += w * lo
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/small_batch/front_tp8.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/small_batch/front_tp8.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/small_batch/front_tp8.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/small_batch/front_tp8.py
+@@ -339,13 +339,20 @@
+                     cute.arch.sync_warp()
+                 for vector in range(tid, 448, 256):
+                     pointer = latent.iterator + par * 8 * 3584 + vector * 8
+-                    words = mailbox_load(pointer, count=4, scope="sys")
++                    words = tuple(
++                        mailbox_load(pointer + 2 * j, count=1, scope="sys")[0]
++                        for j in range(4)
++                    )
+                     ready = published(words)
+                     while not ready:
+-                        words = mailbox_load(pointer, count=4, scope="sys")
++                        words = tuple(
++                            mailbox_load(pointer + 2 * j, count=1, scope="sys")[0]
++                            for j in range(4)
++                        )
+                         ready = published(words)
+                     mailbox_store(latent_out.iterator + vector * 8, words)
+-                    store_relaxed(pointer, (Uint32(0x80000000),) * 4)
++                    for j in cutlass.range_constexpr(4):
++                        store_relaxed(pointer + 2 * j, (Uint32(0x80000000),))
+             cute.arch.griddepcontrol_wait()
+         else:
+             cute.arch.sync_threads()
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail.py
+@@ -406,14 +406,14 @@
+                     j = i - nl - nr
+                     fill = (Uint32(0xFFFFFFFF),) * 4
+                     if j < ng:
+-                        store_words(g.iterator + parity * gs + 8 * j, fill)
++                        store_relaxed(g.iterator + parity * gs + 8 * j, fill)
+                     elif j < ng + nw:
+-                        store_words(w.iterator + parity * ws + 8 * (j - ng), fill)
++                        store_relaxed(w.iterator + parity * ws + 8 * (j - ng), fill)
+                     else:
+-                        store_words(s.iterator + parity * ss + 8 * (j - ng - nw), fill)
++                        store_relaxed(s.iterator + parity * ss + 8 * (j - ng - nw), fill)
+                 elif cutlass.const_expr(reduced is not None):
+                     rows = reduced.iterator + parity * capacity * 3584
+-                    store_words(rows + 8 * (i - nl - nr), (Uint32(0x80000000),) * 4)
++                    store_relaxed(rows + 8 * (i - nl - nr), (Uint32(0x80000000),) * 4)
+ 
+     @cute.jit
+     def rearm_row(self, box, width: cutlass.Constexpr[int], i, ring):
+@@ -421,7 +421,7 @@
+         row, frag = i // (width // 8), i % (width // 8)
+         source, token = row // batch, row % batch
+         dst = box.iterator + ((parity * self.tp + source) * capacity + token) * width
+-        store_words(dst + 8 * frag, (Uint32(0x80000000),) * 4)
++        store_relaxed(dst + 8 * frag, (Uint32(0x80000000),) * 4)
+ 
+ 
+ def pow2_spans(n):
+@@ -686,11 +686,11 @@
+                 for b in cutlass.range_constexpr(2):
+                     row, w = boxes[b].iterator + first * widths[b], widths[b]
+                     for i in cutlass.range(start, batch * (w // 8), step, unroll=1):
+-                        store_words(row + 8 * i, fill)
++                        store_relaxed(row + 8 * i, fill)
+             if cutlass.const_expr(reduced is not None):
+                 row = reduced.iterator + parity * capacity * 3584
+                 for i in cutlass.range(start, batch * 448, step, unroll=1):
+-                    store_words(row + 8 * i, fill)
++                    store_relaxed(row + 8 * i, fill)
+ 
+     @cute.jit
+     def poll_inputs(self, boxes, ring, ids, places, gather=None):
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py b/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py
+@@ -245,7 +245,7 @@
+                 words = load_volatile(source, count=4)
+             if cutlass.const_expr(self.copy):
+                 store_words(at(out, row, 4 * f), words)
+-                store_words(source, (Uint32(self.sentinel),) * 4)
++                store_relaxed(source, (Uint32(self.sentinel),) * 4)
+ 
+ 
+ def _compile_options(device):
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
+@@ -463,38 +463,43 @@
+ 
+ 
+ def padded_router(moe):
+-    """Return (weight[896, 7168], bias[896]) cached on moe, masking pruned experts >= E_l with -1e9."""
++    """Return (weight[896, 7168], bias[896] FP32) cached on moe, masking pruned experts >= E_l with -inf."""
+     cached = getattr(moe, "_spec_padded_router_896", None)
+     if cached is not None:
+         return cached
+-    w, b = moe.gate.weight, moe.gate.e_score_correction_bias
++    w = moe.gate.weight
++    b = moe.gate.e_score_correction_bias.to(torch.float32).contiguous()
+     e = w.shape[0]
++    if not (16 <= e <= 896):
++        raise ValueError(f"SpecializedDecode top-16 requires 16 <= E_l <= 896; got {e}")
+     if e < 896:
+         w896 = w.new_zeros((896, w.shape[1]))
+         w896[:e].copy_(w)
+-        b896 = b.new_full((896,), -1e9)
++        b896 = b.new_full((896,), float("-inf"))
+         b896[:e].copy_(b)
+         cached = (w896.detach(), b896.detach())
+     else:
+-        cached = (w, b)
++        cached = (w, b.detach())
+     moe._spec_padded_router_896 = cached
+     return cached
+ 
+ 
+ # KIMI_OPT_10_FREE_PADDED_ROUTER
+ def padded_router_bias(moe):
+-    """Return bias[896] (3.5 KB!) masking pruned experts >= E_l with -1e9 without allocating [896, 7168] weights."""
++    """Return bias[896] FP32 (3.5 KB!) masking pruned experts >= E_l with -inf without allocating [896, 7168] weights."""
+     cached = getattr(moe, "_spec_padded_bias_896", None)
+     if cached is not None:
+         return cached
+-    b = moe.gate.e_score_correction_bias
++    b = moe.gate.e_score_correction_bias.to(torch.float32).contiguous()
+     e = b.shape[0]
++    if not (16 <= e <= 896):
++        raise ValueError(f"SpecializedDecode top-16 requires 16 <= E_l <= 896; got {e}")
+     if e < 896:
+-        b896 = b.new_full((896,), -1e9)
++        b896 = b.new_full((896,), float("-inf"))
+         b896[:e].copy_(b)
+         cached = b896.detach()
+     else:
+-        cached = b
++        cached = b.detach()
+     moe._spec_padded_bias_896 = cached
+     return cached
+ 
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/symm.py b/vllm/models/kimi_k3/nvidia/specialized_decode/symm.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/symm.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/symm.py
+@@ -153,9 +153,11 @@
+             )
+     else:
+         if _UNICAST_SLAB_STATE["world"] != world or _UNICAST_SLAB_STATE["rank"] != rank:
++            slab_rank = _UNICAST_SLAB_STATE["rank"]
++            slab_world = _UNICAST_SLAB_STATE["world"]
+             raise RuntimeError(
+                 f"UnicastSlab group mismatch for {what}: "
+-                f"got (rank={rank}, world={world}) vs slab (rank={_UNICAST_SLAB_STATE[rank]}, world={_UNICAST_SLAB_STATE[world]})"
++                f"got (rank={rank}, world={world}) vs slab (rank={slab_rank}, world={slab_world})"
+             )
+ 
+     numel = math.prod(shape)
+@@ -165,9 +167,10 @@
+     offset = (_UNICAST_SLAB_STATE["cursor"] + align - 1) // align * align
+     end = offset + nbytes
+     if end > _UNICAST_SLAB_STATE["size"]:
++        slab_size = _UNICAST_SLAB_STATE["size"]
+         raise RuntimeError(
+             f"UnicastSlab exhausted allocating {what} ({nbytes} B): "
+-            f"need {end} B > {_UNICAST_SLAB_STATE[size]} B (bump VLLM_KIMI_K3_SPEC_UNICAST_SLAB_MB)"
++            f"need {end} B > {slab_size} B (bump VLLM_KIMI_K3_SPEC_UNICAST_SLAB_MB)"
+         )
+     _UNICAST_SLAB_STATE["cursor"] = end
+     sub = _UNICAST_SLAB_STATE["slab"][offset:end].view(dtype).view(shape)

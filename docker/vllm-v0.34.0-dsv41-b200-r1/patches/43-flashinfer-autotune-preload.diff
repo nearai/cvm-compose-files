@@ -1,0 +1,44 @@
+--- a/vllm/model_executor/warmup/flashinfer_autotune_cache.py
++++ b/vllm/model_executor/warmup/flashinfer_autotune_cache.py
+@@ -173,3 +173,41 @@
+         with suppress(OSError):
+             os.unlink(tmp_path)
+         raise
++
++
++import os as _near_os
++import shutil as _near_shutil
++from pathlib import Path as _near_Path
++
++
++def _near_seed_fi_path(_p):
++    if _p is None:
++        return _p
++    _preload_dir = _near_os.environ.get("VLLM_NEAR_FI_PRELOAD_DIR", "")
++    if not _preload_dir:
++        return _p
++    _pp = _near_Path(_p)
++    _src = _near_os.path.join(_preload_dir, _pp.name)
++    if not _near_os.path.exists(_src):
++        _fallback = _near_os.path.join(_preload_dir, "autotune_configs_dp0_rank0.json")
++        if _near_os.path.exists(_fallback):
++            _src = _fallback
++    if _near_os.path.exists(_src) and not _pp.exists():
++        _pp.parent.mkdir(parents=True, exist_ok=True)
++        _tmp = f"{_pp}.pre.{_near_os.getpid()}"
++        _near_shutil.copy2(_src, _tmp)
++        _near_os.replace(_tmp, _pp)
++    return _p
++
++
++for _fn_name in list(globals()):
++    if "resolve" in _fn_name and "autotune" in _fn_name and callable(globals()[_fn_name]):
++        _orig_fn = globals()[_fn_name]
++
++        def _mk_wrap(_f):
++            def _wrapped(*a, **kw):
++                return _near_seed_fi_path(_f(*a, **kw))
++
++            return _wrapped
++
++        globals()[_fn_name] = _mk_wrap(_orig_fn)

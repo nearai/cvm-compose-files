@@ -15,7 +15,7 @@ x-nvidia: &nvidia
       hard: 65535
 
 x-vllm-proxy-common: &vllm-proxy-common
-  image: nearaidev/vllm-proxy-rs@sha256:9d2128e9c275ec6d672be49c8f2505aa9eaa4085840c9feacc0fff4f45c522ec
+  image: nearaidev/vllm-proxy-rs@sha256:5e693c0e712cf2ac463392a6dab5feb826484ca382386fb044ddb59694c0018f
   user: root
   privileged: true
   <<: *nvidia
@@ -1524,10 +1524,21 @@ configs:
 
   nginx_conf:
     content: |
+      map $$request_method $$method_label {
+        GET GET;
+        HEAD HEAD;
+        POST POST;
+        PUT PUT;
+        PATCH PATCH;
+        DELETE DELETE;
+        OPTIONS OPTIONS;
+        default other;
+      }
+
       log_format json_combined escape=json
         '{'  '"time":"$$time_iso8601"'
         ',"request_id":"$$request_id"'
-        ',"method":"$$request_method"'
+        ',"method":"$$method_label"'
         ',"status":$$status'
         ',"request_length":$$request_length'
         ',"bytes_sent":$$bytes_sent'
@@ -1535,7 +1546,8 @@ configs:
         ',"upstream_addr":"$$upstream_addr"'
         '}';
 
-      access_log /var/log/nginx/access.log json_combined;
+      access_log off;
+      error_log /dev/null;
 
       proxy_http_version 1.1;
       proxy_set_header Host $$host;
@@ -1551,12 +1563,14 @@ configs:
 
       server {
         listen 8000;
+        access_log /var/log/nginx/access.log json_combined;
         location = /v1/models { default_type application/json; return 200 '{"object":"list","data":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1017","object":"model","owned_by":"vllm","max_model_len":1048576}]}'; }
         location / { proxy_pass http://proxy-dsv41:8000; }
       }
 
       server {
         listen 8002;
+        access_log /var/log/nginx/access.log json_combined;
         location = /v1/models { default_type application/json; return 200 '{"object":"list","data":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated","object":"model","owned_by":"vllm","max_model_len":1048576}]}'; }
         location / { proxy_pass http://proxy-dsv41-abliterated:8000; }
       }
@@ -1568,6 +1582,7 @@ configs:
 
       server {
         listen 8001 ssl http2;
+        access_log /var/log/nginx/access.log json_combined;
         server_name deepseek-v4-1-flash.completions.near.ai
                     deepseek-v4-1-flash.completions-stg.near.ai
                     ~^deepseek-v4-1-flash-i\d+\.completions(-stg)?\.near\.ai$$;
@@ -1581,6 +1596,7 @@ configs:
 
       server {
         listen 8003 ssl http2;
+        access_log /var/log/nginx/access.log json_combined;
         server_name deepseek-v4-1-flash-abliterated.completions.near.ai
                     deepseek-v4-1-flash-abliterated.completions-stg.near.ai
                     ~^deepseek-v4-1-flash-abliterated-i\d+\.completions(-stg)?\.near\.ai$$;

@@ -29,7 +29,7 @@ change the result in ways the YAML diff hides.
    dumps or debug level; every new sink, endpoint, port, mount, device or env var, moved default and
    removed safety line; the `ci/data/services.allow.json` entries and their `egress` values.
 3. Shape: file name, header line, key and service order, service keys equal `container_name`, labels,
-   `config_variant` changed when image, command or env changed, served names unchanged in place.
+   `config_variant` changed when image, command or env changed other than by a comment edit, served names unchanged in place.
 4. Lifecycle: README status row, one candidate per serving group with the service keys of the live
    file, legacy files changed only as the area rule allows, deletions state the deployment-manager check.
 5. Images and workflows: a new image comes with its publish workflow; published dirs and publish

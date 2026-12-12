@@ -17,7 +17,7 @@ x-nvidia: &nvidia
       hard: 65535
 
 x-vllm-proxy-common: &vllm-proxy-common
-  image: nearaidev/vllm-proxy-rs@sha256:9d2128e9c275ec6d672be49c8f2505aa9eaa4085840c9feacc0fff4f45c522ec
+  image: nearaidev/vllm-proxy-rs@sha256:5e693c0e712cf2ac463392a6dab5feb826484ca382386fb044ddb59694c0018f
   user: root
   privileged: true
   <<: *nvidia
@@ -34,7 +34,7 @@ x-glm53-engine-common: &glm53-engine-common
   init: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  image: docker.io/nearaidev/vllm@sha256:b8854fb1c5a9743267b074a1b2375b0478d4e4234c86ffc0271dcaf621f70280
+  image: docker.io/nearaidev/vllm@sha256:02c3e567b3b2a66b430c1b442f1fce2be1fc18db0d2146663672092d2e9b17c8
   restart: unless-stopped
   stop_grace_period: 10m
   logging: *logging-conf
@@ -278,7 +278,7 @@ services:
       --tool-call-parser glm47
       --enable-auto-tool-choice
       --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
-      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
+      --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","prefill_cudagraph_capture_token_sizes":[64,128,192,256,384,512,640,768,896,1024]}'
       --moe-backend humming
       --attention-backend FLASHMLA_SPARSE
       --kv-cache-dtype auto
@@ -292,7 +292,7 @@ services:
       --host 0.0.0.0
       --port 9100
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:prefill","gpu:0,1","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:prefill","gpu:0,1","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-pgraph1024"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -310,7 +310,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-pgraph1024"
 
   model-vllm-glm53-a-decode0:
     <<: *glm53-engine-common
@@ -411,7 +411,7 @@ services:
       --host 0.0.0.0
       --port 9110
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:decode","gpu:2,3","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:decode","gpu:2,3","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -429,7 +429,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
 
   sidecar-glm53-netns-b:
     image: curlimages/curl@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17
@@ -552,7 +552,7 @@ services:
       --host 0.0.0.0
       --port 9120
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:b","pd_role:prefill","gpu:4,5","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:b","pd_role:prefill","gpu:4,5","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -570,7 +570,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
 
   model-vllm-glm53-b-decode0:
     <<: *glm53-engine-common
@@ -671,7 +671,7 @@ services:
       --host 0.0.0.0
       --port 9130
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:b","pd_role:decode","gpu:6,7","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:b","pd_role:decode","gpu:6,7","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -689,7 +689,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
 
   pd-router-glm53-a:
     # One router per prefill/decode pair.
@@ -747,7 +747,7 @@ services:
     restart: unless-stopped
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
+      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "pd-router"
       nearai.otel.service: "pd-router"
@@ -763,7 +763,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
 
   pd-router-glm53-b:
     # One router per prefill/decode pair.
@@ -821,7 +821,7 @@ services:
     restart: unless-stopped
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
+      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "pd-router"
       nearai.otel.service: "pd-router"
@@ -837,7 +837,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
 
   dcgm-glm53:
     image: nvcr.io/nvidia/k8s/dcgm-exporter@sha256:ed594cf53fe6942e84b07b0740cdcbb249fa4b39cb21feeebf93881ae51f0b5e
@@ -1239,7 +1239,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-pgraph1024"
               - job_name: vllm-model-vllm-glm53-a-decode0
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -1330,7 +1330,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
               - job_name: vllm-model-vllm-glm53-b-prefill0
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -1413,7 +1413,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
               - job_name: vllm-model-vllm-glm53-b-decode0
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -1504,7 +1504,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
               - job_name: pd-router-pd-router-glm53-a
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -1531,7 +1531,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
               # A router answers 503 while any engine rank is down, so a missed scrape is expected then.
               # Only the router's own series are kept; its aggregated engine series are scraped directly.
               - job_name: pd-router-pd-router-glm53-b
@@ -1560,7 +1560,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r14-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
               - job_name: dcgm-dcgm-glm53
                 scrape_interval: 30s
                 metrics_path: /metrics
@@ -1974,10 +1974,21 @@ configs:
       done
   nginx_conf:
     content: |
+      map $$request_method $$method_label {
+        GET GET;
+        HEAD HEAD;
+        POST POST;
+        PUT PUT;
+        PATCH PATCH;
+        DELETE DELETE;
+        OPTIONS OPTIONS;
+        default other;
+      }
+
       log_format json_combined escape=json
         '{'  '"time":"$$time_iso8601"'
         ',"request_id":"$$request_id"'
-        ',"method":"$$request_method"'
+        ',"method":"$$method_label"'
         ',"status":$$status'
         ',"request_length":$$request_length'
         ',"bytes_sent":$$bytes_sent'
@@ -1985,7 +1996,8 @@ configs:
         ',"upstream_addr":"$$upstream_addr"'
         '}';
 
-      access_log /var/log/nginx/access.log json_combined;
+      access_log off;
+      error_log /dev/null;
 
       proxy_http_version 1.1;
       proxy_set_header Host $$host;
@@ -2005,6 +2017,7 @@ configs:
 
       server {
         listen 8000;
+        access_log /var/log/nginx/access.log json_combined;
         location / {
           set $$proxy_glm53 http://proxy-glm53:8000;
           proxy_pass $$proxy_glm53;
@@ -2018,6 +2031,7 @@ configs:
 
       server {
         listen 443 ssl http2;
+        access_log /var/log/nginx/access.log json_combined;
         server_name glm-5-3-flash.completions.near.ai
                     glm-5-3-flash.completions-stg.near.ai
                     ~^glm-5-3-flash-i\d+\.completions(-stg)?\.near\.ai$$;

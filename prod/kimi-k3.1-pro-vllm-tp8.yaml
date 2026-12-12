@@ -1,5 +1,5 @@
 # nearai/kimi-k3.1-pro | vLLM | tp8 | dstack 0.6 on AMD SEV-SNP
-# Weights and the LoRA adapter are read-only dm-verity volumes mounted at /run/kimi and /run/loras.
+# Weights are a read-only dm-verity volume mounted at /run/kimi.
 x-logging-conf: &logging-conf
   driver: "json-file"
   options:
@@ -18,7 +18,7 @@ x-nvidia: &nvidia
 
 x-vllm-proxy-common: &vllm-proxy-common
   # The image must support SEV-SNP attestation.
-  image: nearaidev/vllm-proxy-rs@sha256:REPLACE_BEFORE_USE_inference_proxy_snp_release_digest
+  image: nearaidev/vllm-proxy-rs@sha256:5e693c0e712cf2ac463392a6dab5feb826484ca382386fb044ddb59694c0018f
   user: root
   privileged: true
   <<: *nvidia
@@ -101,14 +101,10 @@ services:
         condition: service_completed_successfully
       proxy-kimi:
         condition: service_started
-      proxy-kimi-abliterated:
-        condition: service_started
     command: /bin/sh -c 'certs="/etc/letsencrypt/live/completions.near.ai/fullchain.pem"; last=$$(stat -L -c %Y $$certs 2>/dev/null); while :; do sleep 60; cur=$$(stat -L -c %Y $$certs 2>/dev/null); if [ -n "$$cur" ] && [ "$$cur" != "$$last" ]; then last=$$cur; echo "certs changed, reloading nginx"; nginx -s reload; fi; done & while :; do sleep 6h; nginx -s reload; done & nginx -g "daemon off;"'
     ports:
       - "8000:8000"
       - "8001:8001"
-      - "8002:8002"
-      - "8003:8003"
     volumes:
       - certs:/etc/letsencrypt:ro
     configs:
@@ -134,9 +130,7 @@ services:
     environment:
       - HOST_IP=${HOST_IP}
       - PORT_KIMI=${PORT_KIMI:-8000}
-      - PORT_KIMI_ABLITERATED=${PORT_KIMI_ABLITERATED:-8002}
       - TLS_PORT_KIMI=${TLS_PORT_KIMI:-8001}
-      - TLS_PORT_KIMI_ABLITERATED=${TLS_PORT_KIMI_ABLITERATED:-8003}
       - MODEL_PROXY_TOKEN=${MODEL_PROXY_TOKEN}
       - PROXY_TOKEN=${PROXY_TOKEN}
     configs:
@@ -158,6 +152,7 @@ services:
       - MODEL_NAME=nearai/kimi-k3.1-pro
       - VLLM_PROXY_STRICT_REQUEST_MODEL=1
       - VLLM_PROXY_PRIORITY_LOWER_FIRST=1
+      - VLLM_PROXY_ALLOWED_ORG_IDS=__no_organizations__
       - OHTTP_ENABLED=true
       - TOKEN=${PROXY_TOKEN}${PROXY_TOKEN_NEXT:+,${PROXY_TOKEN_NEXT}}
       - VLLM_BACKEND_URLS=http://model-vllm-kimi-k3.1-pro-tp8:8000
@@ -188,51 +183,9 @@ services:
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.config_variant: "r1"
 
-  proxy-kimi-abliterated:
-    <<: *vllm-proxy-common
-    container_name: proxy-kimi-abliterated
-    environment:
-      - NVIDIA_VISIBLE_DEVICES=all
-      - CLOUD_API_URL=https://cloud-api.near.ai
-      - CLOUD_API_USAGE_TOKEN=${CLOUD_API_USAGE_TOKEN}
-      - LOG_FORMAT=json
-      - MODEL_NAME=nearai/kimi-k3.1-pro-abliterated
-      - VLLM_PROXY_STRICT_REQUEST_MODEL=1
-      - VLLM_PROXY_PRIORITY_LOWER_FIRST=1
-      - VLLM_PROXY_ALLOWED_ORG_IDS=${KIMI_ABLITERATED_ALLOWED_ORG_IDS:-__no_organizations__}
-      - OHTTP_ENABLED=true
-      - TOKEN=${PROXY_TOKEN}${PROXY_TOKEN_NEXT:+,${PROXY_TOKEN_NEXT}}
-      - VLLM_BACKEND_URLS=http://model-vllm-kimi-k3.1-pro-tp8:8000
-      - VLLM_BACKEND_CONVERSATION_AFFINITY=1
-      - VLLM_PROXY_MAX_REQUEST_SIZE=104857600
-      - VLLM_PROXY_POOL_IDLE_TIMEOUT_SECS=3
-      - TLS_CERT_PATH=/etc/letsencrypt/live/completions.near.ai/fullchain.pem
-      - USE_NV_ATTESTATION_SDK=true
-      - WEB_CONTEXT_SEARCH_URL=https://api.search.brave.com/res/v1/llm/context
-      - WEB_CONTEXT_SEARCH_API_KEY=${WEB_CONTEXT_SEARCH_API_KEY}
-      - VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}
-      - VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}
-    labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:nearai/kimi-k3.1-pro-abliterated","port:8002","deployment:kimi-k3.1-pro-vllm-tp8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r1"]}]'
-      nearai.otel.scrape: "true"
-      nearai.otel.job: "inference-proxy"
-      nearai.otel.service: "vllm-proxy"
-      nearai.otel.source: "vllm-proxy"
-      nearai.otel.container_name: "proxy-kimi-abliterated"
-      nearai.otel.port: "8000"
-      nearai.otel.path: "/metrics"
-      nearai.otel.model: "nearai/kimi-k3.1-pro-abliterated"
-      nearai.otel.deployment: "kimi-k3.1-pro-vllm-tp8"
-      nearai.otel.env: "${ENV}"
-      nearai.otel.host: "${CVM_HOST}"
-      nearai.otel.host_machine: "${CVM_HOST}"
-      nearai.otel.cvm_name: "${CVM_NAME}"
-      nearai.otel.ip: "${HOST_IP}"
-      nearai.otel.config_variant: "r1"
-
   model-vllm-kimi-k3.1-pro-tp8:
     <<: *nvidia
-    image: docker.io/nearaidev/vllm@sha256:REPLACE_BEFORE_USE_kimi_k31_engine_image_digest
+    image: docker.io/nearaidev/vllm@sha256:50b1d0987ebaa796a25cd64a4c016486d8ced29368ff750deb982a761d5e1bf8
     container_name: model-vllm-kimi-k3.1-pro-tp8
     init: true
     cap_drop: [ALL]
@@ -242,30 +195,128 @@ services:
     environment:
       - HF_HUB_OFFLINE=1
       - PYTHONUNBUFFERED=1
-      - VLLM_ENGINE_READY_TIMEOUT_S=3600
+      - VLLM_ENGINE_READY_TIMEOUT_S=7200
+      - VLLM_CONFIDENTIAL_COMPUTE=1
       - VLLM_DISABLE_UVA=1
-      - VLLM_USE_BREAKABLE_CUDAGRAPH=0
-      - VLLM_KIMI_K3_LATENT_MOE_TAIL_FUSION=0
+      - TORCH_SYMM_MEM_DISABLE_MULTICAST=1
       - VLLM_KIMI_K3_GEMM_AR=0
       - VLLM_ALLREDUCE_USE_SYMM_MEM=0
+      - NCCL_NVLS_ENABLE=0
       - VLLM_ALLREDUCE_USE_FLASHINFER=1
       - VLLM_FLASHINFER_ALLREDUCE_BACKEND=trtllm
       - VLLM_DIRECT_CP=1
       - VLLM_DCP_Q_REPLICATE=0
-      - VLLM_CUSTOM_ALL_GATHER_SMALL=0
-      - NCCL_NVLS_ENABLE=0
+      - VLLM_CUSTOM_ALL_GATHER_SMALL=1
+      - VLLM_CUSTOM_ALL_GATHER_SMALL_MAX_BYTES=262144
       - KIMI_PREWARM_KDA_BF16=1
       - KIMI_AUTOTUNE_KDA_QKVG=0
       - KIMI_FI_DECODE_AUTOTUNE=1
       - KIMI_FI_DECODE_MAX_M=256
-      - KIMI_FI_PRELOAD_DIR=/usr/share/nearai/vllm-v0.1.0-kimi-k31-r1/fi-autotune
+      - KIMI_FI_FORCE_TUNE=0
+      - KIMI_FI_ONLY_BUCKETS=160,320,480
+      - KIMI_FI_PRELOAD_DIR=/usr/share/nearai/vllm-v0.1.0-kimi-k31-r3/fi-autotune
+      - KIMI_FI_EXACT_CACHE_DIR=/usr/share/nearai/vllm-v0.1.0-kimi-k31-r3/fi-autotune
       - KIMI_FI_PRELOAD_SKIP_QKVG=1
+      - VLLM_KIMI_K3_LATENT_MOE_TAIL_FUSION=1
+      - KIMI_TAIL_MAX_M=160
+      - KIMI_TAIL_TILER=64x32
+      - KIMI_TAIL_CLUSTER=1x4
+      - KIMI_TAIL_COLLECTIVE_CTAS=80
+      - KIMI_TAIL_LAMPORT_CTAS=128
+      - KIMI_TAIL_LAMPORT_THREADS=256
+      - VLLM_KIMI_K3_TAIL_UNICAST=1
+      - VLLM_KIMI_K3_SPEC_UNICAST=1
+      - VLLM_KIMI_K3_SPEC_UNICAST_SLAB_MB=160
+      - VLLM_KIMI_K3_ATTENTION_MAX=510
+      - VLLM_KIMI_K3_DSA_PARTIALS=1-39:bf16,40-510:proj
+      - VLLM_KIMI_K3_WIDE_ROUTING=65-128:listed,129-1024:sharded
+      - VLLM_KIMI_K3_WIDE_ENGINES=65-128:spec,129-1024:trtllm
+      - VLLM_KIMI_K3_WIDE_SHARED=65-384:front,385-1024:tail
+      - VLLM_KIMI_K3_BF16_PREPARED_KDA=1
+      - VLLM_KIMI_K3_BF16_KDA_WIDE=0
+      - VLLM_KIMI_K3_BF16_KDA_WIDE_MAX_B=0
+      - VLLM_KIMI_K3_KDA_SPEC_SCHEDULE=1:2.8.2.8.1,2-4:2.8.3.8.1,5-9:2.8.2.2.1,10-12:2.8.2.2.1,13-16:1.8.3.2.0
+      - VLLM_KIMI_K3_EXPERTS_STEAL=9-128:1
+      - VLLM_KIMI_K3_WIDE_TAIL_FUSION=1
+      - VLLM_KIMI_K3_KDA_TC_EVICT_FIRST=1
+      - VLLM_KIMI_K3_KDA_COMMIT_ADAPTIVE=1
+      - VLLM_KIMI_K3_ABSORB_CTAS=384
+      - VLLM_KIMI_K3_ABSORB_BALANCED=1
+      - VLLM_KIMI_K3_INDEXER_EPI_SPLIT=1
+      - VLLM_KIMI_K3_WIDE_OPROJ_MAX_B=0
+      - VLLM_KIMI_K3_WIDE_OPROJ_CLUSTERS=80
+      - VLLM_KIMI_K3_OPROJ_HOIST_PEERS=1
+      - VLLM_KIMI_K3_TOPK_STAGGER=1
+      - VLLM_KIMI_FI_FUSED_AR_NORM_ALWAYS=0
+      - VLLM_KIMI_K3_DCP_PREPROJ_2CTA=0
+      - VLLM_KIMI_K3_DCP_PUSH_PER=4
+      - VLLM_KIMI_K3_DCP_PUSH_STAGGER=1
+      - VLLM_KIMI_K3_DCP_PUSHERS_MERGE=1
+      - VLLM_KIMI_K3_DCP_PREPROJ_MAX_MERGE=16
+      - VLLM_KIMI_K3_PREGROUP=9-32:1
+      - VLLM_KIMI_K3_DCP_PROJ_ROWS_WIDE=64
+      - VLLM_KIMI_K3_MARKOV_NOISE_ROWS=32
+      - VLLM_KIMI_K3_DSPARK_AR_NORM=1
+      - VLLM_KIMI_K3_DSPARK_AR_MAX_ROWS=40
+      - VLLM_KIMI_K3_DSPARK_COMM_NO_CONTEXT=1
+      - VLLM_KIMI_K3_DSPARK_COMM_NO_LOGITS=1
+      - VLLM_KIMI_K3_FREE_PADDED_ROUTER=1
+      - VLLM_KIMI_K3_DISABLE_SMALL_BATCH=1
+      - VLLM_KIMI_K3_BF16_DEFERRED=0
+      - VLLM_KIMI_K3_OPROJ_TWOSHOT=16-64:1
+      - VLLM_KIMI_K3_MOE_TAIL_TWOSHOT=16-64:1
+      - VLLM_KIMI_FI_AR_MAX_SIZE_MB=8
+      - VLLM_KIMI_FI_AR_ONESHOT_MB=8
+      - VLLM_KIMI_FI_AR_SKIP_BAND=0.0-4.0
+      - VLLM_KIMI_K3_QWEN3_DSPARK_MARKOV=1
+      - VLLM_KIMI_K3_QWEN3_DSPARK_MARKOV_SHARDED=1
+      - VLLM_KIMI_K3_MARKOV_MAX_REQS=64
+      - VLLM_KIMI_K3_MARKOV_RB=16
+      - VLLM_KIMI_K3_FRONT_MERGED=40-64:1
+      - VLLM_KIMI_K3_FRONT_SPLITS=13-16:6,25-32:4,33-64:4
+      - VLLM_KIMI_K3_PREFETCH_DSA_B5=0
+      - VLLM_KIMI_K3_EXPERTS_AHEAD=4-7:16
+      - VLLM_KIMI_K3_DSA_OVERLAP_SPLIT=1-239:fork,240-1024:wait
+      - VLLM_KIMI_FI_MOE_SNAP_384=1
+      - VLLM_KIMI_FI_MOE_EXACT_K4=1
+      - VLLM_KIMI_FI_MOE_EXACT_80=0
+      - VLLM_KIMI_K3_QWEN3_DSPARK_GEMM=1
+      - VLLM_KIMI_K3_QWEN3_DSPARK_COMM=0
+      - VLLM_KIMI_K3_LAMPORT_HOIST_PEERS=1
+      - VLLM_KIMI_K3_LAMPORT_COMPACT_P2=1
+      - VLLM_KIMI_K3_COLLECTIVE_HOIST_PEERS=1
+      - VLLM_KIMI_K3_COLLECTIVE_FAST_POLL=1
+      - VLLM_KIMI_K3_COLLECTIVE_COMPACT_FINALIZE=1
+      - VLLM_KIMI_K3_COLLECTIVE_STAGGER_SHARED=1
+      - VLLM_KIMI_K3_WAVEMOE_PUSH_STAGGER=1
+      - VLLM_KIMI_K3_INDEXER_EVICT_FIRST=1
+      - VLLM_KIMI_K3_QUERYWAIT_CTAS_WIDE=148
+      - VLLM_KIMI_K3_OPROJ_UMMA_STAGGER=1
+      - VLLM_KIMI_K3_SPARSE_DCP_TURBO=1
+      - VLLM_KIMI_K3_ABSORB_SKIP_LOCAL_Q=1
+      - VLLM_KIMI_K3_EXCHANGE_WARP_HIGH=1
+      - VLLM_KIMI_K3_TOPK_PUSH_SMEM=1
+      - VLLM_KIMI_K3_KDA_TC_TURBO=1
+      - VLLM_KIMI_K3_SHARED_PUSH_STAGGER=1
+      - VLLM_KIMI_K3_DFLASH_FUSED_QK_ROPE=1
+      - VLLM_KIMI_K3_WIDE_TAIL_OVERLAP_UP=1
+      - VLLM_KIMI_K3_DSPARK_FI_AR_NORM=1
+      - VLLM_KIMI_K3_WIDE_LATENT_ARNORM=1
+      - VLLM_KIMI_K3_WIDE_LATENT_ARNORM_MIN_B=256
+      - VLLM_KIMI_K3_WIDE_HIDDEN_AR=1
+      - VLLM_KIMI_K3_WIDE_HIDDEN_AR_MIN_B=80
+      - VLLM_KIMI_K3_WIDE_HIDDEN_AR_MAX_B=512
+      - VLLM_KIMI_K3_TRTLLM_SHARDED_FRONT=1
+      - VLLM_KIMI_K3_TRTLLM_SHARDED_FRONT_MIN_B=160
+      - VLLM_KIMI_K3_TRTLLM_SHARDED_FRONT_MAX_B=512
+      - VLLM_KIMI_K3_WIDE_HIDDEN_AR_FUSE_UP=1
+      - VLLM_KIMI_K3_WIDE_HIDDEN_AR_1WAVE=1
+      - VLLM_KIMI_K3_DSPARK_UNICAST_AR=1
     volumes:
       - /run/kimi:/models:ro
-      - /run/loras:/loras:ro
       - vllm_cache:/root/.cache
     command:
-      - /models/hub/models--moonshotai--Kimi-K3.1-Pro/snapshots/REPLACE_BEFORE_USE_weights_revision_40hex
+      - /models/Kimi-K3.1-Pro-Global-Pruned-30
       - --served-model-name
       - nearai/kimi-k3.1-pro
       - --host
@@ -294,29 +345,20 @@ services:
       - --gpu-memory-utilization
       - "0.94"
       - --max-num-seqs
-      - "128"
+      - "102"
       - --max-num-batched-tokens
-      - "8192"
+      - "4096"
+      - --additional-config
+      - '{"decode_backend":"latency_specialized"}'
+      - --compilation-config
+      - '{"cudagraph_capture_sizes":[1,2,4,5,10,20,40,60,80,160,320,510]}'
+      - --kv-cache-memory-bytes
+      - "10737418240"
       - --override-generation-config
       - '{"temperature":1.0,"top_p":0.95}'
       - --no-enable-log-requests
       - --speculative-config
-      - '{"model":"/models/hub/models--moonshotai--Kimi-K3.1-Pro-DSpark/snapshots/REPLACE_BEFORE_USE_draft_revision_40hex","num_speculative_tokens":3,"method":"dspark","draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
-      - --kv-transfer-config
-      - '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":68719476736,"lazy_offload":false}}'
-      - --enable-lora
-      - --max-loras
-      - "1"
-      - --max-cpu-loras
-      - "1"
-      - --max-lora-rank
-      - "64"
-      - --lora-target-modules
-      - o_proj
-      - routed_expert_up_proj
-      - down_proj
-      - --lora-modules
-      - '{"name":"nearai/kimi-k3.1-pro-abliterated","path":"/loras/ablit-layer-kernel","base_model_name":"nearai/kimi-k3.1-pro"}'
+      - '{"model":"/models/Kimi-K3.1-Pro-DSpark","num_speculative_tokens":4,"method":"dspark","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
     labels:
       served_model: nearai/kimi-k3.1-pro
       model_path: moonshotai/Kimi-K3.1-Pro
@@ -557,23 +599,6 @@ configs:
                       cvm_name: "${CVM_NAME}"
                       ip: "${HOST_IP}"
                       deployment: "kimi-k3.1-pro-vllm-tp8"
-              - job_name: vllm-proxy-proxy-kimi-abliterated
-                scrape_interval: 15s
-                metrics_path: /metrics
-                static_configs:
-                  - targets: ['proxy-kimi-abliterated:8000']
-                    labels:
-                      service: "vllm-proxy"
-                      source: "vllm-proxy"
-                      container_name: "proxy-kimi-abliterated"
-                      model: "nearai/kimi-k3.1-pro-abliterated"
-                      port: "8002"
-                      env: "${ENV}"
-                      host: "${CVM_HOST}"
-                      host_machine: "${CVM_HOST}"
-                      cvm_name: "${CVM_NAME}"
-                      ip: "${HOST_IP}"
-                      deployment: "kimi-k3.1-pro-vllm-tp8"
               - job_name: dcgm-dcgm-kimi
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -742,7 +767,7 @@ configs:
 
       MAX_RETRIES=3
 
-      PORTS="$${PORT_KIMI} $${PORT_KIMI_ABLITERATED}"
+      PORTS="$${PORT_KIMI}"
 
       for port in $$PORTS; do
         eval "REG_$$port=false"
@@ -752,7 +777,6 @@ configs:
       routing_port_for() {
         case $$1 in
           "$${PORT_KIMI}") echo "$${TLS_PORT_KIMI}" ;;
-          "$${PORT_KIMI_ABLITERATED}") echo "$${TLS_PORT_KIMI_ABLITERATED}" ;;
           *) return 1 ;;
         esac
       }
@@ -760,7 +784,6 @@ configs:
       model_for() {
         case $$1 in
           "$${PORT_KIMI}") echo "nearai/kimi-k3.1-pro" ;;
-          "$${PORT_KIMI_ABLITERATED}") echo "nearai/kimi-k3.1-pro-abliterated" ;;
           *) return 1 ;;
         esac
       }
@@ -768,7 +791,6 @@ configs:
       domain_for() {
         case $$1 in
           "$${PORT_KIMI}") echo "kimi-k3-1-pro.completions.near.ai" ;;
-          "$${PORT_KIMI_ABLITERATED}") echo "kimi-k3-1-pro-abliterated.completions.near.ai" ;;
           *) return 1 ;;
         esac
       }
@@ -883,17 +905,27 @@ configs:
         done
 
         register_model "nearai/kimi-k3.1-pro" "kimi-k3-1-pro.completions.near.ai"
-        register_model "nearai/kimi-k3.1-pro-abliterated" "kimi-k3-1-pro-abliterated.completions.near.ai"
         date +%s > /tmp/registrar_alive
         sleep 60
       done
 
   nginx_conf:
     content: |
+      map $$request_method $$method_label {
+        GET GET;
+        HEAD HEAD;
+        POST POST;
+        PUT PUT;
+        PATCH PATCH;
+        DELETE DELETE;
+        OPTIONS OPTIONS;
+        default other;
+      }
+
       log_format json_combined escape=json
         '{'  '"time":"$$time_iso8601"'
         ',"request_id":"$$request_id"'
-        ',"method":"$$request_method"'
+        ',"method":"$$method_label"'
         ',"status":$$status'
         ',"request_length":$$request_length'
         ',"bytes_sent":$$bytes_sent'
@@ -901,7 +933,8 @@ configs:
         ',"upstream_addr":"$$upstream_addr"'
         '}';
 
-      access_log /var/log/nginx/access.log json_combined;
+      access_log off;
+      error_log /dev/null;
 
       proxy_http_version 1.1;
       proxy_set_header Host $$host;
@@ -917,14 +950,9 @@ configs:
 
       server {
         listen 8000;
+        access_log /var/log/nginx/access.log json_combined;
         location = /v1/models { default_type application/json; return 200 '{"object":"list","data":[{"id":"nearai/kimi-k3.1-pro","object":"model","owned_by":"vllm","max_model_len":1048576}]}'; }
         location / { proxy_pass http://proxy-kimi:8000; }
-      }
-
-      server {
-        listen 8002;
-        location = /v1/models { default_type application/json; return 200 '{"object":"list","data":[{"id":"nearai/kimi-k3.1-pro-abliterated","object":"model","owned_by":"vllm","max_model_len":1048576}]}'; }
-        location / { proxy_pass http://proxy-kimi-abliterated:8000; }
       }
 
       server_names_hash_bucket_size 128;
@@ -934,6 +962,7 @@ configs:
 
       server {
         listen 8001 ssl http2;
+        access_log /var/log/nginx/access.log json_combined;
         server_name kimi-k3-1-pro.completions.near.ai
                     kimi-k3-1-pro.completions-stg.near.ai
                     ~^kimi-k3-1-pro-i\d+\.completions(-stg)?\.near\.ai$$;
@@ -943,19 +972,6 @@ configs:
         location ^~ /v1/metrics { return 404; }
         location = /v1/models { default_type application/json; return 200 '{"object":"list","data":[{"id":"nearai/kimi-k3.1-pro","object":"model","owned_by":"vllm","max_model_len":1048576}]}'; }
         location / { proxy_pass http://proxy-kimi:8000; }
-      }
-
-      server {
-        listen 8003 ssl http2;
-        server_name kimi-k3-1-pro-abliterated.completions.near.ai
-                    kimi-k3-1-pro-abliterated.completions-stg.near.ai
-                    ~^kimi-k3-1-pro-abliterated-i\d+\.completions(-stg)?\.near\.ai$$;
-        keepalive_timeout 1h;
-        keepalive_requests 1000000;
-        location ^~ /metrics { return 404; }
-        location ^~ /v1/metrics { return 404; }
-        location = /v1/models { default_type application/json; return 200 '{"object":"list","data":[{"id":"nearai/kimi-k3.1-pro-abliterated","object":"model","owned_by":"vllm","max_model_len":1048576}]}'; }
-        location / { proxy_pass http://proxy-kimi-abliterated:8000; }
       }
 
 volumes:

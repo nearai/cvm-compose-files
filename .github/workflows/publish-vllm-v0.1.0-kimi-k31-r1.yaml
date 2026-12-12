@@ -1,4 +1,4 @@
-name: Publish vLLM P/D sidecar router image
+name: Publish Kimi-K3.1 Multi-LoRA confidential-compute vLLM image
 
 on:
   workflow_dispatch:
@@ -7,7 +7,7 @@ on:
         description: Docker Hub tag; production must use the resulting digest
         required: true
         type: string
-        default: v0.34.0-pd-router-r10
+        default: v0.1.0-kimi-k31-r1
       source_revision:
         description: Exact merged commit on main containing the build context
         required: true
@@ -19,13 +19,13 @@ on:
         default: ''
 
 concurrency:
-  group: publish-vllm-v0.34.0-pd-router-r10-${{ inputs.tag }}
+  group: publish-vllm-v0.1.0-kimi-k31-r1-${{ inputs.tag }}
   cancel-in-progress: false
 
 env:
   REGISTRY: docker.io
   IMAGE_REPOSITORY: ${{ vars.DOCKER_REGISTRY_USER }}/vllm
-  BUILD_CONTEXT: docker/vllm-v0.34.0-pd-router-r10
+  BUILD_CONTEXT: docker/vllm-v0.1.0-kimi-k31-r1
 
 jobs:
   publish:
@@ -72,16 +72,18 @@ jobs:
           git merge-base --is-ancestor "$SOURCE_REVISION" origin/main
           test "$GITHUB_REF" = refs/heads/main
           test "$(sha256sum "$BUILD_CONTEXT/Dockerfile" | awk '{print $1}')" = \
-            3cb0d7394ac7ae2f96000f58762cf827f5ff39ac2724712ccbabb838f552b20f
+            d3ebc620e26a209a7d0871af6d241c7a65015a8b7505fc77e07d8c701e9f5aa5
           test "$(sha256sum "$BUILD_CONTEXT/SHA256SUMS" | awk '{print $1}')" = \
-            c509406b84629c9fd024ae1cfffaab6da991d7a20060d81a6a84cf753a97c0f8
+            cff6f5bae081d0b806668f67c1195b67768698897bc04aa336cf92046944ea37
           (cd "$BUILD_CONTEXT" && sha256sum --check --strict SHA256SUMS)
           for line in \
-            'base_image=vllm/vllm-openai@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1' \
-            'base_image_linux_amd64=sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484' \
-            'source_revision=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca'; do
+            'base_image=vllm/vllm-openai@sha256:904520f3fefc32414abcedf6ba8dadc9c5978db1bcdaf40f58d6b9036ef30a99' \
+            'base_image_linux_amd64=sha256:88175ddf4f59944ccbb24c6b60c1bc535a160be3c4f09a3b08702c5e301a599e' \
+            'source_revision=266e88c051ca46607fd9de20216bd58426f80052'; do
             grep -Fxq "$line" "$BUILD_CONTEXT/PROVENANCE"
           done
+          grep -Fq 'VLLM_VERSION = "0.1.dev24216+g266e88c05"' "$BUILD_CONTEXT/apply-patches.py"
+          grep -Fq 'FLASHINFER_VERSION = "0.7.3.dev20261102"' "$BUILD_CONTEXT/apply-patches.py"
           echo "IMAGE_REF=${REGISTRY}/${IMAGE_REPOSITORY}:${IMAGE_TAG}" >> "$GITHUB_ENV"
 
       # The build peaks at about 35 GB on /. Remove preinstalled toolchains this job never uses
@@ -112,14 +114,11 @@ jobs:
 
       - name: Build and push with SBOM
         if: inputs.resume_digest == ''
-        env:
-          SOURCE_REVISION: ${{ inputs.source_revision }}
         run: |
           set -euo pipefail
           docker buildx build \
             --pull \
             --platform linux/amd64 \
-            --build-arg "BUILD_SOURCE_REVISION=$SOURCE_REVISION" \
             --provenance=mode=max,version=v0.2 \
             --sbom=true \
             --metadata-file build-metadata.json \
@@ -159,18 +158,19 @@ jobs:
           echo "IMAGE_IMMUTABLE_REF=${REGISTRY}/${IMAGE_REPOSITORY}@${RESUME_DIGEST}" >> "$GITHUB_ENV"
 
       - name: Verify published manifest and labels
-        env:
-          SOURCE_REVISION: ${{ inputs.source_revision }}
         run: |
           set -euo pipefail
           docker buildx imagetools inspect "$IMAGE_IMMUTABLE_REF"
           docker buildx imagetools inspect \
             --format '{{json .Image}}' \
             "$IMAGE_IMMUTABLE_REF" > image-config.json
-          jq -e --arg source_revision "$SOURCE_REVISION" \
-            '.config.Labels["nearai.vllm.base"] == "vllm/vllm-openai:v0.34.0" and
-             .config.Labels["nearai.build.recipe"] == "docker/vllm-v0.34.0-pd-router-r10/Dockerfile" and
-             .config.Labels["nearai.build.source_revision"] == $source_revision' \
+          jq -e \
+            --arg patched_files "$(sha256sum "$BUILD_CONTEXT/PATCHED-FILES.sha256" | awk '{print $1}')" \
+            '.config.Labels["nearai.vllm.base"] == "vllm/vllm-openai:kimi-k31" and
+             .config.Labels["nearai.build.recipe"] == "docker/vllm-v0.1.0-kimi-k31-r1/Dockerfile" and
+             .config.Labels["nearai.vllm.patch_series"] == "01-22" and
+             .config.Labels["nearai.os.linux_libc_dev"] == "6.8.0-155.155" and
+             .config.Labels["nearai.vllm.patched_files_sha256"] == $patched_files' \
             image-config.json
 
       - name: Verify embedded BuildKit provenance
@@ -187,10 +187,10 @@ jobs:
              .metadata.buildFinishedOn != null and
              .metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.source == "https://github.com/nearai/cvm-compose-files" and
              .metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.revision == $source_revision and
-             .metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs["localdir:context"] == "docker/vllm-v0.34.0-pd-router-r10" and
-             .metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs["localdir:dockerfile"] == "docker/vllm-v0.34.0-pd-router-r10" and
+             .metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs["localdir:context"] == "docker/vllm-v0.1.0-kimi-k31-r1" and
+             .metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs["localdir:dockerfile"] == "docker/vllm-v0.1.0-kimi-k31-r1" and
              any(.materials[];
-               .digest.sha256 == "20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1" and
+               .digest.sha256 == "904520f3fefc32414abcedf6ba8dadc9c5978db1bcdaf40f58d6b9036ef30a99" and
                (.uri | contains("vllm/vllm-openai")))' \
             buildkit-provenance.json
 
@@ -200,11 +200,11 @@ jobs:
           TRIVY_PASSWORD: ${{ secrets.DOCKER_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/vllm-v0.34.0-pd-router-r10-trivy-cache"
+          mkdir -p "$RUNNER_TEMP/vllm-v0.1.0-kimi-k31-r1-trivy-cache"
           # Bridge and host network modes cannot reach the runner's DNS listener, so run the
           # scanner binary from the pinned image as the Actions user with the runner's resolver.
-          TRIVY_CONTAINER="vllm-v0.34.0-pd-router-r10-trivy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          TRIVY_BINARY="$RUNNER_TEMP/vllm-v0.34.0-pd-router-r10-trivy-cache/trivy"
+          TRIVY_CONTAINER="vllm-v0.1.0-kimi-k31-r1-trivy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          TRIVY_BINARY="$RUNNER_TEMP/vllm-v0.1.0-kimi-k31-r1-trivy-cache/trivy"
           trap 'docker rm -f "$TRIVY_CONTAINER" >/dev/null 2>&1 || true' EXIT
           docker create \
             --name "$TRIVY_CONTAINER" \
@@ -216,7 +216,7 @@ jobs:
           test "$(sha256sum "$TRIVY_BINARY" | awk '{print $1}')" = \
             379d59f24a4a828c55de5f0b91b6805cc35d13580180b658820e648611256166
           TRIVY_NO_PROGRESS=true "$TRIVY_BINARY" image \
-            --cache-dir "$RUNNER_TEMP/vllm-v0.34.0-pd-router-r10-trivy-cache" \
+            --cache-dir "$RUNNER_TEMP/vllm-v0.1.0-kimi-k31-r1-trivy-cache" \
             --scanners vuln \
             --timeout 20m \
             --skip-version-check \
@@ -245,7 +245,7 @@ jobs:
       - name: Retain pre-promotion scan evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: vllm-v0.34.0-pd-router-r10-image-evidence
+          name: vllm-v0.1.0-kimi-k31-r1-image-evidence
           path: |
             build-metadata.json
             buildkit-provenance.json
@@ -291,7 +291,7 @@ jobs:
           for attempt in $(seq 1 30); do
             if cosign verify \
               --certificate-identity \
-              'https://github.com/nearai/cvm-compose-files/.github/workflows/publish-vllm-v0.34.0-pd-router-r10.yaml@refs/heads/main' \
+              'https://github.com/nearai/cvm-compose-files/.github/workflows/publish-vllm-v0.1.0-kimi-k31-r1.yaml@refs/heads/main' \
               --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
               "$IMAGE_IMMUTABLE_REF" > "$verification_file"; then
               mv "$verification_file" cosign-verification.json
@@ -311,7 +311,7 @@ jobs:
       - name: Retain signature verification
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: vllm-v0.34.0-pd-router-r10-signature-verification
+          name: vllm-v0.1.0-kimi-k31-r1-signature-verification
           path: cosign-verification.json
           if-no-files-found: error
           retention-days: 30
@@ -319,12 +319,12 @@ jobs:
       - name: Publish summary
         run: |
           {
-            echo '## vLLM P/D sidecar router image'
+            echo '## Kimi-K3.1 Multi-LoRA confidential-compute vLLM image'
             echo
             echo "- tag: \`$IMAGE_REF\`"
             echo "- immutable: \`$IMAGE_IMMUTABLE_REF\`"
-            echo "- base: \`vllm/vllm-openai:v0.34.0\` (20fdb089)"
-            echo "- contents: single-file P/D sidecar router (router.py) with opt-in decode-direct, per-role balance caps and opt-in prompt id reuse, on the stock vLLM runtime"
+            echo "- base: \`vllm/vllm-openai:kimi-k31\` (904520f3)"
+            echo "- patches: 01-22 (docker/vllm-v0.1.0-kimi-k31-r1/patches): per-layer non-uniform routed expert counts, Multi-LoRA support on KimiLinearForCausalLM and KimiK3ForConditionalGeneration with fused-kernel fallbacks, attention-only MoE LoRA, confidential-compute environment switches, opt-in KDA bf16 prewarm and FlashInfer decode autotune preload, bounded request handling, and public-IP no-cookie media fetches"
             echo "- embedded BuildKit provenance: verified"
             echo "- Trivy fixed HIGH findings: $TRIVY_HIGH"
             echo "- Trivy fixed CRITICAL findings: $TRIVY_CRITICAL"
