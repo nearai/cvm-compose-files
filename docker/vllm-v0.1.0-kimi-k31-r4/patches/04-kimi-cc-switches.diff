@@ -1,0 +1,62 @@
+--- a/vllm/model_executor/layers/fused_allreduce_gemma_rms_norm.py
++++ b/vllm/model_executor/layers/fused_allreduce_gemma_rms_norm.py
+@@ -67,6 +67,8 @@
+ 
+ def _can_use_flashinfer(hidden_states: torch.Tensor, tp_size: int) -> tuple[bool, int]:
+     """Whether the flashinfer fused path applies; returns (ok, max_token_num)."""
++    if not __import__("vllm.envs", fromlist=["envs"]).VLLM_ALLREDUCE_USE_FLASHINFER:
++        return False, 0
+     if (
+         flashinfer_trtllm_fused_allreduce_norm is None
+         or get_fi_ar_workspace is None
+--- a/vllm/models/kimi_k3/nvidia/latent_moe_runner.py
++++ b/vllm/models/kimi_k3/nvidia/latent_moe_runner.py
+@@ -76,6 +76,7 @@
+         self.enable_k3_latent_moe_tail_fusion = (
+             current_platform.is_cuda()
+             and current_platform.is_device_capability_family(100)
++            and __import__('os').environ.get('VLLM_KIMI_K3_LATENT_MOE_TAIL_FUSION', '1') != '0'
+         )
+         # Overlap the shared-expert all-reduce with the tier-1 up-projection.
+         self._shared_ar_events = (torch.cuda.Event(), torch.cuda.Event())
+--- a/vllm/utils/platform_utils.py
++++ b/vllm/utils/platform_utils.py
+@@ -50,6 +50,8 @@
+ @cache
+ def is_uva_available() -> bool:
+     """Check if Unified Virtual Addressing (UVA) is available."""
++    if __import__('os').environ.get('VLLM_DISABLE_UVA', '0') == '1':
++        return False
+     # UVA requires pinned memory.
+     from vllm.platforms import current_platform
+ 
+--- a/vllm/v1/attention/ops/cp_common.py
++++ b/vllm/v1/attention/ops/cp_common.py
+@@ -63,6 +63,8 @@
+     use_direct: bool | None,
+     supported_dtypes: tuple[torch.dtype, ...] | None = None,
+ ) -> bool:
++    if __import__('os').environ.get('VLLM_DIRECT_CP', '1') == '0':
++        return False
+     if use_direct is not None:
+         return use_direct
+     return (
+--- a/vllm/v1/simple_kv_offload/cuda_mem_ops.py
++++ b/vllm/v1/simple_kv_offload/cuda_mem_ops.py
+@@ -30,7 +30,15 @@
+     """
+     err = torch.cuda.cudart().cudaHostRegister(tensor.data_ptr(), tensor.nbytes, 0)
+     if err.value != 0:
+-        raise RuntimeError(f"cudaHostRegister failed: {err}")
++        logger.warning("cudaHostRegister failed (%s); keeping the CPU tensor pageable", err)
++        import ctypes, os
++        try:
++            ctypes.CDLL("libcudart.so.13", mode=os.RTLD_NOLOAD).cudaGetLastError()
++        except OSError:
++            try:
++                torch.zeros(1, device="cuda")
++            except Exception:
++                pass
+ 
+ 
+ class _CUmemLocation(ctypes.Structure):

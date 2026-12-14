@@ -1,0 +1,143 @@
+diff --git a/vllm/model_executor/model_loader/weight_utils.py b/vllm/model_executor/model_loader/weight_utils.py
+index c31d059..471cbda 100644
+--- a/vllm/model_executor/model_loader/weight_utils.py
++++ b/vllm/model_executor/model_loader/weight_utils.py
+@@ -1345,7 +1345,9 @@ def fastsafetensors_weights_iterator(
+     queue_size = envs.VLLM_FASTSAFETENSORS_QUEUE_SIZE
+     tqdm_enabled = enable_tqdm(use_tqdm_on_load)
+ 
+-    def _make_loader(nogds: bool) -> "ParallelLoader":
++    def _make_loader(nogds: bool) -> "ParallelLoader":  # MOON_W40_FST_MAX_BATCH_BYTES
++        _mbb = int(os.environ.get("VLLM_FASTSAFETENSORS_MAX_BATCH_BYTES", "0"))
++        _extra = {"max_batch_bytes": _mbb, "accumulate_resident": False} if _mbb > 0 else {}
+         return ParallelLoader(
+             pg=pg,
+             hf_weights_files=hf_weights_files,
+@@ -1353,6 +1355,7 @@ def fastsafetensors_weights_iterator(
+             use_tqdm_on_load=tqdm_enabled,
+             device=str(device),
+             nogds=nogds,
++            **_extra,
+         )
+ 
+     # GDS can fail either at construction or lazily inside the producer
+@@ -1365,9 +1368,24 @@ def fastsafetensors_weights_iterator(
+     try:
+         try:
+             pl = _make_loader(nogds)
+-            for name, tensor in pl.iterate_weights():
++            _fadv_on = (os.environ.get("VLLM_FASTSAFETENSORS_DROP_PAGECACHE", "1") == "1" and hasattr(os, "posix_fadvise"))
++            _fadv_cnt = 0
++            _fadv_rank = pg.rank() if hasattr(pg, "rank") else 0
++            for name, tensor in pl.iterate_weights():  # MOON_W40_FST_FADVISE_DONTNEED
+                 yielded = True
+                 yield name, tensor
++                if _fadv_on and _fadv_rank == 0:
++                    _fadv_cnt += 1
++                    if _fadv_cnt % 2500 == 0:
++                        for _fp in hf_weights_files:
++                            try:
++                                _fd = os.open(_fp, os.O_RDONLY)
++                                try:
++                                    os.posix_fadvise(_fd, 0, 0, os.POSIX_FADV_DONTNEED)
++                                finally:
++                                    os.close(_fd)
++                            except OSError:
++                                pass
+         except RuntimeError as e:
+             if nogds or yielded or "gds" not in str(e):
+                 raise
+diff --git a/vllm/models/kimi_k3/common/dsa_cache.py b/vllm/models/kimi_k3/common/dsa_cache.py
+index a8e3b73..5a731fd 100644
+--- a/vllm/models/kimi_k3/common/dsa_cache.py
++++ b/vllm/models/kimi_k3/common/dsa_cache.py
+@@ -184,6 +184,10 @@ def packed_dsa_block_size(
+         dsa_config.index_head_dim, kimi_k3_indexer_uses_fp4(vllm_config)
+     )
+     row_bytes_per_token = num_dsa * (mla_bytes_per_token + index_bytes)
+-    return alignment * next_power_of_2(
++    _bs = alignment * next_power_of_2(  # MOON_W40_DEP8_PACKED_KV_CAP
+         cdiv(states_per_row * state_bytes, alignment * row_bytes_per_token)
+     )
++    _cap = int(__import__("os").environ.get("VLLM_KIMI_K3_MAX_PACKED_BLOCK_SIZE", "0"))
++    if _cap >= alignment and _bs > _cap:
++        _bs = (_cap // alignment) * alignment
++    return _bs
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/prepared.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/prepared.py
+index 727bb0a..cdf3c6c 100644
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/prepared.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/kda/prepared.py
+@@ -182,7 +182,7 @@ def core(specs, heads, gate_mode, has_bias, device, tokens, record, fused=False)
+         schedule = batch_table(_spec_ov if _spec_ov is not None else table.get(heads, ""))
+         schedule = schedule.get(requests, (0, 0, 0)) if gate_mode != 2 else (0,) * 3
+         if schedule[0] >= 2 and specs[9][1][-2:] != (128, 1):
+-            schedule = (1, *schedule[1:4])
++            schedule = (1, *schedule[1:])  # MOON_W40_KDA_SCHEDULE_EVICT
+         return KdaSplit(heads, requests, gate_mode, has_bias, schedule, tokens, record)
+     streamed = stream_layout(specs, tokens)
+     mode = gate_mode % 2
+@@ -206,7 +206,7 @@ def core(specs, heads, gate_mode, has_bias, device, tokens, record, fused=False)
+     schedule = batch_table(table.get(heads, ""))
+     schedule = schedule.get(requests, (0, 0, 0)) if gate_mode != 2 else (0,) * 3
+     if schedule[0] >= 2 and specs[9][1][-2:] != (128, 1):  # staging needs whole rows
+-        schedule = (1, *schedule[1:4])  # no evict hint without staging
++        schedule = (1, *schedule[1:])  # MOON_W40_KDA_SCHEDULE_EVICT  # no evict hint without staging
+     return KdaSplit(heads, requests, gate_mode, has_bias, schedule, tokens, record)
+ 
+ 
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/consumer.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/consumer.py
+index b7ea276..3c05689 100644
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/consumer.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/consumer.py
+@@ -415,7 +415,8 @@ class OprojConsumer:
+                 self.post(args, state, (mix, maximum, exponent_sum, qpart), rank, token)
+                 token = token + stride_c
+                 if token < batch:
+-                    cute.arch.cluster_arrive_relaxed()
++                    # MOON_W40_OPROJ_CLUSTER_RELEASE: release fence before next-iter mbarrier.init
++                    cute.arch.cluster_arrive()
+                     cute.arch.cluster_wait()
+             cute.arch.griddepcontrol_launch_dependents()
+             cute.arch.griddepcontrol_wait()
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/prepared.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/prepared.py
+index 7ebc6ee..0aa1566 100644
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/prepared.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/prepared.py
+@@ -93,7 +93,8 @@ def _max_resident_7cta_clusters(code, device_index: int) -> int:
+     (smem_b,) = _checked(_cuda.cuFuncGetAttribute(attr, fn))
+     (per_sm,) = _checked(_cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(fn, 128, smem_b))
+     sms = torch.cuda.get_device_properties(device_index).multi_processor_count
+-    return (sms // 7) * per_sm
++    # MOON_W40_OPROJ_GPC_CAP: 8-GPC sm_100a cannot span 7-CTA clusters across GPC boundaries
++    return (8 * ((sms // 8) // 7)) * per_sm
+ 
+ 
+ @cache
+diff --git a/vllm/v1/conf_compute_utils.py b/vllm/v1/conf_compute_utils.py
+index 97b8dac..82a2cec 100644
+--- a/vllm/v1/conf_compute_utils.py
++++ b/vllm/v1/conf_compute_utils.py
+@@ -187,6 +187,7 @@ def _d2h(src: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor | N
+     def run() -> None:
+         # Sleep until the producer is done, so the host-synchronous copy only
+         # pays for its own transfer (and doesn't hold driver locks meanwhile).
++        torch.cuda.set_device(src.device)  # MOON_W40_CC_D2H_SET_DEVICE: prevent ghost cuda:0 ctx OOM on DP1..7
+         _orig_cuda_event_synchronize(ready)
+         side = _d2h_stream(src.device.index)
+         # Entering the stream also switches this thread to its device.
+diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
+index 147e3b4..6f5f129 100644
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -994,7 +994,10 @@ class Worker(WorkerBase):
+         cuda_graph_memory_bytes = 0
+         if not self.model_config.enforce_eager:
+             with self._get_cudagraph_capture_context():
+-                cuda_graph_memory_bytes = self.model_runner.capture_model()
++                import gc as _w40_gc  # MOON_W40_PRE_CAPTURE_EMPTY_CACHE
++        _w40_gc.collect()
++        torch.cuda.empty_cache()
++        cuda_graph_memory_bytes = self.model_runner.capture_model()
+ 
+         # Compare actual vs estimated CUDA graph memory (if we did profiling)
+         if (
