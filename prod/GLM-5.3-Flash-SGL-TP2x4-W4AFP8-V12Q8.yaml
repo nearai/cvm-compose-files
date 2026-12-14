@@ -1443,10 +1443,21 @@ configs:
       done
   nginx_conf:
     content: |
+      map $$request_method $$method_label {
+        GET GET;
+        HEAD HEAD;
+        POST POST;
+        PUT PUT;
+        PATCH PATCH;
+        DELETE DELETE;
+        OPTIONS OPTIONS;
+        default other;
+      }
+
       log_format json_combined escape=json
         '{'  '"time":"$$time_iso8601"'
         ',"request_id":"$$request_id"'
-        ',"method":"$$request_method"'
+        ',"method":"$$method_label"'
         ',"status":$$status'
         ',"request_length":$$request_length'
         ',"bytes_sent":$$bytes_sent'
@@ -1454,7 +1465,8 @@ configs:
         ',"upstream_addr":"$$upstream_addr"'
         '}';
 
-      access_log /var/log/nginx/access.log json_combined;
+      access_log off;
+      error_log /dev/null;
 
       proxy_http_version 1.1;
       proxy_set_header Host $$host;
@@ -1477,6 +1489,7 @@ configs:
       # :8000 - GLM-5.3-Flash
       server {
         listen 8000;
+        access_log /var/log/nginx/access.log json_combined;
         location / {
           set $$proxy_glm53 http://proxy-glm53:8000;
           proxy_pass $$proxy_glm53;
@@ -1488,6 +1501,7 @@ configs:
 
       server {
         listen 443 ssl http2;
+        access_log /var/log/nginx/access.log json_combined;
         server_name glm-5-3-flash.completions.near.ai
                     glm-5-3-flash.completions-stg.near.ai
                     ~^glm-5-3-flash-i\d+\.completions(-stg)?\.near\.ai$$;

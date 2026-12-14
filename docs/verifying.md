@@ -120,6 +120,7 @@ workflow's existing signatures stay valid for the images it published.
 | `publish-vllm-v0.34.0-pd-router-r6.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r6.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.34.0-dsv41-r13.yaml` | `.github/workflows/publish-vllm-v0.34.0-dsv41-r13.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.34.0-dsv41-r14.yaml` | `.github/workflows/publish-vllm-v0.34.0-dsv41-r14.yaml@refs/heads/main` | `nearaidev/vllm` | active |
+| `publish-vllm-v0.34.0-dsv41-r16.yaml` | `.github/workflows/publish-vllm-v0.34.0-dsv41-r16.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.34.0-pd-router-r8.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r8.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.34.0-pd-router-r9.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r9.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.34.0-pd-router-r11.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r11.yaml@refs/heads/main` | `nearaidev/vllm` | active |
@@ -172,6 +173,7 @@ can no longer be followed.
 | `661dc76f5c0484f009596fce643a5d032412aec46275dfe88d98aefe11608db9` | `v0.34.0-pd-router-r6` | `vllm-v0.34.0-pd-router-r6` | `390f9b478a0b0640292821e8d59e3d02949dd492` | upstream vLLM |
 | `50d68ba008bc45ee43a76f8d066554c875f67e0a4d229d4b77d24da5e13f9d19` | `v0.34.0-dsv41-r13` | `vllm-v0.34.0-dsv41-r13` | `8360a07d1d03a12e851d12301e74747ee7464639` | upstream vLLM |
 | `b8854fb1c5a9743267b074a1b2375b0478d4e4234c86ffc0271dcaf621f70280` | `v0.34.0-dsv41-r14` | `vllm-v0.34.0-dsv41-r14` | `f75831e00c282573918e3e497c352accebfac63e` | upstream vLLM |
+| `02c3e567b3b2a66b430c1b442f1fce2be1fc18db0d2146663672092d2e9b17c8` | `v0.34.0-dsv41-r16` | `vllm-v0.34.0-dsv41-r16` | `023107289e41384882f3afba9160c16c6f20391b` | upstream vLLM |
 | `f8e5480cd41f1ef4806ef232dbf49c777e422d12eb1eacd57b27ee20c3e7e9e8` | `v0.34.0-pd-router-r8` | `vllm-v0.34.0-pd-router-r8` | `484ef073cff04bac01773ab20eb4641dd049b5b6` | upstream vLLM |
 | `278f4e3269d9e4004e6fd60c929d6caa5a14e603f5b4c9a92c2e7e64c19c4d0e` | `v0.34.0-pd-router-r9` | `vllm-v0.34.0-pd-router-r9` | `645448e52b7229383f28cb241646c5f76168888d` | upstream vLLM |
 | `8546fff84d0c8acfd3c3f1dbbc8167f68ea51178fd18e2bdb85087abe29d21ea` | `v0.34.0-pd-router-r11` | `vllm-v0.34.0-pd-router-r11` | `73d558808618aca75af3ade235b6b8dbd488b7a0` | upstream vLLM |
