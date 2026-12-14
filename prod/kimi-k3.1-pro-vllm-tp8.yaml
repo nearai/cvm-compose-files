@@ -1,5 +1,5 @@
 # nearai/kimi-k3.1-pro | vLLM | tp8 | dstack 0.6 on AMD SEV-SNP
-# Weights are a read-only dm-verity volume mounted at /run/kimi.
+# Weights are downloaded from Hugging Face at pinned revisions into huggingface_cache.
 x-logging-conf: &logging-conf
   driver: "json-file"
   options:
@@ -32,6 +32,27 @@ x-vllm-proxy-common: &vllm-proxy-common
   logging: *logging-conf
 
 services:
+  model-downloader:
+    image: ghcr.io/astral-sh/uv@sha256:4f5d923c9dcea037f57bda425dd209f3ec643da2f0b74227f68d09dab0b3bb36
+    container_name: model-downloader
+    restart: "no"
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        echo "Downloading nota-ai/Kimi-K3.1-Pro-Global-Pruned-30..."
+        uvx --from 'huggingface_hub[hf_xet]' hf download nota-ai/Kimi-K3.1-Pro-Global-Pruned-30 --revision 28cf33ff26f17041e46e58f894461ff8d0f47911
+        echo "Downloading Inferact/Kimi-K3.1-Pro-DSpark..."
+        uvx --from 'huggingface_hub[hf_xet]' hf download Inferact/Kimi-K3.1-Pro-DSpark --revision 50f5a10c9385fb9a225c534dda8f7a1f5ae87110
+        echo "Download complete."
+    volumes:
+      - huggingface_cache:/root/.cache/huggingface
+    environment:
+      - HF_TOKEN=${HUGGING_FACE_HUB_TOKEN}
+    logging: *logging-conf
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"model-downloader","service":"model-downloader","tags":["model:multi","deployment:kimi-k3.1-pro-vllm-tp8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r1"]}]'
+
   certbot-init:
     image: certbot/dns-cloudflare@sha256:742dbd2e61c8709b930712c38958386c3cb3928e09eeb1f1e490600c127e2edb
     container_name: certbot-init
@@ -187,6 +208,9 @@ services:
     <<: *nvidia
     image: docker.io/nearaidev/vllm@sha256:50b1d0987ebaa796a25cd64a4c016486d8ced29368ff750deb982a761d5e1bf8
     container_name: model-vllm-kimi-k3.1-pro-tp8
+    depends_on:
+      model-downloader:
+        condition: service_completed_successfully
     init: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -313,10 +337,10 @@ services:
       - VLLM_KIMI_K3_WIDE_HIDDEN_AR_1WAVE=1
       - VLLM_KIMI_K3_DSPARK_UNICAST_AR=1
     volumes:
-      - /run/kimi:/models:ro
-      - vllm_cache:/root/.cache
+      - huggingface_cache:/root/.cache/huggingface
+      - vllm_cache:/root/.cache/vllm
     command:
-      - /models/Kimi-K3.1-Pro-Global-Pruned-30
+      - /root/.cache/huggingface/hub/models--nota-ai--Kimi-K3.1-Pro-Global-Pruned-30/snapshots/28cf33ff26f17041e46e58f894461ff8d0f47911
       - --served-model-name
       - nearai/kimi-k3.1-pro
       - --host
@@ -358,10 +382,10 @@ services:
       - '{"temperature":1.0,"top_p":0.95}'
       - --no-enable-log-requests
       - --speculative-config
-      - '{"model":"/models/Kimi-K3.1-Pro-DSpark","num_speculative_tokens":4,"method":"dspark","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+      - '{"model":"/root/.cache/huggingface/hub/models--Inferact--Kimi-K3.1-Pro-DSpark/snapshots/50f5a10c9385fb9a225c534dda8f7a1f5ae87110","num_speculative_tokens":4,"method":"dspark","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
     labels:
       served_model: nearai/kimi-k3.1-pro
-      model_path: moonshotai/Kimi-K3.1-Pro
+      model_path: nota-ai/Kimi-K3.1-Pro-Global-Pruned-30
       deployment: kimi-k3.1-pro-vllm-tp8
       engine_image: nearaidev/vllm
       instance: ${INSTANCE_LABEL:-default}
@@ -974,6 +998,7 @@ configs:
       }
 
 volumes:
+  huggingface_cache:
   otelcol_app_storage:
   certs:
   vllm_cache:

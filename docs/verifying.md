@@ -214,7 +214,6 @@ file and the matched value. Counts per rule:
 |---|---|---|
 | `layout.ext`, `layout.size` | 1 each | the adapter weights file in `adapters/` |
 | `pins.digest` | 13 | image references pinned by tag, or defined inline |
-| `pins.hf-revision`, `pins.remote-code` | 1 each | weights read from a dm-verity volume, with no downloader |
 | `pins.raw-key` | 4 | images defined inline in a deployable |
 | `privacy.secret` | 12 | secret variables without a required-value check |
 | `public.domain` | 12 | domain names outside the public allowlist |
