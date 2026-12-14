@@ -1,11 +1,11 @@
-# vLLM v0.34.0 for DeepSeek-V4.1-Flash-1017 with a LoRA adapter and for GLM-5.3-Flash
+# vLLM v0.34.0 for DeepSeek-V4.1-Flash with a LoRA adapter and for GLM-5.3-Flash
 
 Stock `vllm/vllm-openai` v0.34.0, pinned by digest, with the DS4.1 LoRA and confidential-computing
 patches, a FlashInfer workspace check fix, quantized GLM-5.3-Flash MTP draft loading, opt-in GLM-5.3-Flash KDA changes, opt-in prefix-cache checkpoint and
 eviction changes for hybrid Mamba/KDA models, an opt-in pinned host pool for the CPU KV offload connector, bounded request handling, and pinned OpenSSL and
 glibc versions. Upstream numbers are vllm-project/vllm pull requests or commits and name where a patch comes from.
 
-dsv41-b200-r2 = dsv41-b200-r1 (`docker/vllm-v0.34.0-dsv41-b200-r1`) + patch 44; patches 01 to 43, the bundled autotune tables, and the OS pins are byte-identical to b200-r1's. dsv41-b200-r1 = r14 (`docker/vllm-v0.34.0-dsv41-r14`) + patches 36 to 43, bundled SM100 FlashInfer autotune tables, CUDA 13 include symlinks, and updated Ubuntu 24.04 OpenSSL/glibc pins; patches 01 to 35 are byte-identical to r14's. r14 = r13 (`docker/vllm-v0.34.0-dsv41-r13`) + patch 35; patches 01 to 34 and the OS pins are byte-identical to
+dsv41-b200-r2 = dsv41-b200-r1 (`docker/vllm-v0.34.0-dsv41-b200-r1`) + patches 44 to 48; patches 01 to 43, the bundled autotune tables, and the OS pins are byte-identical to b200-r1's. dsv41-b200-r1 = r14 (`docker/vllm-v0.34.0-dsv41-r14`) + patches 36 to 43, bundled SM100 FlashInfer autotune tables, CUDA 13 include symlinks, and updated Ubuntu 24.04 OpenSSL/glibc pins; patches 01 to 35 are byte-identical to r14's. r14 = r13 (`docker/vllm-v0.34.0-dsv41-r13`) + patch 35; patches 01 to 34 and the OS pins are byte-identical to
 r13's. r13 is r12 (`docker/vllm-v0.34.0-dsv41-r12`) plus patches 31 to 34. r12 is r10 (`docker/vllm-v0.34.0-dsv41-r10`) plus patches 28 to 30. r10 is r9 (`docker/vllm-v0.34.0-dsv41-r9`) plus patches 26 and 27. r9 is r8 (`docker/vllm-v0.34.0-dsv41-r8`) plus patch 25. r8 is r7 (`docker/vllm-v0.34.0-dsv41-r7`) plus patch 24; r7 is r6 (`docker/vllm-v0.34.0-dsv41-r6`) plus patch 23. r6 is r5 (`docker/vllm-v0.34.0-dsv41-r5`) plus patch 22. r5 is r4 (`docker/vllm-v0.34.0-dsv41-r4`) with linux-libc-dev raised from 6.8.0-149.149
 to 6.8.0-151.151. r4 is r3 (`docker/vllm-v0.34.0-dsv41-r3`) plus patches 20 and 21.
 The series is carried forward from the v0.33.0 build (`docker/vllm-v0.33.0-dsv41-r3`). Two of
@@ -59,6 +59,10 @@ the series gap-free, and patches 16 to 22 are new. The "v0.33 no." column gives 
 | 42-incremental-tokenize | (new) | with `VLLM_INCREMENTAL_TOKENIZE=1`, reuses cached prefix token IDs cut at special-token boundaries across multi-turn prompts for both `truncation_side="left"` and `"right"` (`VLLM_INCREMENTAL_TOKENIZE_MIN_CHARS`, `VLLM_INCREMENTAL_TOKENIZE_SHADOW_RATE`); new module `vllm/renderers/incremental_tokenize.py`; off by default | new | NEAR |
 | 43-flashinfer-autotune-preload | (new) | with `VLLM_NEAR_FI_PRELOAD_DIR`, seeds FlashInfer autotune cache JSONs from a local directory (with fallback to `autotune_configs_dp0_rank0.json`); bundled SM100 tables at `/usr/share/nearai/vllm-v0.34.0-dsv41-b200-r2/fi-autotune/{16k,64k}`; off by default | new | NEAR |
 | 44-engram-async-prefill | (new) | with `VLLM_NEAR_ENGRAM_ASYNC_INFWD=1`, overlaps CPU/OpenMP Engram row gathers and side-stream H2D/Triton dequantization with model layers for uncaptured eager steps with at least `VLLM_NEAR_ENGRAM_ASYNC_MIN_NT` tokens (default `2049`); new module `vllm_near_async_engram.py`; off by default | new | NEAR |
+| 45-engram-v5-priv-staging-and-prestage-opt | (new) | adds private cacheable host staging, 4-cacheline prefetch, multi-thread unique-row dedup, OCP MX E8M0 qNaN handling, and DRF stream synchronization to the async and fast Engram paths, plus opt-in real-token prestage slicing (`VLLM_NEAR_PRESTAGE_OPT=1`) and an HBM-Engram guard in `model_state.py`; feature switches off by default | new | NEAR |
+| 46-mega-attn-megamoe-wob-and-r1-lora | (new) | adds opt-in SM100 `DeepseekV4MegaAttnAttention` (`DS41F_MEGA_ATTN_WOB_LORA=1`) and `flashinfer_moe_ep_mega_deep_gemm` (`DS41F_MEGAMOE_WOB_LORA=1`) unlocks when LoRA targets only non-attention/non-MoE `wo_b` modules (fail-closed otherwise), plus opt-in meta-safe rank-1 LoRA epilogue fusion (`DS41F_R1_LORA_FUSE=1`, new module `vllm_near_dsv41_r1_lora.py`); off by default | new | NEAR |
+| 47-b200-fastlaunch | (new) | with `VLLM_LAB_FAST_LAUNCH=1`, precomputes parameter-binding plans in `kernel_launcher` and memoizes compiled `MHCPreNormKernel` executors; new module `vllm/model_executor/warmup/jit_warmup_fastlaunch.py`; off by default | new | NEAR |
+| 48-dspark-l0-broadcast-mega-mhc-markov-safe | (new) | clamps token indices to `[0, VOCAB)` in `FusedMarkovSampler` before `transition_probs` indexing (always on), plus opt-in DSpark layer-0 broadcast pre-sum (`DS41F_DSPARK_L0_BROADCAST=1`) and single-kernel DeepGEMM `mega_mhc` aux hidden-state fusion (`DS41F_MEGA_MHC_AUX=1`) | new | NEAR |
 | (none) | 17 | keeps the EP fault flag referenced until the copy stream has read it | upstream-obsolete: v0.34.0 holds the flag itself | upstream fbcadab2 |
 
 Defaults this image sets, which differ from stock v0.34.0: 08 takes cached-token counts from the
@@ -254,9 +258,9 @@ checkpoint state) run with a patched vLLM v0.34.0 source tree and vLLM's `tests/
 and `VLLM_TARGET_DEVICE=cpu`; `test_host_alloc_pool.py` runs standalone against the patched worker with the CUDA
 runtime stubbed. None is copied into the image.
 
-## Patches 36 to 44: B200 4P+4D P/D and confidential-compute switches
+## Patches 36 to 48: B200 4P+4D P/D and confidential-compute switches
 
-All switches added by patches 36 to 44 are opt-in and preserve r14 behavior when unset.
+All feature switches added by patches 36 to 48 are opt-in and preserve r14 behavior when unset (the `FusedMarkovSampler` index bounds clamp in patch 48 is always active when `dspark_fused_markov` is enabled).
 
 | variable | default | meaning |
 |---|---|---|
@@ -270,7 +274,14 @@ All switches added by patches 36 to 44 are opt-in and preserve r14 behavior when
 | `VLLM_NEAR_LOCAL_GPU_ID` | unset | physical GPU index override for `ParallelConfig.get_local_gpu_index` when all GPUs stay visible in `CUDA_VISIBLE_DEVICES` for NVLink `cuda_ipc` P/D |
 | `VLLM_INCREMENTAL_TOKENIZE` | `0` | `1` enables special-token-cut incremental prompt tokenization for both left and right `truncation_side` (`VLLM_INCREMENTAL_TOKENIZE_MIN_CHARS`, `VLLM_INCREMENTAL_TOKENIZE_SHADOW_RATE`) |
 | `VLLM_NEAR_FI_PRELOAD_DIR` | unset | directory holding FlashInfer autotune JSONs to seed before warmup; bundled SM100 tables live under `/usr/share/nearai/vllm-v0.34.0-dsv41-b200-r2/fi-autotune/16k` (decode/general) and `/usr/share/nearai/vllm-v0.34.0-dsv41-b200-r2/fi-autotune/64k` (high-batch prefill) |
-| `VLLM_NEAR_ENGRAM_ASYNC_INFWD` | `0` | `1` enables background-thread CPU/OpenMP gather and side-stream H2D/Triton dequantization for uncaptured in-forward Engram steps above `VLLM_NEAR_ENGRAM_ASYNC_MIN_NT` (default `2049`, `VLLM_NEAR_ENGRAM_ASYNC_OMP_THREADS` controls threads, `VLLM_NEAR_ENGRAM_ASYNC_STATS=1` enables periodic wait summaries) |
+| `VLLM_NEAR_ENGRAM_ASYNC_INFWD` | `0` | `1` enables background-thread CPU/OpenMP gather and side-stream H2D/Triton dequantization for uncaptured in-forward Engram steps above `VLLM_NEAR_ENGRAM_ASYNC_MIN_NT` (default `2049`, `VLLM_NEAR_ENGRAM_ASYNC_OMP_THREADS` controls threads, `VLLM_NEAR_ENGRAM_PF_DIST` sets prefetch distance, `VLLM_NEAR_ENGRAM_ASYNC_STATS=1` enables periodic wait summaries) |
+| `VLLM_NEAR_PRESTAGE_OPT` | `0` | `1` slices host Engram prestage hashes to real tokens in private cacheable RAM and skips redundant in-graph hash computation when CPU prestage is active |
+| `DS41F_MEGA_ATTN_WOB_LORA` | `0` | `1` enables SM100 `DeepseekV4MegaAttnAttention` when LoRA targets only `wo_b` (fail-closed if any other attention child carries a LoRA wrapper) |
+| `DS41F_MEGAMOE_WOB_LORA` | `0` | `1` permits FlashInfer MegaMoE backends when `target_modules` excludes MoE layers (e.g. `wo_b` only) |
+| `DS41F_R1_LORA_FUSE` | `0` | `1` enables meta-safe rank-1 LoRA epilogue fusion on `wo_b` (`--max-lora-rank 1`, `DS41F_R1_LORA_VERIFY_FIRST=1` checks Step-1 parity) |
+| `VLLM_LAB_FAST_LAUNCH` | `0` | `1` activates precomputed `kernel_launcher` dispatch plans and memoized `MHCPreNormKernel` warmup executors |
+| `DS41F_DSPARK_L0_BROADCAST` | `0` | `1` passes 2D inputs to DSpark layer 0 and pre-sums `hc_attn_fn` across `hc_mult` copies |
+| `DS41F_MEGA_MHC_AUX` | `0` | `1` allows single-kernel DeepGEMM `mega_mhc` on DSpark auxiliary hidden-state layers |
 
 OS: openssl/libssl3t64 3.0.13-0ubuntu3.18, libc6/libc-bin/libc6-dev/libc-dev-bin 2.39-0ubuntu8.13
 and linux-libc-dev 6.8.0-155.155, pinned by exact version; the `nearai.os.packages` label lists

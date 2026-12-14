@@ -90,15 +90,27 @@ def _fake_hashes(nt: int):
 
 
 def _fake_engrams(dim0=128, blk0=32, dim1=128, blk1=32):
-    e0 = types.SimpleNamespace(embed_tokens=types.SimpleNamespace(dim=dim0, block_size=blk0))
-    e1 = types.SimpleNamespace(embed_tokens=types.SimpleNamespace(dim=dim1, block_size=blk1))
+    bf16 = getattr(sys.modules.get("torch"), "bfloat16", "bfloat16")
+    e0 = types.SimpleNamespace(
+        embed_tokens=types.SimpleNamespace(
+            dim=dim0, block_size=blk0, head_start=0, part_n_hash_cols=8, n_hash_cols=8
+        ),
+        staged_rows=types.SimpleNamespace(shape=(4096, 8, dim0), dtype=bf16, is_contiguous=lambda: True),
+    )
+    e1 = types.SimpleNamespace(
+        embed_tokens=types.SimpleNamespace(
+            dim=dim1, block_size=blk1, head_start=0, part_n_hash_cols=8, n_hash_cols=8
+        ),
+        staged_rows=types.SimpleNamespace(shape=(4096, 8, dim1), dtype=bf16, is_contiguous=lambda: True),
+    )
     return [e0, e1]
 
 
 def test_default_infwd_off():
     mod, _ = _load_module()
     env = {k: v for k, v in os.environ.items() if not k.startswith("VLLM_NEAR_ENGRAM_ASYNC")}
-    with mock.patch.dict(os.environ, env, clear=True):
+    with mock.patch.dict(os.environ, env, clear=True), \
+         mock.patch.object(mod.torch.cuda, "is_current_stream_capturing", return_value=False):
         assert mod.async_stage_infwd(_fake_hashes(4096), _fake_engrams(), "cuda:0") is False
 
 
@@ -107,6 +119,7 @@ def test_default_min_nt_above_2048():
     env = {k: v for k, v in os.environ.items() if not k.startswith("VLLM_NEAR_ENGRAM_ASYNC")}
     env["VLLM_NEAR_ENGRAM_ASYNC_INFWD"] = "1"
     with mock.patch.dict(os.environ, env, clear=True), \
+         mock.patch.object(mod.torch.cuda, "is_current_stream_capturing", return_value=False), \
          mock.patch.object(bcg_cls, "is_active", return_value=False):
         assert mod.async_stage_infwd(_fake_hashes(2048), _fake_engrams(), "cuda:0") is False
 
