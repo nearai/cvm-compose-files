@@ -1,0 +1,185 @@
+diff --git a/vllm/v1/core/sched/admission_p26.py b/vllm/v1/core/sched/admission_p26.py
+--- a/vllm/v1/core/sched/admission_p26.py
++++ b/vllm/v1/core/sched/admission_p26.py
+@@ -4,8 +4,8 @@
+ 
+ Called from ``EngineCoreProc._handle_client_request`` (ADD), after the paused
+ check and before ``add_request``. It measures work in UNCACHED prompt tokens
+-(the prefix-cache hit is subtracted with a side-effect-free probe), per engine
+-rank, and needs no collective.
++(GPU and host-tier prefix-cache hits are subtracted with side-effect-free
++probes), per engine rank, and needs no collective.
+ 
+ Classes (by uncached tokens of the new request, ``VLLM_ADMIT_LONG_CUTOFF_TOKENS``):
+   short: reject when other shorts are queued and
+@@ -17,8 +17,8 @@
+          VLLM_ADMIT_LONG_YIELD_SHORT_TOKENS (0 = off). Cold large prefills are
+          shed first; shorts keep being accepted up to their own hard limit.
+ 
+-Class is ALWAYS by uncached tokens (prompt minus prefix-cache hit), never by
+-full prompt length: a warm 172k conversation with a small tail is short. This
++Class is ALWAYS by uncached tokens (prompt minus GPU and host-tier prefix-cache
++hits), never by full prompt length: a warm 172k conversation with a small tail is short. This
+ holds for the new request, waiting requests (re-probed), and preempted ones.
+ 
+ All counts are recomputed from ``scheduler.requests`` on every ADD, so there
+@@ -31,6 +31,13 @@
+ completes, and re-derived after preemption. Abort/finish drop the request from
+ ``scheduler.requests``, so they leave the count. Standalone: no patch-25 state.
+ 
++Host tier: when the scheduler's connector is, or wraps, the simple CPU offload
++connector, the host prefix hit past the GPU hit is read from its cache
++coordinator with the same arguments the scheduler uses. The probe never pins,
++touches or records anything, and any error falls back to the GPU-only count.
++``backlog`` host-probes at most MAX_HOST_PROBES_PER_ADD not-started requests
++per ADD; the rest keep their stored estimate.
++
+ Role gate: runs only on a prefill engine (``resolve_role``: kv_role=kv_producer
+ or VLLM_ADMIT_ROLE=prefill). Per request, ``do_remote_prefill`` is never shed.
+ Units: every knob is per engine core = per prefill DP rank, not per P/D pair.
+@@ -55,6 +62,7 @@
+ REASONS = (REASON_SHORT, REASON_LONG, REASON_LONG_YIELD)
+ 
+ DEFAULT_LONG_CUTOFF_TOKENS = 65536
++MAX_HOST_PROBES_PER_ADD = 64
+ 
+ 
+ def _env_int(name: str, default: int = 0) -> int:
+@@ -104,6 +112,24 @@
+     return max(0, req.num_prompt_tokens - req.num_computed_tokens)
+ 
+ 
++def _has_chunked_local_spec(spec) -> bool:
++    # Matched by class name so this module needs no import of the spec types.
++    return any(c.__name__ == "ChunkedLocalAttentionSpec" for c in type(spec).__mro__)
++
++
++def _find_host_manager(sched):
++    """The simple CPU offload scheduler manager behind ``sched.connector``, or None."""
++    conn = getattr(sched, "connector", None)
++    if conn is None:
++        return None
++    subs = getattr(conn, "sub_connectors", None)
++    for c in subs if subs is not None else (conn,):
++        mgr = getattr(c, "scheduler_manager", None)
++        if mgr is not None:
++            return mgr
++    return None
++
++
+ def resolve_role(scheduler) -> str:
+     """'prefill' or 'off'. Explicit: shedding runs only on a prefill engine.
+ 
+@@ -134,7 +160,64 @@
+         self.long_max_inflight = long_max_inflight
+         self.cutoff = cutoff
+         self.rejected: dict[str, int] = {r: 0 for r in REASONS}
++        self._host_mgr = None
++        self._host_mgr_resolved = False
++        self._host_warned = False
++
++    def _host_manager(self, sched):
++        if not self._host_mgr_resolved:
++            try:
++                self._host_mgr = _find_host_manager(sched)
++            except Exception as exc:
++                self._warn_host(exc)
++                self._host_mgr = None
++            self._host_mgr_resolved = True
++        return self._host_mgr
++
++    def _warn_host(self, exc: Exception) -> None:
++        if not self._host_warned:
++            self._host_warned = True
++            logger.warning(
++                "Patch 26 host-tier probe failed (%s); using GPU hits only",
++                type(exc).__name__,
++            )
++
++    @staticmethod
++    def _host_hit(mgr, req, local: int) -> int:
++        """Host-tier prefix tokens past ``local`` GPU tokens. Read-only."""
++        if req.skip_reading_external_kv:
++            return 0
++        for gid in mgr.prefix_cacheable_group_ids:
++            spec = mgr.cpu_kv_cache_config.kv_cache_groups[gid].kv_cache_spec
++            if _has_chunked_local_spec(spec) and local % spec.attention_chunk_size:
++                return 0
++        hashes = req.block_hashes[local // mgr.hash_block_size :]
++        max_hit = req.num_tokens - 1 - local
++        if not hashes or max_hit <= 0:
++            return 0
++        _, hit_len, _ = mgr.cpu_coordinator.find_longest_cache_hit(hashes, max_hit)
++        return max(0, hit_len)
+ 
++    def _uncached(self, sched, req) -> int:
++        """Prompt tokens not covered by the GPU or host-tier prefix cache.
++
++        A GPU probe error propagates; a host probe error gives the GPU-only value.
++        """
++        gpu = sched.kv_cache_manager.get_num_cached_tokens(req)
++        uncached = max(0, req.num_prompt_tokens - gpu)
++        mgr = self._host_manager(sched)
++        if mgr is None:
++            return uncached
++        try:
++            local = gpu - gpu % mgr.block_size
++            ext = self._host_hit(mgr, req, local)
++        except Exception as exc:
++            self._warn_host(exc)
++            return uncached
++        if ext > 0:
++            return max(0, req.num_prompt_tokens - local - ext)
++        return uncached
++
+     @classmethod
+     def from_env(cls, scheduler=None) -> "AdmissionP26":
+         ctl = cls(
+@@ -192,18 +275,23 @@
+         prefill on this rank.
+         """
+         short_q = longs = 0
++        budget = (
++            MAX_HOST_PROBES_PER_ADD if self._host_manager(sched) is not None else None
++        )
+         for r in sched.requests.values():
+             if r.is_finished() or _is_decode_side(r):
+                 continue
+             if _not_started(r):
+                 # Cache may have grown (or shrunk) since admission: re-probe at
+                 # the decision point and re-class (nothing computed yet).
+-                try:
+-                    hit = sched.kv_cache_manager.get_num_cached_tokens(r)
+-                    r.p26_uncached = max(0, r.num_prompt_tokens - hit)
+-                    r.p26_long = r.p26_uncached > self.cutoff
+-                except Exception:
+-                    pass  # keep the admission-time estimate
++                if budget is None or budget > 0:
++                    if budget is not None:
++                        budget -= 1
++                    try:
++                        r.p26_uncached = self._uncached(sched, r)
++                        r.p26_long = r.p26_uncached > self.cutoff
++                    except Exception:
++                        pass  # keep the admission-time estimate
+             rem = _remaining_uncached(r)
+             if rem <= 0:
+                 # Prefill done: clear the long mark (a later preemption re-derives it).
+@@ -224,11 +312,13 @@
+         if not self.enabled or self._exempt(sched, req):
+             return None
+         try:
+-            hit = sched.kv_cache_manager.get_num_cached_tokens(req)
+-        except Exception:
+-            logger.exception("Patch 26 cache probe failed; admitting request")
++            own = self._uncached(sched, req)
++        except Exception as exc:
++            logger.warning(
++                "Patch 26 cache probe failed (%s); admitting request",
++                type(exc).__name__,
++            )
+             return None
+-        own = max(0, req.num_prompt_tokens - hit)
+         is_long = own > self.cutoff
+         short_q, longs = self.backlog(sched)
+         reason = None
