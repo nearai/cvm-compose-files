@@ -1,0 +1,2236 @@
+diff --git a/vllm/models/kimi_k3/nvidia/kda.py b/vllm/models/kimi_k3/nvidia/kda.py
+index f51d378..a26233c 100644
+--- a/vllm/models/kimi_k3/nvidia/kda.py
++++ b/vllm/models/kimi_k3/nvidia/kda.py
+@@ -650,10 +650,14 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
+             4 * self.local_projection_size + self.head_dim + self.local_num_heads
+         )
+         in_proj_prefix = f"{prefix}.in_proj_qkvgfab"
++        # MOON_W34_KDA_ALIGN128: align in_proj_qkvgfab to 128 for DeepGEMM E8M0
+         alignment = (
+             128
+-            if isinstance(self.quant_config, ModelOptMixedPrecisionConfig)
+-            and self.quant_config._resolve_quant_algo(in_proj_prefix) == "FP8_PB_WO"
++            if __import__("os").environ.get("VLLM_KIMI_K3_W34_LOADTIME_FP8", "0") == "1"
++            or (
++                isinstance(self.quant_config, ModelOptMixedPrecisionConfig)
++                and self.quant_config._resolve_quant_algo(in_proj_prefix) == "FP8_PB_WO"
++            )
+             else 16
+         )
+         self.in_proj_padding = -local_output_size % alignment
+@@ -943,6 +947,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
+             and projection_events is not None
+             and projection_aux_stream is not None
+             and torch.cuda.is_current_stream_capturing()
++            and self.in_proj_qkvgfab.weight.dtype == torch.bfloat16  # MOON_W34_KDA_OVERLAP_BF16_GUARD
+             # KIMI_LORA_KDA_OVERLAP_v1
+             and not isinstance(self.in_proj_qkvgfab, BaseLayerWithLoRA)
+             and not isinstance(self.f_b_proj, BaseLayerWithLoRA)
+diff --git a/vllm/models/kimi_k3/nvidia/model.py b/vllm/models/kimi_k3/nvidia/model.py
+index 9ddc4ca..c9ca44a 100644
+--- a/vllm/models/kimi_k3/nvidia/model.py
++++ b/vllm/models/kimi_k3/nvidia/model.py
+@@ -1587,8 +1587,14 @@ class KimiLinearForCausalLM(
+         # The final norm is applied in compute_logits unless the specialized decode
+         # applies it in forward.
+         self.needs_norm_in_logits = True
++        # MOON_W34_CPU_STAGE_INIT_CALLSITE: stage large W34 BF16 linears to CPU before fastsafetensors
++        from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import w34_stage_weights_to_cpu
++        w34_stage_weights_to_cpu(self.model)
+ 
+     def process_weights_after_loading(self) -> None:
++        # MOON_W34_POST_LOAD_APPLY_V34: convert after fastsafetensors frees ~20 GiB nogds staging!
++        from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import w34_apply_to_model
++        w34_apply_to_model(self.model)
+         # The specialized decode packs the DSA projections its own way.
+         if self.specialized_decode_config is None:
+             for module in self.model.modules():
+@@ -1596,6 +1602,9 @@ class KimiLinearForCausalLM(
+                     module.pack_projections()
+ 
+     def build_specialized_decode(self) -> None:
++        # MOON_W34_BSD_SAFETY_APPLY: idempotent fallback if process_weights_after_loading was bypassed
++        from .specialized_decode.runtime.providers import w34_apply_to_model
++        w34_apply_to_model(self.model)
+         from .specialized_decode.runtime.decode import SpecializedDecode
+ 
+         self.specialized_decode = SpecializedDecode(
+@@ -2158,3 +2167,14 @@ class KimiK3ForConditionalGeneration(
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
+         loader = AutoWeightsLoader(self)
+         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
++
++# MOON_W34_PER_LAYER_CPU_STAGE_V39: stage each layer's W34 BF16 linears to CPU immediately after
++# KimiDecoderLayer.__init__ so TP2/DEP8 create_model never exceeds 177 GiB HBM before load_weights!
++if 'KimiDecoderLayer' in globals() and not getattr(KimiDecoderLayer.__init__, '_w34_per_layer_staged', False):
++    _w34_orig_dec_init = KimiDecoderLayer.__init__
++    def _w34_dec_init_stage(self, *args, **kwargs):
++        _w34_orig_dec_init(self, *args, **kwargs)
++        from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import w34_stage_weights_to_cpu
++        w34_stage_weights_to_cpu(self, quiet=True)
++    _w34_dec_init_stage._w34_per_layer_staged = True
++    KimiDecoderLayer.__init__ = _w34_dec_init_stage
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
+index 64e1b94..730ae3d 100644
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
+@@ -162,6 +162,49 @@ class SpecializedDecode:
+ 
+             self.hybrid = HybridStep(self, rounded)
+             return
++        # MOON_W34_WIDE_ONLY_SPECIALIZED: skip BF16 b<=64 CuTeDSL when W34 FP8 is active
++        if __import__('os').environ.get('VLLM_KIMI_K3_W34_LOADTIME_FP8', '0') == '1':
++            self.batches = ()
++            self.aux_layers = tuple(backbone.aux_hidden_state_layers)
++            self.attention = {}
++            self.feed_forward = {}
++            self.wide_moe = {}
++            self._wide_oproj_out = None
++            self.fused_before = {}
++            self.before = {}
++            self.final = None
++            self.embedding = None
++            class _NullPrefetch:
++                def fork(self, *a, **kw): pass
++            _pf = _NullPrefetch()
++            _cfg = self.backbone.config
++            _beta, _lbeta = _cfg.activation_situ_beta, _cfg.activation_situ_linear_beta
++            _packed = {d.layer_idx: pack_front(d.mlp, self.rank, self.tp) for d in layers if d.is_moe_layer}
++            self.packed = _packed
++            for _d in layers:
++                if attention_kind(_d.self_attn) == 'dsa':
++                    pack_dsa_projection(_d.self_attn)
++            _wide = wide_batches(self.wide)
++            _wstate = WideScratch(self.tp, self.device, _wide) if _wide else None
++            self._wide_hidden_ar = getattr(_wstate, 'hidden_ar', None)
++            self._cc_timer = _get_cc_timer(self.device, self.rank) if '_get_cc_timer' in globals() else None
++            if self._cc_timer is not None:
++                for _b in self.wide: self._cc_timer.buf_for(_b)
++            for _layer in layers:
++                _idx, _mod = _layer.layer_idx, _layer.mlp
++                if attention_kind(_layer.self_attn) == 'dsa' and self.wide:
++                    self.attention[_idx] = Attention(_layer, self, _pf, None, None, None)
++                    self.attention[_idx]._wide_hidden_ar = self._wide_hidden_ar
++                if _layer.is_moe_layer and _wstate is not None:
++                    _routed = _mod.experts.routed_experts
++                    _w13, _w2 = (_w.view(torch.uint8) for _w in (_routed.w13_weight, _routed.w2_weight))
++                    _exp = PersistentExperts(_w13, _routed.w13_weight_scale, _w2, _routed.w2_weight_scale, beta=_beta, linear_beta=_lbeta)
++                    _wmoe = WideMoE(_mod, _exp, _wstate, _beta, _lbeta, packed=_packed[_idx])
++                    _wmoe.up = _wmoe.up.contiguous().clone()
++                    self.wide_moe[_idx] = _wmoe
++            from .providers import w34_convert_routed_proj
++            w34_convert_routed_proj(layers)
++            return
+         self.build_providers()
+         self.embedding = PreparedEmbedding(backbone.embed_tokens, self.tp, self.rank)
+         self.before = {
+@@ -333,7 +376,7 @@ class SpecializedDecode:
+ 
+     def embed_input_ids(self, ids):
+         rows = ids.shape[0] if ids.ndim == 1 and ids.is_contiguous() else 0
+-        if self.dep or self.hybrid or not 1 <= rows <= PREPARED_MAX:
++        if self.dep or self.hybrid or not self.batches or not 1 <= rows <= PREPARED_MAX:
+             return self.backbone.embed_input_ids(ids)
+         table = self.backbone.embed_tokens.weight
+         return self.embedding.run(ids, table.new_empty((ids.shape[0], table.shape[1])))
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
+index d46cc4d..1161aae 100644
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
+@@ -148,11 +148,15 @@ def pack_dsa_projection(attention):
+     packed = getattr(attention, "packed_projection", None)
+     if packed is not None:
+         return packed
+-    linears = (
+-        attention.fused_qkv_a_proj,
+-        attention.g_proj,
+-        attention.dsa_indexer.wkv_index,
+-    )
++    # MOON_W34_PACK_DSA_GPROJ_GUARD: keep W4A8 g_proj separate from BF16 qkv_a + wkv_index
++    if attention.g_proj.weight.dtype != torch.bfloat16:
++        linears = (attention.fused_qkv_a_proj, attention.dsa_indexer.wkv_index)
++    else:
++        linears = (
++            attention.fused_qkv_a_proj,
++            attention.g_proj,
++            attention.dsa_indexer.wkv_index,
++        )
+     packed = torch.cat([linear.weight.data for linear in linears])
+     row = 0
+     for linear in linears:
+@@ -252,10 +256,15 @@ class Attention:
+         # KIMI_OPT_16_PROVIDERS_WIDE_OPROJ
+         _wo_max = int(__import__("os").environ.get("VLLM_KIMI_K3_WIDE_OPROJ_MAX_B", "0"))
+         _wo_batches = tuple(b for b in self.wide if 64 < b <= _wo_max) if _wo_max > 64 else ()
+-        self.output = PreparedOproj(
+-            decoder, mailbox, runtime.batches, kind != "kda", front, twoshot, _wo_batches
+-        )
+-        self.wide_oproj = set(self.output.wide_batches)
++        # MOON_W34_SKIP_PREPARED_OPROJ: skip BF16 PreparedOproj when runtime.batches is empty
++        if runtime.batches or _wo_batches:
++            self.output = PreparedOproj(
++                decoder, mailbox, runtime.batches, kind != "kda", front, twoshot, _wo_batches
++            )
++            self.wide_oproj = set(self.output.wide_batches)
++        else:
++            self.output = None
++            self.wide_oproj = set()
+         cap = max(batches)
+         projected = scratch(runtime, kind + ".projected", (cap, pitch))
+         # Shared by every layer kind: the widest kind's rows.
+@@ -481,6 +490,2020 @@ def dcp_box(runtime, heads, dsa=False, flashinfer=False, partials="default"):
+     return getattr(runtime, name)
+ 
+ 
++# ==============================================================================
++# MOON_W34_LOADTIME_FP8_HOOK: On-the-fly BF16 -> Blackwell DeepGEMM E8M0 FP8
++# ==============================================================================
++_W34_LOADTIME_FP8 = __import__("os").environ.get("VLLM_KIMI_K3_W34_LOADTIME_FP8", "0") == "1"
++_W34_ALLOWLIST_PATH = __import__("os").environ.get("VLLM_KIMI_K3_W34_ALLOWLIST", "")
++_W34_ALLOWLIST_CACHE = None
++
++_W34_SAFE_SUFFIXES = (
++    ".self_attn.in_proj_qkvgfab",
++    ".self_attn.o_proj",
++    ".shared_experts.gate_up_proj",
++    ".shared_experts.down_proj",
++    ".mlp.gate_up_proj",
++    ".mlp.down_proj",
++)
++
++
++def _w34_get_allowlist():
++    global _W34_ALLOWLIST_CACHE
++    if _W34_ALLOWLIST_CACHE is None and _W34_ALLOWLIST_PATH:
++        import json as _json
++        from pathlib import Path as _Path
++        p = _Path(_W34_ALLOWLIST_PATH)
++        if p.exists():
++            _W34_ALLOWLIST_CACHE = set(_json.loads(p.read_text()).get("allowlist", []))
++    return _W34_ALLOWLIST_CACHE
++
++
++def _w34_is_protected(name: str) -> bool:
++    low = name.lower()
++    protected = (
++        "embed_tokens", "lm_head", "mlp.gate.weight", "block_sparse_moe.gate.weight", "router",
++        "e_score_correction", "norm", "bias", "indexer",
++        "kv_a_proj", "q_a_proj", "q_b_proj", "kv_b_proj", ".experts.",
++        "routed_expert_down_proj", "routed_expert_up_proj", "f_b_proj",
++    )
++    return any(tok in low for tok in protected)
++
++
++def w34_maybe_quantize_linear_weight(name: str, weight):
++    """Pure-PyTorch block-128 E4M3 + UE8M0 quantization (used by unit tests & offline checks)."""
++    if not _W34_LOADTIME_FP8:
++        return None
++    if weight.ndim != 2 or weight.dtype != torch.bfloat16:
++        return None
++    out_dim, in_dim = weight.shape
++    if min(out_dim, in_dim) < 128 or (in_dim % 128) != 0 or _w34_is_protected(name):
++        return None
++    allow = _w34_get_allowlist()
++    if allow is not None and name not in allow:
++        return None
++    w_f32 = weight.detach().float().reshape(out_dim, in_dim // 128, 128)
++    has_nan = torch.isnan(w_f32).any(dim=-1)
++    amax = w_f32.abs().amax(dim=-1)
++    bits = amax.view(torch.int32)
++    e = (bits >> 23) & 0xFF
++    bump = ((bits & 0x7FFFFF) > 6291456).to(torch.int32)
++    raw = torch.clamp(e - 8 + bump, 0, 254)
++    exp_u8 = torch.where(
++        has_nan | (e == 255),
++        torch.full_like(e, 255),
++        torch.where(e == 0, torch.zeros_like(e), raw),
++    ).to(torch.uint8)
++    inv_scale = torch.ldexp(torch.ones_like(exp_u8, dtype=torch.float32), 127 - exp_u8.to(torch.int32))
++    inv_scale = torch.where(exp_u8 == 255, torch.full_like(inv_scale, float("nan")), inv_scale)
++    q_fp8 = torch.clamp(w_f32 * inv_scale.unsqueeze(-1), -448.0, 448.0).to(torch.float8_e4m3fn).reshape(out_dim, in_dim)
++    return q_fp8.contiguous(), exp_u8.contiguous()
++
++
++try:
++    import triton as _w34_triton
++    import triton.language as _w34_tl
++except Exception:
++    _w34_triton = None
++    _w34_tl = None
++
++if _w34_triton is not None:
++    @_w34_triton.jit
++    def _w34_fast_quant_fp8_ue8m0_kernel(
++        x_ptr,
++        q_ptr,
++        s_ptr,
++        M,
++        M_PAD,
++        stride_xm,
++        stride_qm,
++        stride_sm,
++        stride_sk,
++        NUM_K_GROUPS: _w34_tl.constexpr,
++        BLOCK_M: _w34_tl.constexpr,
++    ):
++        pid_m = _w34_tl.program_id(0)
++        pid_k4 = _w34_tl.program_id(1)
++        offs_m = pid_m * BLOCK_M + _w34_tl.arange(0, BLOCK_M)
++        load_mask = offs_m < M
++        store_mask = offs_m < M_PAD
++        offs_128 = _w34_tl.arange(0, 128)
++        packed = _w34_tl.zeros((BLOCK_M,), dtype=_w34_tl.int32)
++        base_g = pid_k4 * 4
++
++        for sub in _w34_tl.static_range(4):
++            g = base_g + sub
++            if g < NUM_K_GROUPS:
++                k_offs = g * 128 + offs_128
++                x = _w34_tl.load(
++                    x_ptr + offs_m[:, None] * stride_xm + k_offs[None, :],
++                    mask=load_mask[:, None],
++                    other=0.0,
++                ).to(_w34_tl.float32)
++                amax = _w34_tl.maximum(_w34_tl.max(_w34_tl.abs(x), axis=1), 1e-10)
++                raw = amax * (1.0 / 448.0)
++                bits = raw.to(_w34_tl.int32, bitcast=True)
++                has_mant = (bits & 0x7FFFFF) != 0
++                exp = _w34_tl.maximum(_w34_tl.minimum(((bits >> 23) & 0xFF) + has_mant.to(_w34_tl.int32), 253), 1)
++                inv_scale = ((254 - exp) << 23).to(_w34_tl.float32, bitcast=True)
++                q = _w34_tl.maximum(_w34_tl.minimum(x * inv_scale[:, None], 448.0), -448.0).to(_w34_tl.float8e4nv)
++                _w34_tl.store(
++                    q_ptr + offs_m[:, None] * stride_qm + k_offs[None, :],
++                    q,
++                    mask=store_mask[:, None],
++                )
++                packed = packed | ((exp & 0xFF) << (sub * 8))
++
++        _w34_tl.store(s_ptr + offs_m * stride_sm + pid_k4 * stride_sk, packed, mask=store_mask)
++
++    @_w34_triton.jit
++    def _w34f_fused_silu_cat_quant_fp8_ue8m0_kernel(
++        front_ptr,
++        routed_ptr,
++        q_ptr,
++        s_ptr,
++        M,
++        M_PAD,
++        stride_fm,
++        stride_rm,
++        stride_qm,
++        stride_sm,
++        stride_sk,
++        SHARED_HALF: _w34_tl.constexpr,
++        NUM_K_GROUPS: _w34_tl.constexpr,
++        BLOCK_M: _w34_tl.constexpr,
++        SITU_BETA: _w34_tl.constexpr = 0.0,
++        SITU_BETA_INV: _w34_tl.constexpr = 0.0,
++        SITU_LINEAR_BETA: _w34_tl.constexpr = 0.0,
++        SITU_LINEAR_BETA_INV: _w34_tl.constexpr = 0.0,
++    ):
++        pid_m = _w34_tl.program_id(0)
++        pid_k4 = _w34_tl.program_id(1)
++        offs_m = pid_m * BLOCK_M + _w34_tl.arange(0, BLOCK_M)
++        load_mask = offs_m < M
++        store_mask = offs_m < M_PAD
++        offs_128 = _w34_tl.arange(0, 128)
++        packed = _w34_tl.zeros((BLOCK_M,), dtype=_w34_tl.int32)
++        base_g = pid_k4 * 4
++        shared_groups: _w34_tl.constexpr = SHARED_HALF // 128
++
++        if pid_k4 < (shared_groups // 4):
++            for sub in _w34_tl.static_range(4):
++                g = base_g + sub
++                k_offs = g * 128 + offs_128
++                gate = _w34_tl.load(
++                    front_ptr + offs_m[:, None] * stride_fm + k_offs[None, :],
++                    mask=load_mask[:, None],
++                    other=0.0,
++                ).to(_w34_tl.float32)
++                up = _w34_tl.load(
++                    front_ptr + offs_m[:, None] * stride_fm + (k_offs + SHARED_HALF)[None, :],
++                    mask=load_mask[:, None],
++                    other=0.0,
++                ).to(_w34_tl.float32)
++                if SITU_BETA > 0.0:
++                    g_sat = SITU_BETA * (2.0 * _w34_tl.sigmoid(2.0 * gate * SITU_BETA_INV) - 1.0)
++                    u_sat = SITU_LINEAR_BETA * (2.0 * _w34_tl.sigmoid(2.0 * up * SITU_LINEAR_BETA_INV) - 1.0) if SITU_LINEAR_BETA > 0.0 else up
++                    x = (g_sat * _w34_tl.sigmoid(gate)) * u_sat
++                else:
++                    x = (gate * _w34_tl.sigmoid(gate)) * up
++                amax = _w34_tl.maximum(_w34_tl.max(_w34_tl.abs(x), axis=1), 1e-10)
++                raw = amax * (1.0 / 448.0)
++                bits = raw.to(_w34_tl.int32, bitcast=True)
++                has_mant = (bits & 0x7FFFFF) != 0
++                exp = _w34_tl.maximum(_w34_tl.minimum(((bits >> 23) & 0xFF) + has_mant.to(_w34_tl.int32), 253), 1)
++                inv_scale = ((254 - exp) << 23).to(_w34_tl.float32, bitcast=True)
++                q = _w34_tl.maximum(_w34_tl.minimum(x * inv_scale[:, None], 448.0), -448.0).to(_w34_tl.float8e4nv)
++                _w34_tl.store(q_ptr + offs_m[:, None] * stride_qm + k_offs[None, :], q, mask=store_mask[:, None])
++                packed = packed | ((exp & 0xFF) << (sub * 8))
++        else:
++            for sub in _w34_tl.static_range(4):
++                g = base_g + sub
++                if g < NUM_K_GROUPS:
++                    r_offs = (g - shared_groups) * 128 + offs_128
++                    k_offs = g * 128 + offs_128
++                    x = _w34_tl.load(
++                        routed_ptr + offs_m[:, None] * stride_rm + r_offs[None, :],
++                        mask=load_mask[:, None],
++                        other=0.0,
++                    ).to(_w34_tl.float32)
++                    amax = _w34_tl.maximum(_w34_tl.max(_w34_tl.abs(x), axis=1), 1e-10)
++                    raw = amax * (1.0 / 448.0)
++                    bits = raw.to(_w34_tl.int32, bitcast=True)
++                    has_mant = (bits & 0x7FFFFF) != 0
++                    exp = _w34_tl.maximum(_w34_tl.minimum(((bits >> 23) & 0xFF) + has_mant.to(_w34_tl.int32), 253), 1)
++                    inv_scale = ((254 - exp) << 23).to(_w34_tl.float32, bitcast=True)
++                    q = _w34_tl.maximum(_w34_tl.minimum(x * inv_scale[:, None], 448.0), -448.0).to(_w34_tl.float8e4nv)
++                    _w34_tl.store(q_ptr + offs_m[:, None] * stride_qm + k_offs[None, :], q, mask=store_mask[:, None])
++                    packed = packed | ((exp & 0xFF) << (sub * 8))
++
++        _w34_tl.store(s_ptr + offs_m * stride_sm + pid_k4 * stride_sk, packed, mask=store_mask)
++
++    @_w34_triton.jit
++    def _w34_fast_quant_mxfp8_g32_kernel(
++        x_ptr,
++        q_ptr,
++        s_ptr,
++        M,
++        M_PAD,
++        stride_xm,
++        stride_qm,
++        stride_sm,
++        stride_sk,
++        BLOCK_M: _w34_tl.constexpr,
++    ):
++        """_W34F_W4A8_V313_EPROUTED: Vectorized BF16 -> MXFP8 (1x32) + packed ue8m0 int32 TMA-aligned MN-major for dg.fp8_fp4_gemm_nt."""
++        pid_m = _w34_tl.program_id(0)
++        pid_k128 = _w34_tl.program_id(1)
++        offs_m = pid_m * BLOCK_M + _w34_tl.arange(0, BLOCK_M)
++        load_mask = offs_m < M
++        store_mask = offs_m < M_PAD
++        offs_32 = _w34_tl.arange(0, 32)
++        packed = _w34_tl.zeros((BLOCK_M,), dtype=_w34_tl.int32)
++        base_k = pid_k128 * 128
++
++        for sub in _w34_tl.static_range(4):
++            k_offs = base_k + sub * 32 + offs_32
++            x = _w34_tl.load(
++                x_ptr + offs_m[:, None] * stride_xm + k_offs[None, :],
++                mask=load_mask[:, None],
++                other=0.0,
++            ).to(_w34_tl.float32)
++            amax = _w34_tl.maximum(_w34_tl.max(_w34_tl.abs(x), axis=1), 1e-10)
++            raw = amax * (1.0 / 448.0)
++            bits = raw.to(_w34_tl.int32, bitcast=True)
++            has_mant = (bits & 0x7FFFFF) != 0
++            exp = _w34_tl.maximum(_w34_tl.minimum(((bits >> 23) & 0xFF) + has_mant.to(_w34_tl.int32), 253), 1)
++            inv_scale = ((254 - exp) << 23).to(_w34_tl.float32, bitcast=True)
++            q = _w34_tl.maximum(_w34_tl.minimum(x * inv_scale[:, None], 448.0), -448.0).to(_w34_tl.float8e4nv)
++            _w34_tl.store(q_ptr + offs_m[:, None] * stride_qm + k_offs[None, :], q, mask=store_mask[:, None])
++            packed = packed | ((exp & 0xFF) << (sub * 8))
++
++        _w34_tl.store(s_ptr + offs_m * stride_sm + pid_k128 * stride_sk, packed, mask=store_mask)
++
++    @_w34_triton.jit
++    def _w34f_fused_silu_cat_quant_mxfp8_g32_kernel(
++        front_ptr,
++        routed_ptr,
++        q_ptr,
++        s_ptr,
++        M,
++        M_PAD,
++        stride_fm,
++        stride_rm,
++        stride_qm,
++        stride_sm,
++        stride_sk,
++        SHARED_HALF: _w34_tl.constexpr,
++        BLOCK_M: _w34_tl.constexpr,
++        SITU_BETA: _w34_tl.constexpr = 0.0,
++        SITU_BETA_INV: _w34_tl.constexpr = 0.0,
++        SITU_LINEAR_BETA: _w34_tl.constexpr = 0.0,
++        SITU_LINEAR_BETA_INV: _w34_tl.constexpr = 0.0,
++    ):
++        """Fused 1-kernel W34F middle for W4A8: strided slice_sgu + SiTU/SiLU + cat_back + MXFP8(1x32) packed ue8m0."""
++        pid_m = _w34_tl.program_id(0)
++        pid_k128 = _w34_tl.program_id(1)
++        offs_m = pid_m * BLOCK_M + _w34_tl.arange(0, BLOCK_M)
++        load_mask = offs_m < M
++        store_mask = offs_m < M_PAD
++        offs_32 = _w34_tl.arange(0, 32)
++        packed = _w34_tl.zeros((BLOCK_M,), dtype=_w34_tl.int32)
++        base_k = pid_k128 * 128
++
++        if base_k < SHARED_HALF:
++            for sub in _w34_tl.static_range(4):
++                k_offs = base_k + sub * 32 + offs_32
++                gate = _w34_tl.load(
++                    front_ptr + offs_m[:, None] * stride_fm + k_offs[None, :],
++                    mask=load_mask[:, None],
++                    other=0.0,
++                ).to(_w34_tl.float32)
++                up = _w34_tl.load(
++                    front_ptr + offs_m[:, None] * stride_fm + (k_offs + SHARED_HALF)[None, :],
++                    mask=load_mask[:, None],
++                    other=0.0,
++                ).to(_w34_tl.float32)
++                if SITU_BETA > 0.0:
++                    g_sat = SITU_BETA * (2.0 * _w34_tl.sigmoid(2.0 * gate * SITU_BETA_INV) - 1.0)
++                    u_sat = SITU_LINEAR_BETA * (2.0 * _w34_tl.sigmoid(2.0 * up * SITU_LINEAR_BETA_INV) - 1.0) if SITU_LINEAR_BETA > 0.0 else up
++                    x = (g_sat * _w34_tl.sigmoid(gate)) * u_sat
++                else:
++                    x = (gate * _w34_tl.sigmoid(gate)) * up
++                amax = _w34_tl.maximum(_w34_tl.max(_w34_tl.abs(x), axis=1), 1e-10)
++                raw = amax * (1.0 / 448.0)
++                bits = raw.to(_w34_tl.int32, bitcast=True)
++                has_mant = (bits & 0x7FFFFF) != 0
++                exp = _w34_tl.maximum(_w34_tl.minimum(((bits >> 23) & 0xFF) + has_mant.to(_w34_tl.int32), 253), 1)
++                inv_scale = ((254 - exp) << 23).to(_w34_tl.float32, bitcast=True)
++                q = _w34_tl.maximum(_w34_tl.minimum(x * inv_scale[:, None], 448.0), -448.0).to(_w34_tl.float8e4nv)
++                _w34_tl.store(q_ptr + offs_m[:, None] * stride_qm + k_offs[None, :], q, mask=store_mask[:, None])
++                packed = packed | ((exp & 0xFF) << (sub * 8))
++        else:
++            r_base = base_k - SHARED_HALF
++            for sub in _w34_tl.static_range(4):
++                r_offs = r_base + sub * 32 + offs_32
++                k_offs = base_k + sub * 32 + offs_32
++                x = _w34_tl.load(
++                    routed_ptr + offs_m[:, None] * stride_rm + r_offs[None, :],
++                    mask=load_mask[:, None],
++                    other=0.0,
++                ).to(_w34_tl.float32)
++                amax = _w34_tl.maximum(_w34_tl.max(_w34_tl.abs(x), axis=1), 1e-10)
++                raw = amax * (1.0 / 448.0)
++                bits = raw.to(_w34_tl.int32, bitcast=True)
++                has_mant = (bits & 0x7FFFFF) != 0
++                exp = _w34_tl.maximum(_w34_tl.minimum(((bits >> 23) & 0xFF) + has_mant.to(_w34_tl.int32), 253), 1)
++                inv_scale = ((254 - exp) << 23).to(_w34_tl.float32, bitcast=True)
++                q = _w34_tl.maximum(_w34_tl.minimum(x * inv_scale[:, None], 448.0), -448.0).to(_w34_tl.float8e4nv)
++                _w34_tl.store(q_ptr + offs_m[:, None] * stride_qm + k_offs[None, :], q, mask=store_mask[:, None])
++                packed = packed | ((exp & 0xFF) << (sub * 8))
++
++        _w34_tl.store(s_ptr + offs_m * stride_sm + pid_k128 * stride_sk, packed, mask=store_mask)
++
++    @_w34_triton.jit
++    def _w34_fast_quant_mxfp4_g32_kernel(
++        x_ptr,
++        q_ptr,
++        s_ptr,
++        M,
++        M_PAD,
++        stride_xm,
++        stride_qm,
++        stride_sm,
++        stride_sk,
++        BLOCK_M: _w34_tl.constexpr,
++    ):
++        """Blackwell sm_100a g32 MXFP4 (E2M1x2 + packed UE8M0) activation quantizer for DeepGEMM W4A4."""
++        pid_m = _w34_tl.program_id(0)
++        pid_k128 = _w34_tl.program_id(1)
++        offs_m = pid_m * BLOCK_M + _w34_tl.arange(0, BLOCK_M)
++        valid_m = offs_m < M
++        store_mask = offs_m < M_PAD
++        offs_16 = _w34_tl.arange(0, 16)
++        base_k = pid_k128 * 128
++        packed = _w34_tl.zeros((BLOCK_M,), dtype=_w34_tl.int32)
++
++        for sub in _w34_tl.static_range(4):
++            k0 = base_k + sub * 32
++            x0 = _w34_tl.load(
++                x_ptr + offs_m[:, None] * stride_xm + (k0 + offs_16 * 2)[None, :],
++                mask=valid_m[:, None],
++                other=0.0,
++            ).to(_w34_tl.float32)
++            x1 = _w34_tl.load(
++                x_ptr + offs_m[:, None] * stride_xm + (k0 + offs_16 * 2 + 1)[None, :],
++                mask=valid_m[:, None],
++                other=0.0,
++            ).to(_w34_tl.float32)
++            amax = _w34_tl.maximum(_w34_tl.max(_w34_tl.abs(x0), axis=1), _w34_tl.max(_w34_tl.abs(x1), axis=1))
++            raw = _w34_tl.maximum(amax * (1.0 / 6.0), 1e-38).to(_w34_tl.float32)
++            bits = raw.to(_w34_tl.int32, bitcast=True)
++            exp = _w34_tl.maximum(_w34_tl.minimum(((bits + 0x007FFFFF) >> 23) & 0xFF, 253), 1)
++            # MOON_W47A_RCEIL_NOCLIP_V1: Exact RCEIL no-clip guard against FP32 (1/6) round-down (232 edge values!)
++            scale_f = (exp << 23).to(_w34_tl.float32, bitcast=True)
++            exp = _w34_tl.minimum(exp + (amax > (6.0 * scale_f)).to(_w34_tl.int32), 253)
++            inv_scale = ((254 - exp) << 23).to(_w34_tl.float32, bitcast=True)
++            y0 = x0 * inv_scale[:, None]
++            y1 = x1 * inv_scale[:, None]
++            b_u8 = _w34_tl.inline_asm_elementwise(
++                asm="{ .reg .b8 tmp; cvt.rn.satfinite.e2m1x2.f32 tmp, $2, $1; mov.b32 $0, {tmp, 0, 0, 0}; }",
++                constraints="=r,f,f",
++                args=[y0, y1],
++                dtype=_w34_tl.int32,
++                is_pure=True,
++                pack=1,
++            ).to(_w34_tl.uint8)
++            _w34_tl.store(
++                q_ptr + offs_m[:, None] * stride_qm + (k0 // 2 + offs_16)[None, :],
++                b_u8,
++                mask=store_mask[:, None],
++            )
++            packed = packed | ((exp & 0xFF) << (sub * 8))
++
++        _w34_tl.store(s_ptr + offs_m * stride_sm + pid_k128 * stride_sk, packed, mask=store_mask)
++
++    @_w34_triton.jit
++    def _w45f_split_silu_quant_mxfp8_g32_kernel(
++        front_ptr,
++        q_ptr,
++        s_ptr,
++        routed_ptr,
++        M,
++        M_PAD,
++        stride_fm,
++        stride_qm,
++        stride_sm,
++        stride_sk,
++        stride_rm,
++        SHARED_HALF: _w34_tl.constexpr,
++        BLOCK_M: _w34_tl.constexpr,
++        SITU_BETA: _w34_tl.constexpr = 0.0,
++        SITU_BETA_INV: _w34_tl.constexpr = 0.0,
++        SITU_LINEAR_BETA: _w34_tl.constexpr = 0.0,
++        SITU_LINEAR_BETA_INV: _w34_tl.constexpr = 0.0,
++    ):
++        """_W45F_SITU_EXACT_V4: 1-pass strided [shared_gate|shared_up|routed_x] -> (q_sd MXFP8 1x32, s_sd packed ue8m0, routed_x BF16).
++        Exact SiTU(beta, linear_beta) = (beta*tanh(g/beta)*sigmoid(g)) * (linear_beta*tanh(u/linear_beta)) (or SiLU if beta==0)!"""
++        pid_m = _w34_tl.program_id(0)
++        pid_k128 = _w34_tl.program_id(1)
++        offs_m = pid_m * BLOCK_M + _w34_tl.arange(0, BLOCK_M)
++        load_mask = offs_m < M
++        store_mask = offs_m < M_PAD
++        base_k = pid_k128 * 128
++
++        if base_k < SHARED_HALF:
++            offs_32 = _w34_tl.arange(0, 32)
++            packed = _w34_tl.zeros((BLOCK_M,), dtype=_w34_tl.int32)
++            for sub in _w34_tl.static_range(4):
++                k_offs = base_k + sub * 32 + offs_32
++                gate = _w34_tl.load(
++                    front_ptr + offs_m[:, None] * stride_fm + k_offs[None, :],
++                    mask=load_mask[:, None],
++                    other=0.0,
++                ).to(_w34_tl.float32)
++                up = _w34_tl.load(
++                    front_ptr + offs_m[:, None] * stride_fm + (k_offs + SHARED_HALF)[None, :],
++                    mask=load_mask[:, None],
++                    other=0.0,
++                ).to(_w34_tl.float32)
++                if SITU_BETA > 0.0:
++                    g_sat = SITU_BETA * (2.0 * _w34_tl.sigmoid(2.0 * gate * SITU_BETA_INV) - 1.0)
++                    u_sat = SITU_LINEAR_BETA * (2.0 * _w34_tl.sigmoid(2.0 * up * SITU_LINEAR_BETA_INV) - 1.0) if SITU_LINEAR_BETA > 0.0 else up
++                    x = (g_sat * _w34_tl.sigmoid(gate)) * u_sat
++                else:
++                    x = (gate * _w34_tl.sigmoid(gate)) * up
++                amax = _w34_tl.maximum(_w34_tl.max(_w34_tl.abs(x), axis=1), 1e-10)
++                raw = amax * (1.0 / 448.0)
++                bits = raw.to(_w34_tl.int32, bitcast=True)
++                has_mant = (bits & 0x7FFFFF) != 0
++                exp = _w34_tl.maximum(_w34_tl.minimum(((bits >> 23) & 0xFF) + has_mant.to(_w34_tl.int32), 253), 1)
++                inv_scale = ((254 - exp) << 23).to(_w34_tl.float32, bitcast=True)
++                q = _w34_tl.maximum(_w34_tl.minimum(x * inv_scale[:, None], 448.0), -448.0).to(_w34_tl.float8e4nv)
++                _w34_tl.store(q_ptr + offs_m[:, None] * stride_qm + k_offs[None, :], q, mask=store_mask[:, None])
++                packed = packed | ((exp & 0xFF) << (sub * 8))
++            _w34_tl.store(s_ptr + offs_m * stride_sm + pid_k128 * stride_sk, packed, mask=store_mask)
++        else:
++            r_base = base_k - SHARED_HALF
++            r_offs = r_base + _w34_tl.arange(0, 128)
++            x_r = _w34_tl.load(
++                front_ptr + offs_m[:, None] * stride_fm + (2 * SHARED_HALF + r_offs)[None, :],
++                mask=load_mask[:, None],
++                other=0.0,
++            )
++            _w34_tl.store(
++                routed_ptr + offs_m[:, None] * stride_rm + r_offs[None, :],
++                x_r,
++                mask=load_mask[:, None],
++            )
++    @_w34_triton.jit
++    def _w46_kda_onorm_quant_mxfp8_g32_kernel(
++        x_ptr,
++        g_ptr,
++        w_ptr,
++        q_ptr,
++        s_ptr,
++        M,
++        M_PAD,
++        eps,
++        stride_xm,
++        stride_gm,
++        stride_qm,
++        stride_sm,
++        stride_sk,
++        BLOCK_M: _w34_tl.constexpr,
++    ):
++        """_W46E_DSA_FP8_QB_WQI_V1 / _W46_NORM_QUANT_FUSED_V1 / _W46C_STATIC_COMPILE_SAFE_V2: 1-pass strided KDA o_norm(D=128, sigmoid) + MXFP8(1x32) quant + packed ue8m0 int32.
++        Eliminates 69x 50MB strided g2 contiguous copy + 69x FusedRMSNormGated + 69x k_q32!"""
++        pid_m = _w34_tl.program_id(0).to(_w34_tl.int64)
++        pid_h = _w34_tl.program_id(1).to(_w34_tl.int64)
++        offs_m = pid_m * BLOCK_M + _w34_tl.arange(0, BLOCK_M).to(_w34_tl.int64)
++        load_mask = offs_m < M
++        store_mask = offs_m < M_PAD
++        offs_128 = _w34_tl.arange(0, 128)
++        base_k = pid_h * 128
++        x = _w34_tl.load(
++            x_ptr + offs_m[:, None] * stride_xm + (base_k + offs_128)[None, :],
++            mask=load_mask[:, None],
++            other=0.0,
++        ).to(_w34_tl.float32)
++        g = _w34_tl.load(
++            g_ptr + offs_m[:, None] * stride_gm + (base_k + offs_128)[None, :],
++            mask=load_mask[:, None],
++            other=0.0,
++        ).to(_w34_tl.float32)
++        w = _w34_tl.load(w_ptr + offs_128).to(_w34_tl.float32)
++        rstd = _w34_tl.rsqrt(_w34_tl.sum(x * x, axis=1) * (1.0 / 128.0) + eps)
++        y = (x * rstd[:, None]) * w[None, :] * _w34_tl.sigmoid(g)
++        y4 = _w34_tl.reshape(y, (BLOCK_M, 4, 32))
++        amax = _w34_tl.maximum(_w34_tl.max(_w34_tl.abs(y4), axis=2), 1e-10)
++        raw = amax * (1.0 / 448.0)
++        bits = raw.to(_w34_tl.int32, bitcast=True)
++        has_mant = (bits & 0x7FFFFF) != 0
++        exp = _w34_tl.maximum(_w34_tl.minimum(((bits >> 23) & 0xFF) + has_mant.to(_w34_tl.int32), 253), 1)
++        inv_scale = ((254 - exp) << 23).to(_w34_tl.float32, bitcast=True)
++        q4 = _w34_tl.maximum(_w34_tl.minimum(y4 * inv_scale[:, :, None], 448.0), -448.0).to(_w34_tl.float8e4nv)
++        q = _w34_tl.reshape(q4, (BLOCK_M, 128))
++        _w34_tl.store(
++            q_ptr + offs_m[:, None] * stride_qm + (base_k + offs_128)[None, :],
++            q,
++            mask=store_mask[:, None],
++        )
++        shifts = _w34_tl.arange(0, 4)[None, :] * 8
++        packed = _w34_tl.sum((exp & 0xFF) << shifts, axis=1)
++        _w34_tl.store(s_ptr + offs_m * stride_sm + pid_h * stride_sk, packed, mask=store_mask)
++
++    @_w34_triton.jit
++    def _w46_rmsnorm_quant_mxfp8_g32_kernel(
++        x_ptr,
++        w_ptr,
++        q_ptr,
++        s_ptr,
++        M,
++        M_PAD,
++        eps,
++        stride_xm,
++        stride_qm,
++        stride_sm,
++        stride_sk,
++        K: _w34_tl.constexpr,
++        BLOCK_K: _w34_tl.constexpr,
++    ):
++        """W46D 1-pass RMSNorm(K=3584) + MXFP8(1x32) quant + packed ue8m0 int32 (1 CTA/token).
++        Eliminates 92x routed_expert_norm BF16 write/re-read + 92x k_q32 launches (-5.15 GB/step @ 4K!)."""
++        pid_m = _w34_tl.program_id(0).to(_w34_tl.int64)
++        if pid_m >= M_PAD:
++            return
++        offs_k = _w34_tl.arange(0, BLOCK_K)
++        k_mask = offs_k < K
++        if pid_m < M:
++            x = _w34_tl.load(x_ptr + pid_m * stride_xm + offs_k, mask=k_mask, other=0.0).to(_w34_tl.float32)
++            w = _w34_tl.load(w_ptr + offs_k, mask=k_mask, other=0.0).to(_w34_tl.float32)
++            rstd = _w34_tl.rsqrt(_w34_tl.sum(x * x, axis=0) * (1.0 / K) + eps)
++            y = _w34_tl.where(k_mask, (x * rstd) * w, 0.0)
++        else:
++            y = _w34_tl.zeros((BLOCK_K,), dtype=_w34_tl.float32)
++        y2d = _w34_tl.reshape(y, (BLOCK_K // 32, 32))
++        amax = _w34_tl.maximum(_w34_tl.max(_w34_tl.abs(y2d), axis=1), 1e-10)
++        raw = amax * (1.0 / 448.0)
++        bits = raw.to(_w34_tl.int32, bitcast=True)
++        has_mant = (bits & 0x7FFFFF) != 0
++        exp = _w34_tl.maximum(_w34_tl.minimum(((bits >> 23) & 0xFF) + has_mant.to(_w34_tl.int32), 253), 1)
++        inv_scale = ((254 - exp) << 23).to(_w34_tl.float32, bitcast=True)
++        q2d = _w34_tl.maximum(_w34_tl.minimum(y2d * inv_scale[:, None], 448.0), -448.0).to(_w34_tl.float8e4nv)
++        q1d = _w34_tl.reshape(q2d, (BLOCK_K,))
++        _w34_tl.store(q_ptr + pid_m * stride_qm + offs_k, q1d, mask=k_mask)
++        exp4 = _w34_tl.reshape(exp, (BLOCK_K // 128, 4))
++        shifts = _w34_tl.arange(0, 4)[None, :] * 8
++        packed = _w34_tl.sum((exp4 & 0xFF) << shifts, axis=1)
++        offs_s = _w34_tl.arange(0, BLOCK_K // 128)
++        _w34_tl.store(s_ptr + pid_m * stride_sm + offs_s * stride_sk, packed, mask=offs_s < (K // 128))
++else:
++    _w34_fast_quant_fp8_ue8m0_kernel = None
++    _w34f_fused_silu_cat_quant_fp8_ue8m0_kernel = None
++    _w34_fast_quant_mxfp8_g32_kernel = None
++    _w34f_fused_silu_cat_quant_mxfp8_g32_kernel = None
++    _w34_fast_quant_mxfp4_g32_kernel = None
++    _w45f_split_silu_quant_mxfp8_g32_kernel = None
++    _w46_kda_onorm_quant_mxfp8_g32_kernel = None
++    _w46_rmsnorm_quant_mxfp8_g32_kernel = None
++
++
++def _w34_get_triton_kernels():
++    """Return compiled sm_100a FastPacked-UE8M0 & Fused-W34F-Middle Triton kernels."""
++    return _w34_fast_quant_fp8_ue8m0_kernel, _w34f_fused_silu_cat_quant_fp8_ue8m0_kernel
++
++
++def _w34_get_w4a8_triton_kernels():
++    """Return compiled sm_100a g32 MXFP8 & Fused-W34F-Middle Triton kernels for DeepGEMM W4A8."""
++    return _w34_fast_quant_mxfp8_g32_kernel, _w34f_fused_silu_cat_quant_mxfp8_g32_kernel
++
++
++def _w34_get_w4a4_triton_kernel():
++    """Return compiled sm_100a g32 MXFP4 inline-PTX Triton kernel for DeepGEMM W4A4."""
++    return _w34_fast_quant_mxfp4_g32_kernel
++
++
++def _w45f_get_split_silu_quant_kernel():
++    """Return compiled sm_100a W45F 1-pass strided silu+MXFP8(1x32)+routed_x split kernel."""
++    return _w45f_split_silu_quant_mxfp8_g32_kernel
++
++
++def _w46_get_norm_quant_kernels():
++    """Return compiled sm_100a W46C (KDA o_norm+MXFP8) & W46D (RMSNorm+MXFP8) Triton kernels."""
++    return _w46_kda_onorm_quant_mxfp8_g32_kernel, _w46_rmsnorm_quant_mxfp8_g32_kernel
++
++
++_W34_EAGER_QUANT_SCRATCH: dict[tuple, list] = {}
++_W34_EAGER_QUANT_SCRATCH_ON = __import__("os").environ.get("VLLM_KIMI_K3_W34_EAGER_QUANT_SCRATCH", "1") == "1"
++_W34_W4A8_ALIGN16_ON = __import__("os").environ.get("VLLM_KIMI_K3_W34_W4A8_ALIGN16", "1") == "1"
++
++
++def _w34_extract_situ_params(act_fn) -> tuple[bool, float, float]:
++    """Fail-closed activation classifier for W45F/W34F fused kernels: supports SituAndMul and SiluAndMul."""
++    if act_fn is None:
++        return (False, 0.0, 0.0)
++    cname = type(act_fn).__name__
++    if cname == "SituAndMul":
++        beta = float(getattr(act_fn, "beta", 1.0))
++        lb_raw = getattr(act_fn, "linear_beta", None)
++        lb = float(lb_raw) if (lb_raw is not None and float(lb_raw) > 0.0) else 0.0
++        if beta <= 0.0:
++            return (False, 0.0, 0.0)
++        return (True, beta, lb)
++    if cname == "SiluAndMul":
++        return (True, 0.0, 0.0)
++    return (False, 0.0, 0.0)
++
++
++def _w34_eager_quant_scratch_enabled() -> bool:
++    return _W34_EAGER_QUANT_SCRATCH_ON
++
++
++def _w34_alloc_quant_pair(
++    m_pad: int, k: int, num_s_cols: int, device, *, slot_tag: str = "sync"
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Allocate (q_x [m_pad, k] fp8, x_s [m_pad, num_s_cols] int32 MN-major).
++    Reuses a per-(device, stream, slot_tag) flat arena on eager CUDA steps to eliminate
++    1,112 temp allocations/step and caching-allocator fragmentation."""
++    aligned_m = ((m_pad + 3) // 4) * 4
++    if (
++        device.type == "cuda"
++        and _W34_EAGER_QUANT_SCRATCH_ON
++        and (m_pad * k) <= (64 * 1024 * 1024)  # Cap 64 MiB: never pin 132-264 MiB for L0 K=33792 dense MLP!
++        and not torch.cuda.is_current_stream_capturing()
++    ):
++        # Always key by active CUDA stream so distinct streams (e.g. DBO/UBatch) never alias!
++        s_ptr = int(torch.cuda.current_stream(device).cuda_stream)
++        key = (device, s_ptr, slot_tag)
++        entry = _W34_EAGER_QUANT_SCRATCH.get(key)
++        need_q = m_pad * k
++        need_s = num_s_cols * aligned_m
++        if entry is None:
++            q_flat = torch.empty((need_q,), dtype=torch.uint8, device=device)
++            s_flat = torch.empty((need_s,), dtype=torch.int32, device=device)
++            entry = [q_flat, s_flat]
++            _W34_EAGER_QUANT_SCRATCH[key] = entry
++        else:
++            if entry[0].numel() < need_q:
++                entry[0] = torch.empty((need_q,), dtype=torch.uint8, device=device)
++            if entry[1].numel() < need_s:
++                entry[1] = torch.empty((need_s,), dtype=torch.int32, device=device)
++        q_x = entry[0][:need_q].view(torch.float8_e4m3fn).view(m_pad, k)
++        x_s = entry[1][:need_s].view(num_s_cols, aligned_m).t()[:m_pad]
++        return q_x, x_s
++    q_x = torch.empty((m_pad, k), dtype=torch.float8_e4m3fn, device=device)
++    x_s = torch.empty((num_s_cols, aligned_m), dtype=torch.int32, device=device).t()[:m_pad]
++    return q_x, x_s
++
++
++def _w34_alloc_packed_sfa(m_pad: int, k: int, device) -> torch.Tensor:
++    num_kg = k // 128
++    num_k4 = (num_kg + 3) // 4
++    aligned_m = ((m_pad + 3) // 4) * 4
++    return torch.empty((num_k4, aligned_m), dtype=torch.int32, device=device).t()[:m_pad]
++
++
++class _W34DeepGemmFp8LinearMethod:
++    """Blackwell sm_100a DeepGEMM E8M0 block-128 FP8 LinearMethod (100% CUDA-graph + Zero-Runtime-JIT + FastPacked-UE8M0)."""
++
++    supports_pre_processed_weights = True
++    _M_BUCKETS = (
++        1, 2, 4, 5, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 96, 112, 128, 144, 160,
++        256, 320, 480, 510, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096,
++        4352, 4608, 5120, 6144, 7168, 8192, 12288, 16384,
++    )
++    _M_BUCKET_SET = frozenset(_M_BUCKETS)
++
++    def __init__(self, use_e8m0: bool):
++        import bisect as _bisect
++        import os as _os
++        import vllm.envs as _envs
++        import vllm.third_party.deep_gemm as _dg
++        from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
++        from vllm.model_executor.layers.quantization.utils import fp8_utils as _fp8_utils
++        from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
++        # Ensure custom op `torch.ops.vllm.fp8_gemm_nt_op` is registered
++        import vllm.model_executor.kernels.linear.scaled_mm.deep_gemm
++
++        self._bisect_left = _bisect.bisect_left
++        self.use_e8m0 = bool(use_e8m0)
++        self.fast_packed = (
++            self.use_e8m0
++            and (_os.environ.get("VLLM_KIMI_K3_W34_FAST_PACKED_UE8M0", "1") == "1")
++            and hasattr(_fp8_utils, "per_token_group_quant_fp8_packed_for_deepgemm")
++            and hasattr(_dg, "fp8_gemm_nt")
++        )
++        self._per_token_packed = getattr(_fp8_utils, "per_token_group_quant_fp8_packed_for_deepgemm", None)
++        self._dg_fp8_gemm_nt = getattr(_dg, "fp8_gemm_nt", None)
++        self._pad_scratch: dict[tuple[object, int, object], torch.Tensor] = {}
++        self.quant_fp8 = QuantFP8(
++            static=False,
++            group_shape=GroupShape(1, 128),
++            use_ue8m0=self.use_e8m0,
++            tma_aligned_scales=_envs.VLLM_USE_DEEP_GEMM_TMA_ALIGNED_SCALES,
++            column_major_scales=True,
++        )
++
++    def create_weights(self, *args, **kwargs):
++        pass
++
++    def process_weights_after_loading(self, layer) -> None:
++        pass
++
++    def _get_padded_input(self, x_2d: torch.Tensor, m: int, m_pad: int) -> torch.Tensor:
++        # _W34_STREAM_SAFE_SCRATCH_V32: key by CUDA stream so aux_stream overlap (shared_experts || MegaMoE) is 100% DRF
++        k = int(x_2d.shape[1])
++        s_ptr = int(torch.cuda.current_stream(x_2d.device).cuda_stream) if x_2d.is_cuda else 0
++        key = (x_2d.device, s_ptr, k, x_2d.dtype)
++        buf = self._pad_scratch.get(key)
++        if buf is None or int(buf.shape[0]) < m_pad:
++            buf = torch.empty((m_pad, k), dtype=x_2d.dtype, device=x_2d.device)
++            self._pad_scratch[key] = buf
++        x_in = buf[:m_pad]
++        x_in[:m].copy_(x_2d)
++        x_in[m:m_pad].zero_()
++        return x_in
++
++    def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
++        if x.dtype not in (torch.bfloat16, torch.float16):
++            raise TypeError(
++                f"[wave34][fp8] expected BF16/FP16 activation input (prevents unscaled FP8 double-quant), got {x.dtype}"
++            )
++        orig_shape = x.shape
++        k = int(orig_shape[-1])
++        x_2d = x.reshape(-1, k)
++        m = int(x_2d.shape[0])
++        out_dtype = x.dtype
++        if m == 0:
++            return torch.empty((*orig_shape[:-1], layer.weight.shape[0]), dtype=out_dtype, device=x.device)
++        if m > 16384:
++            # Tile huge prefix-cached context chunks (e.g. 32K/64K) at 16384 so DeepGEMM never JITs unbucketed M!
++            out = torch.empty((m, layer.weight.shape[0]), dtype=out_dtype, device=x.device)
++            for _r0 in range(0, m, 16384):
++                _r1 = min(m, _r0 + 16384)
++                out[_r0:_r1] = self.apply(layer, x_2d[_r0:_r1], bias)
++            return out.reshape(*orig_shape[:-1], layer.weight.shape[0])
++        if not x_2d.is_contiguous():
++            x_2d = x_2d.contiguous()
++        m_pad = m
++        if m <= 16384 and m not in self._M_BUCKET_SET and not torch.cuda.is_current_stream_capturing():
++            m_pad = self._M_BUCKETS[self._bisect_left(self._M_BUCKETS, m)]
++        if self.fast_packed and x_2d.is_cuda:
++            if m == m_pad and m <= 128 and x_2d.dtype == torch.bfloat16:
++                q_x, x_s = self._per_token_packed(x_2d, group_size=128, use_ue8m0=True)
++            else:
++                k_quant, _ = _w34_get_triton_kernels()
++                num_kg = k // 128
++                num_k4 = (num_kg + 3) // 4
++                bm = 8 if m_pad <= 128 else 16
++                q_x, x_s = _w34_alloc_quant_pair(m_pad, k, num_k4, x_2d.device, slot_tag="sync")
++                k_quant[((m_pad + bm - 1) // bm, num_k4)](
++                    x_2d, q_x, x_s, m, m_pad,
++                    x_2d.stride(0), q_x.stride(0), x_s.stride(0), x_s.stride(1),
++                    NUM_K_GROUPS=num_kg, BLOCK_M=bm, num_warps=4,
++                )
++            out = torch.empty((m_pad, layer.weight.shape[0]), dtype=out_dtype, device=x.device)
++            self._dg_fp8_gemm_nt((q_x, x_s), (layer.weight, layer.w34_weight_scale), out, disable_ue8m0_cast=True)
++        else:
++            x_in = self._get_padded_input(x_2d, m, m_pad) if m_pad != m else x_2d
++            q_x, x_s = self.quant_fp8(x_in)
++            out = torch.empty((m_pad, layer.weight.shape[0]), dtype=out_dtype, device=x.device)
++            torch.ops.vllm.fp8_gemm_nt_op(q_x, x_s, layer.weight, layer.w34_weight_scale, out, self.use_e8m0)
++        if m_pad != m:
++            out = out[:m]
++        if bias is not None:
++            out.add_(bias)
++        return out.reshape(*orig_shape[:-1], layer.weight.shape[0])
++
++    def apply_fused_silu_cat(
++        self,
++        layer,
++        front: torch.Tensor,
++        routed_out: torch.Tensor,
++        shared_half: int,
++        situ_beta: float = 0.0,
++        situ_linear_beta: float = 0.0,
++    ) -> torch.Tensor:
++        """_W34F_FUSED_MIDDLE_V371: 1-kernel strided (slice_sgu + SiTU/SiLU + cat_back + packed ue8m0 QuantFP8) + direct DG."""
++        m = int(front.shape[0])
++        if m == 0:
++            return torch.empty((0, layer.weight.shape[0]), dtype=front.dtype, device=front.device)
++        if front.stride(1) != 1:
++            front = front.contiguous()
++        if routed_out.stride(1) != 1:
++            routed_out = routed_out.contiguous()
++        k = int(layer.weight.shape[1])
++        m_pad = m
++        if m <= 16384 and m not in self._M_BUCKET_SET and not torch.cuda.is_current_stream_capturing():
++            m_pad = self._M_BUCKETS[self._bisect_left(self._M_BUCKETS, m)]
++        _, k_fused = _w34_get_triton_kernels()
++        num_kg = k // 128
++        num_k4 = (num_kg + 3) // 4
++        bm = 8 if m_pad <= 128 else 16
++        q_x = torch.empty((m_pad, k), dtype=torch.float8_e4m3fn, device=front.device)
++        x_s = _w34_alloc_packed_sfa(m_pad, k, front.device)
++        _sb = float(situ_beta)
++        _slb = float(situ_linear_beta)
++        k_fused[((m_pad + bm - 1) // bm, num_k4)](
++            front, routed_out, q_x, x_s, m, m_pad,
++            front.stride(0), routed_out.stride(0), q_x.stride(0),
++            x_s.stride(0), x_s.stride(1),
++            SHARED_HALF=shared_half, NUM_K_GROUPS=num_kg, BLOCK_M=bm,
++            SITU_BETA=_sb, SITU_BETA_INV=(1.0 / _sb if _sb > 0.0 else 0.0),
++            SITU_LINEAR_BETA=_slb, SITU_LINEAR_BETA_INV=(1.0 / _slb if _slb > 0.0 else 0.0),
++            num_warps=4,
++        )
++        out = torch.empty((m_pad, layer.weight.shape[0]), dtype=front.dtype, device=front.device)
++        self._dg_fp8_gemm_nt((q_x, x_s), (layer.weight, layer.w34_weight_scale), out, disable_ue8m0_cast=True)
++        if m_pad != m:
++            out = out[:m]
++        return out
++
++
++class _W34DeepGemmW4A8LinearMethod:
++    """Blackwell sm_100a DeepGEMM MXFP8(1x32) x MXFP4(1x32) W4A8 LinearMethod (-50% weight VRAM, 1.6-2.0x decode!)."""
++
++    supports_pre_processed_weights = True
++    is_w4a8 = True
++    _M_BUCKETS = _W34DeepGemmFp8LinearMethod._M_BUCKETS
++    _M_BUCKET_SET = _W34DeepGemmFp8LinearMethod._M_BUCKET_SET
++
++    def __init__(self):
++        import bisect as _bisect
++        import vllm.third_party.deep_gemm as _dg
++        self._bisect_left = _bisect.bisect_left
++        self._dg_fp8_fp4_gemm_nt = _dg.fp8_fp4_gemm_nt
++        self._dg_fp4_gemm_nt = getattr(_dg, "fp4_gemm_nt", None)
++        self._use_w4a4 = (
++            __import__("os").environ.get("VLLM_KIMI_K3_W34_W4A4", "0") == "1"
++            and self._dg_fp4_gemm_nt is not None
++        )
++        # MOON_W47A_PREFILL_W4A4_MIN_M_V1: Prefill-only W4A4 (M >= min_m & eager) keeps decode (M<=160) 100% bit-exact W4A8!
++        _w4a4_min_env = int(__import__("os").environ.get("VLLM_KIMI_K3_W34_W4A4_MIN_M", "0"))
++        self._w4a4_min_m = _w4a4_min_env if (_w4a4_min_env > 0 and self._dg_fp4_gemm_nt is not None) else 0
++        self._w4a4_checked = False
++        self.fast_packed = True
++        self.use_e8m0 = True
++
++    def create_weights(self, *args, **kwargs):
++        pass
++
++    def process_weights_after_loading(self, layer) -> None:
++        pass
++
++    @staticmethod
++    def quantize_weight(w_bf16: torch.Tensor, dev=None):
++        import vllm.third_party.deep_gemm as _dg
++        n, k = int(w_bf16.shape[0]), int(w_bf16.shape[1])
++        target_dev = dev if dev is not None else w_bf16.device
++        chunk = 4096
++        if n <= chunk and w_bf16.device == target_dev:
++            w_fp4, w_sf = _dg.per_token_cast_to_fp4(w_bf16, use_ue8m0=True, gran_k=32, use_packed_ue8m0=False)
++        else:
++            fp4_parts, sf_parts = [], []
++            for r0 in range(0, n, chunk):
++                r1 = min(n, r0 + chunk)
++                sl = w_bf16[r0:r1]
++                if sl.device != target_dev:
++                    sl = sl.to(device=target_dev, non_blocking=False)
++                p_fp4, p_sf = _dg.per_token_cast_to_fp4(sl, use_ue8m0=True, gran_k=32, use_packed_ue8m0=False)
++                fp4_parts.append(p_fp4)
++                sf_parts.append(p_sf)
++                del sl
++            w_fp4 = torch.cat(fp4_parts, dim=0)
++            w_sf = torch.cat(sf_parts, dim=0)
++            del fp4_parts, sf_parts
++        w_sf_tma = _dg.transform_sf_into_required_layout(
++            w_sf, mn=n, k=k, recipe=(1, 1, 32), num_groups=None, is_sfa=False, disable_ue8m0_cast=False
++        )
++        del w_sf
++        return w_fp4, w_sf_tma
++
++    @staticmethod
++    def quantize_weight_cat_k(w_left: torch.Tensor, w_right: torch.Tensor, dev):
++        """Row-chunked horizontal concat [w_left | w_right] -> MXFP4 (peak GPU temp < 200 MiB!)."""
++        import vllm.third_party.deep_gemm as _dg
++        n = int(w_left.shape[0])
++        k = int(w_left.shape[1]) + int(w_right.shape[1])
++        chunk = 2048
++        fp4_parts, sf_parts = [], []
++        for r0 in range(0, n, chunk):
++            r1 = min(n, r0 + chunk)
++            wl = w_left[r0:r1].to(device=dev) if w_left.device != dev else w_left[r0:r1]
++            wr = w_right[r0:r1].to(device=dev) if w_right.device != dev else w_right[r0:r1]
++            sl = torch.cat((wl, wr), dim=1)
++            p_fp4, p_sf = _dg.per_token_cast_to_fp4(sl, use_ue8m0=True, gran_k=32, use_packed_ue8m0=False)
++            fp4_parts.append(p_fp4)
++            sf_parts.append(p_sf)
++            del wl, wr, sl
++        w_fp4 = torch.cat(fp4_parts, dim=0)
++        w_sf = torch.cat(sf_parts, dim=0)
++        del fp4_parts, sf_parts
++        w_sf_tma = _dg.transform_sf_into_required_layout(
++            w_sf, mn=n, k=k, recipe=(1, 1, 32), num_groups=None, is_sfa=False, disable_ue8m0_cast=False
++        )
++        del w_sf
++        return w_fp4, w_sf_tma
++
++    def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
++        orig_shape = x.shape
++        k = int(orig_shape[-1])
++        x_2d = x.reshape(-1, k)
++        m = int(x_2d.shape[0])
++        n = int(layer.weight.shape[0])
++        if m == 0:
++            return torch.empty((*orig_shape[:-1], n), dtype=x.dtype, device=x.device)
++        if not x_2d.is_contiguous():
++            x_2d = x_2d.contiguous()
++        m_pad = self._compute_m_pad(m)
++        bm = 8 if m_pad <= 128 else 16
++        out_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
++        out = torch.empty((m_pad, n), dtype=out_dtype, device=x.device)
++        _want_w4a4 = self._use_w4a4 or (
++            self._w4a4_min_m > 0
++            and m >= self._w4a4_min_m
++            and not (x_2d.is_cuda and torch.cuda.is_current_stream_capturing())
++        )
++        if _want_w4a4:
++            k_q4 = _w34_get_w4a4_triton_kernel()
++            q_x4_raw, x_s = _w34_alloc_quant_pair(m_pad, k // 2, k // 128, x_2d.device, slot_tag="sync")
++            q_x4 = q_x4_raw.view(torch.uint8)
++            k_q4[((m_pad + bm - 1) // bm, k // 128)](
++                x_2d, q_x4, x_s, m, m_pad,
++                x_2d.stride(0), q_x4.stride(0), x_s.stride(0), x_s.stride(1),
++                BLOCK_M=bm, num_warps=4,
++            )
++            self._dg_fp4_gemm_nt(
++                (q_x4.view(layer.weight.dtype), x_s), (layer.weight, layer.w34_weight_scale), out,
++                recipe=(1, 1, 32), disable_ue8m0_cast=True,
++            )
++        else:
++            k_q32, _ = _w34_get_w4a8_triton_kernels()
++            q_x, x_s = _w34_alloc_quant_pair(m_pad, k, k // 128, x_2d.device, slot_tag="sync")
++            k_q32[((m_pad + bm - 1) // bm, k // 128)](
++                x_2d, q_x, x_s, m, m_pad,
++                x_2d.stride(0), q_x.stride(0), x_s.stride(0), x_s.stride(1),
++                BLOCK_M=bm, num_warps=4,
++            )
++            self._dg_fp8_fp4_gemm_nt(
++                (q_x, x_s), (layer.weight, layer.w34_weight_scale), out,
++                recipe=(1, 1, 32), disable_ue8m0_cast=True,
++            )
++        if m_pad != m:
++            out = out[:m]
++        if bias is not None:
++            out.add_(bias)
++        return out.reshape(*orig_shape[:-1], n)
++
++    def _compute_m_pad(self, m: int) -> int:
++        if 16 < m <= 128 and (m & 15) != 0 and _W34_W4A8_ALIGN16_ON:
++            return (m + 15) & ~15
++        if m <= 16384 and m not in self._M_BUCKET_SET and not torch.cuda.is_current_stream_capturing():
++            return self._M_BUCKETS[self._bisect_left(self._M_BUCKETS, m)]
++        return m
++
++    def split_silu_quant_mxfp8(
++        self,
++        front: torch.Tensor,
++        shared_half: int,
++        situ_beta: float = 0.0,
++        situ_linear_beta: float = 0.0,
++    ):
++        """W45F 1-pass strided front -> (q_sd [m_pad, shared_half], s_sd, routed_x [m, routed_dim], m_pad).
++        Exact SiTU(beta, linear_beta) when situ_beta > 0 (or SiLU when 0); dedicated `w45f_sd` scratch."""
++        m = int(front.shape[0])
++        routed_dim = int(front.shape[1]) - 2 * shared_half
++        if m == 0:
++            q_empty = torch.empty((0, shared_half), dtype=torch.float8_e4m3fn, device=front.device)
++            s_empty = torch.empty((0, shared_half // 128), dtype=torch.int32, device=front.device)
++            r_empty = torch.empty((0, routed_dim), dtype=front.dtype, device=front.device)
++            return q_empty, s_empty, r_empty, 0
++        if front.stride(1) != 1:
++            front = front.contiguous()
++        m_pad = self._compute_m_pad(m)
++        bm = 8 if m_pad <= 128 else 16
++        q_sd, s_sd = _w34_alloc_quant_pair(m_pad, shared_half, shared_half // 128, front.device, slot_tag="w45f_sd")
++        routed_x = torch.empty((m, routed_dim), dtype=front.dtype, device=front.device)
++        k_split = _w45f_get_split_silu_quant_kernel()
++        _sb = float(situ_beta)
++        _slb = float(situ_linear_beta)
++        k_split[((m_pad + bm - 1) // bm, (shared_half + routed_dim) // 128)](
++            front, q_sd, s_sd, routed_x, m, m_pad,
++            front.stride(0), q_sd.stride(0), s_sd.stride(0), s_sd.stride(1), routed_x.stride(0),
++            SHARED_HALF=shared_half, BLOCK_M=bm,
++            SITU_BETA=_sb, SITU_BETA_INV=(1.0 / _sb if _sb > 0.0 else 0.0),
++            SITU_LINEAR_BETA=_slb, SITU_LINEAR_BETA_INV=(1.0 / _slb if _slb > 0.0 else 0.0),
++            num_warps=4,
++        )
++        return q_sd, s_sd, routed_x, m_pad
++
++    def apply_prequant(self, layer, q_x: torch.Tensor, x_s: torch.Tensor, m: int, m_pad: int, out_dtype: torch.dtype) -> torch.Tensor:
++        """Execute W4A8 DeepGEMM directly on pre-quantized MXFP8 (q_x, x_s) produced by W45F/W46."""
++        n = int(layer.weight.shape[0])
++        if m == 0:
++            return torch.empty((0, n), dtype=out_dtype, device=q_x.device)
++        out = torch.empty((m_pad, n), dtype=out_dtype, device=q_x.device)
++        self._dg_fp8_fp4_gemm_nt(
++            (q_x, x_s), (layer.weight, layer.w34_weight_scale), out,
++            recipe=(1, 1, 32), disable_ue8m0_cast=True,
++        )
++        return out[:m] if m_pad != m else out
++
++    def apply_kda_onorm_fused(
++        self,
++        layer,
++        x_2d: torch.Tensor,
++        g_2d: torch.Tensor,
++        norm_weight: torch.Tensor,
++        eps: float,
++    ) -> torch.Tensor:
++        """W46C: Fused strided KDA o_norm(D=128, sigmoid) + MXFP8(1x32) quant + W4A8 o_proj DeepGEMM."""
++        m = int(x_2d.shape[0])
++        k = int(x_2d.shape[1])
++        n = int(layer.weight.shape[0])
++        out_dtype = x_2d.dtype if x_2d.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
++        if m == 0:
++            return torch.empty((0, n), dtype=out_dtype, device=x_2d.device)
++        if x_2d.stride(1) != 1:
++            x_2d = x_2d.contiguous()
++        if g_2d.stride(1) != 1:
++            g_2d = g_2d.contiguous()
++        m_pad = self._compute_m_pad(m)
++        bm = 4 if m_pad <= 128 else 8
++        q_x, x_s = _w34_alloc_quant_pair(m_pad, k, k // 128, x_2d.device, slot_tag="sync")
++        k_onorm, _ = _w46_get_norm_quant_kernels()
++        k_onorm[((m_pad + bm - 1) // bm, k // 128)](
++            x_2d, g_2d, norm_weight, q_x, x_s, m, m_pad, float(eps),
++            x_2d.stride(0), g_2d.stride(0), q_x.stride(0), x_s.stride(0), x_s.stride(1),
++            BLOCK_M=bm, num_warps=4,
++        )
++        return self.apply_prequant(layer, q_x, x_s, m, m_pad, out_dtype)
++
++    def apply_rmsnorm_fused(
++        self,
++        layer,
++        x_2d: torch.Tensor,
++        norm_weight: torch.Tensor,
++        eps: float,
++    ) -> torch.Tensor:
++        """W46D: Fused RMSNorm(K) + MXFP8(1x32) quant + W4A8 DeepGEMM (92x MoE routed_expert_norm + routed_up)."""
++        m = int(x_2d.shape[0])
++        k = int(x_2d.shape[1])
++        n = int(layer.weight.shape[0])
++        out_dtype = x_2d.dtype if x_2d.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
++        if m == 0:
++            return torch.empty((0, n), dtype=out_dtype, device=x_2d.device)
++        if x_2d.stride(1) != 1:
++            x_2d = x_2d.contiguous()
++        m_pad = self._compute_m_pad(m)
++        q_x, x_s = _w34_alloc_quant_pair(m_pad, k, k // 128, x_2d.device, slot_tag="sync")
++        _, k_rnorm = _w46_get_norm_quant_kernels()
++        block_k = 1 << (k - 1).bit_length()
++        k_rnorm[(m_pad,)](
++            x_2d, norm_weight, q_x, x_s, m, m_pad, float(eps),
++            x_2d.stride(0), q_x.stride(0), x_s.stride(0), x_s.stride(1),
++            K=k, BLOCK_K=block_k, num_warps=8,
++        )
++        return self.apply_prequant(layer, q_x, x_s, m, m_pad, out_dtype)
++
++    def apply_fused_silu_cat(
++        self,
++        layer,
++        front: torch.Tensor,
++        routed_out: torch.Tensor,
++        shared_half: int,
++        situ_beta: float = 0.0,
++        situ_linear_beta: float = 0.0,
++    ) -> torch.Tensor:
++        m = int(front.shape[0])
++        n = int(layer.weight.shape[0])
++        if m == 0:
++            return torch.empty((0, n), dtype=front.dtype, device=front.device)
++        if front.stride(1) != 1:
++            front = front.contiguous()
++        if routed_out.stride(1) != 1:
++            routed_out = routed_out.contiguous()
++        k = int(layer.weight.shape[1]) * 2
++        m_pad = self._compute_m_pad(m)
++        _, k_f32 = _w34_get_w4a8_triton_kernels()
++        bm = 8 if m_pad <= 128 else 16
++        aligned_m = ((m_pad + 3) // 4) * 4
++        q_x = torch.empty((m_pad, k), dtype=torch.float8_e4m3fn, device=front.device)
++        x_s = torch.empty((k // 128, aligned_m), dtype=torch.int32, device=front.device).t()[:m_pad]
++        _sb = float(situ_beta)
++        _slb = float(situ_linear_beta)
++        k_f32[((m_pad + bm - 1) // bm, k // 128)](
++            front, routed_out, q_x, x_s, m, m_pad,
++            front.stride(0), routed_out.stride(0), q_x.stride(0), x_s.stride(0), x_s.stride(1),
++            SHARED_HALF=shared_half, BLOCK_M=bm,
++            SITU_BETA=_sb, SITU_BETA_INV=(1.0 / _sb if _sb > 0.0 else 0.0),
++            SITU_LINEAR_BETA=_slb, SITU_LINEAR_BETA_INV=(1.0 / _slb if _slb > 0.0 else 0.0),
++            num_warps=4,
++        )
++        out = torch.empty((m_pad, n), dtype=front.dtype, device=front.device)
++        self._dg_fp8_fp4_gemm_nt(
++            (q_x, x_s), (layer.weight, layer.w34_weight_scale), out,
++            recipe=(1, 1, 32), disable_ue8m0_cast=True,
++        )
++        if m_pad != m:
++            out = out[:m]
++        return out
++
++
++_W34_PREWARMED_NK: set[tuple[int, int]] = set()
++
++
++def _w34_prewarm_deepgemm_shapes(shape_to_mod: dict[tuple[int, int], object], qm, rank: int) -> None:
++    """Pre-compile every (m_bucket, N, K) DeepGEMM kernel ONCE at boot (rank-0-first -> zero runtime JIT)."""
++    if not shape_to_mod or not torch.cuda.is_available():
++        return
++    if __import__("os").environ.get("VLLM_KIMI_K3_W34_PREWARM", "1") != "1":
++        return
++    max_m = int(__import__("os").environ.get("VLLM_KIMI_K3_W34_PREWARM_MAX_M", "8192"))
++    todo = {nk: mod for nk, mod in shape_to_mod.items() if nk not in _W34_PREWARMED_NK}
++    if not todo:
++        return
++    _b_env = __import__("os").environ.get("VLLM_KIMI_K3_W34_PREWARM_BUCKETS", "").strip()
++    if _b_env:
++        buckets = sorted({int(tok) for tok in _b_env.split(",") if tok.strip()})
++        max_m = max(max_m, max(buckets)) if buckets else max_m
++    else:
++        buckets = [b for b in _W34DeepGemmFp8LinearMethod._M_BUCKETS if b <= max_m]
++    import time as _time
++    t0 = _time.monotonic()
++    dev = next(iter(todo.values())).weight.device
++
++    def _run_prewarm():
++        with torch.no_grad():
++            for nk, mod in sorted(todo.items()):
++                n, k = nk[0], nk[1]
++                mod_qm = getattr(mod, "quant_method", qm)
++                x_max = torch.zeros((max_m, k), dtype=torch.bfloat16, device=dev)
++                # MOON_W47A_SELFTEST_V1: Fail-closed boot parity selftest for thresholded prefill W4A4 vs W4A8 (all ranks!)
++                if getattr(mod_qm, "_w4a4_min_m", 0) > 0 and not getattr(mod_qm, "_w4a4_checked", False):
++                    _st_m = min(max_m, int(mod_qm._w4a4_min_m))
++                    _st_ok = 1
++                    _st_rl2 = 0.0
++                    try:
++                        _g_st = torch.Generator(device=dev).manual_seed(47)
++                        _xr = torch.randn((_st_m, k), dtype=torch.bfloat16, device=dev, generator=_g_st) * 0.25
++                        _sv_min = mod_qm._w4a4_min_m
++                        mod_qm._w4a4_min_m = 0
++                        _y_ref = mod_qm.apply(mod, _xr, None).float()
++                        mod_qm._w4a4_min_m = _sv_min
++                        _y_got = mod_qm.apply(mod, _xr, None).float()
++                        _nf = int((~torch.isfinite(_y_got)).sum().item())
++                        _st_rl2 = float((_y_got - _y_ref).norm().item() / max(_y_ref.norm().item(), 1e-6))
++                        del _xr, _y_ref, _y_got
++                        if _nf != 0 or _st_rl2 > 0.22:
++                            if rank == 0:
++                                print(f"[wave47a][w4a4_prefill][selftest] FAILED (N={n},K={k},M={_st_m},rl2={_st_rl2:.4f},nf={_nf}); disabling W4A4!", flush=True)
++                            _st_ok = 0
++                        elif rank == 0:
++                            print(f"[wave47a][w4a4_prefill][selftest] PASSED (N={n},K={k},M={_st_m},min_m={mod_qm._w4a4_min_m},rl2={_st_rl2:.4f},nonfin=0)", flush=True)
++                    except Exception as _e:
++                        if rank == 0:
++                            print(f"[wave47a][w4a4_prefill][selftest] EXCEPTION ({_e}); disabling W4A4!", flush=True)
++                        _st_ok = 0
++                    if _st_ok == 0:
++                        mod_qm._w4a4_min_m = 0
++                    mod_qm._w4a4_checked = True
++                for mb in buckets:
++                    _ = mod_qm.apply(mod, x_max[:mb], None)
++                # Also prewarm W4A8 kernels for mb >= _w4a4_min_m (used by W45F/W46C/W46D apply_prequant!)
++                _sv_pw = getattr(mod_qm, "_w4a4_min_m", 0)
++                if _sv_pw > 0:
++                    mod_qm._w4a4_min_m = 0
++                    for mb in buckets:
++                        if mb >= _sv_pw:
++                            _ = mod_qm.apply(mod, x_max[:mb], None)
++                    mod_qm._w4a4_min_m = _sv_pw
++                if getattr(mod_qm, "fast_packed", False):
++                    if max_m >= 3:
++                        _ = mod_qm.apply(mod, x_max[:3], None)
++                    if max_m >= 135:
++                        _ = mod_qm.apply(mod, x_max[:135], None)
++                    if getattr(mod, "_w34f_fused_mid_ok", False):
++                        sh = int(mod._shared_half)
++                        rd = k - sh
++                        f_tmp = torch.zeros((256, 2 * sh + rd), dtype=torch.bfloat16, device=dev)
++                        r_tmp = torch.zeros((256, rd), dtype=torch.bfloat16, device=dev)
++                        _ = mod(f_tmp[:16], r_tmp[:16])    # prewarm BLOCK_M=8
++                        _ = mod(f_tmp[:256], r_tmp[:256])  # prewarm BLOCK_M=16
++                        del f_tmp, r_tmp
++                    if getattr(mod, "_w45f_split_ok", False):
++                        sh = int(mod._shared_half)
++                        rd = int(mod._w45f_routed_dim)
++                        sb = float(getattr(mod, "_situ_beta", 0.0))
++                        slb = float(getattr(mod, "_situ_linear_beta", 0.0))
++                        f_tmp = torch.zeros((256, 2 * sh + rd), dtype=torch.bfloat16, device=dev)
++                        _ = mod_qm.split_silu_quant_mxfp8(f_tmp[:16], sh, sb, slb)   # prewarm BLOCK_M=8
++                        _ = mod_qm.split_silu_quant_mxfp8(f_tmp[:256], sh, sb, slb)  # prewarm BLOCK_M=16
++                        del f_tmp
++                    # W46C/W46D Triton prewarm: compile ALL specializations (bf16+fp32 norm weights, M=1/3/16/135/256) before capture!
++                    if getattr(mod_qm, "is_w4a8", False) and not getattr(mod_qm, "_use_w4a4", False):
++                        k_onorm_pw, k_rnorm_pw = _w46_get_norm_quant_kernels()
++                        if k_onorm_pw is not None and k == 12288 and n == 7168:
++                            for _nw_dt in (torch.bfloat16, torch.float32):
++                                nw_tmp = torch.ones((128,), dtype=_nw_dt, device=dev)
++                                for _pm in (1, 3, 16, 135, 256):
++                                    if _pm <= max_m:
++                                        _ = mod_qm.apply_kda_onorm_fused(mod, x_max[:_pm], x_max[:_pm], nw_tmp, 1e-6)
++                                del nw_tmp
++                        if k_rnorm_pw is not None and k == 3584 and n == 7168:
++                            for _nw_dt in (torch.bfloat16, torch.float32):
++                                nw_tmp = torch.ones((3584,), dtype=_nw_dt, device=dev)
++                                for _pm in (1, 3, 16, 135, 256):
++                                    if _pm <= max_m:
++                                        _ = mod_qm.apply_rmsnorm_fused(mod, x_max[:_pm], nw_tmp, 1e-5)
++                                del nw_tmp
++                del x_max
++            torch.cuda.synchronize(dev)
++            _W34_EAGER_QUANT_SCRATCH.clear()
++            torch.cuda.empty_cache()
++
++    is_dist = torch.distributed.is_initialized()
++    if is_dist:
++        # Rank 0 compiles into shared disk cache first -> eliminates 8-way nvcc CPU contention!
++        dist_rank = torch.distributed.get_rank()
++        if dist_rank == 0:
++            _run_prewarm()
++        torch.distributed.barrier()
++        if dist_rank != 0:
++            _run_prewarm()
++        torch.distributed.barrier()
++    else:
++        _run_prewarm()
++
++    _W34_PREWARMED_NK.update(todo.keys())
++    if rank == 0:
++        print(
++            f"[wave34][prewarm] compiled/cached {len(todo)} unique (N,K) shapes x {len(buckets)} M-buckets "
++            f"(max_m={max_m}) in {_time.monotonic() - t0:.1f}s -> ZERO runtime DeepGEMM JIT!",
++            flush=True,
++        )
++
++
++_W34_CPU_STAGE_STATS = [0, 0, 0]  # [layers_called, tensors_staged, bytes_freed]
++_W34_CPU_STAGED_QM_CACHE = None
++
++
++def _w34_get_cpu_staged_qm():
++    """Return an UnquantizedLinearMethod subclass with requires_device_loading=False so
++    vLLM's process_weights_after_loading skips the 1.5 TB CPU<->GPU device_loading_context round-trip!"""
++    global _W34_CPU_STAGED_QM_CACHE
++    if _W34_CPU_STAGED_QM_CACHE is None:
++        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
++
++        class _W34CpuStagedUnquantizedMethod(UnquantizedLinearMethod):
++            requires_device_loading = False
++            supports_pre_processed_weights = True
++
++            def process_weights_after_loading(self, layer) -> None:
++                pass
++
++        _W34_CPU_STAGED_QM_CACHE = _W34CpuStagedUnquantizedMethod()
++    return _W34_CPU_STAGED_QM_CACHE
++
++
++def w34_stage_weights_to_cpu(model, quiet: bool = False) -> int:
++    """_W34_CPU_STAGE_V310: Stage W34-eligible BF16 linears to CPU per-layer during KimiDecoderLayer.__init__
++    with requires_device_loading=False (eliminates both create_model OOM AND the 1.5 TB CC=ON PCIe bounce
++    round-trip inside process_weights_after_loading!)."""
++    if not _W34_LOADTIME_FP8 or not torch.cuda.is_available():
++        return 0
++    if __import__("os").environ.get("VLLM_KIMI_K3_W34_CPU_STAGE_LOAD", "1") != "1":
++        return 0
++    _has_mega = any(getattr(m, "use_mega_moe", False) for m in model.modules()) or (
++        __import__("os").environ.get("VLLM_KIMI_K3_W37_EP_ROUTED", "0") == "1"
++    )
++    if __import__("os").environ.get("VLLM_KIMI_K3_W34_CPU_STAGE_SHARED_ONLY", "0") == "1":
++        _stage_sufs = [".shared_experts.gate_up_proj", ".shared_experts.down_proj"]
++    else:
++        _stage_sufs = list(_W34_SAFE_SUFFIXES)
++        if _has_mega and __import__("os").environ.get("VLLM_KIMI_K3_W34_INCLUDE_ROUTED_PROJ", "1") == "1":
++            _stage_sufs += [".routed_expert_down_proj", ".routed_expert_up_proj"]
++        if __import__("os").environ.get("VLLM_KIMI_K3_W34_INCLUDE_DSA_GPROJ", "0") == "1":
++            _stage_sufs += [".self_attn.g_proj"]
++        if __import__("os").environ.get("VLLM_KIMI_K3_W46_DSA_FP8_QB_WQI", "0") == "1":
++            _stage_sufs += [".self_attn.q_b_proj", ".dsa_indexer.wq_index"]
++    staged_qm = _w34_get_cpu_staged_qm()
++    staged = 0
++    freed = 0
++    for mod_name, mod in model.named_modules():
++        if not mod_name:
++            continue
++        _dotted = f".{mod_name}"
++        if not any(_dotted.endswith(s) for s in _stage_sufs):
++            continue
++        w = getattr(mod, "weight", None)
++        if not isinstance(w, torch.Tensor) or w.ndim != 2 or w.dtype != torch.bfloat16 or not w.is_cuda:
++            continue
++        if getattr(mod, "bias", None) is not None or not hasattr(mod, "quant_method"):
++            continue
++        out_dim, in_dim = int(w.shape[0]), int(w.shape[1])
++        if out_dim < 128 or in_dim < 128 or (out_dim % 128) != 0 or (in_dim % 128) != 0:
++            continue
++        freed += w.numel() * w.element_size()
++        w.data = torch.empty(w.shape, dtype=w.dtype, device="cpu")
++        mod._w34_orig_qm = mod.quant_method
++        mod.quant_method = staged_qm
++        mod._w34_cpu_staged = True
++        staged += 1
++    _W34_CPU_STAGE_STATS[0] += 1
++    _W34_CPU_STAGE_STATS[1] += staged
++    _W34_CPU_STAGE_STATS[2] += freed
++    if quiet:
++        if staged and (_W34_CPU_STAGE_STATS[0] % 8 == 0):
++            torch.cuda.empty_cache()
++        return staged
++    total_staged = _W34_CPU_STAGE_STATS[1]
++    total_freed = _W34_CPU_STAGE_STATS[2]
++    if total_staged:
++        torch.cuda.empty_cache()
++        rank = int(torch.cuda.current_device())
++        if rank == 0:
++            print(
++                f"[wave34][cpu_stage] staged {total_staged} BF16 linears to CPU before fastsafetensors "
++                f"(per-layer={_W34_CPU_STAGE_STATS[0]}, freed -{total_freed / (1024**3):.2f} GiB/GPU peak load VRAM!)",
++                flush=True,
++            )
++    _W34_CPU_STAGE_STATS[0] = 0
++    _W34_CPU_STAGE_STATS[1] = 0
++    _W34_CPU_STAGE_STATS[2] = 0
++    return total_staged
++
++
++class _W34FusedLinear(torch.nn.Module):
++    """_W34F_DUAL_FUSED_MOE_V36: Fused Blackwell DeepGEMM E8M0 FP8/W4A8 linear (+ W45F prequant entry)."""
++
++    def __init__(
++        self,
++        dg_w: torch.Tensor,
++        dg_ws: torch.Tensor,
++        qm,
++        shared_half: int = 0,
++        routed_dim: int = 0,
++        act_ok: bool = True,
++        situ_beta: float = 0.0,
++        situ_linear_beta: float = 0.0,
++    ) -> None:
++        super().__init__()
++        self.weight = torch.nn.Parameter(dg_w, requires_grad=False)
++        self.register_buffer("w34_weight_scale", dg_ws, persistent=False)
++        self.quant_method = qm
++        self._shared_half = int(shared_half)
++        self._w45f_routed_dim = int(routed_dim)
++        self._situ_beta = float(situ_beta)
++        self._situ_linear_beta = float(situ_linear_beta)
++        self._w34f_fused_mid_ok = (
++            bool(act_ok)
++            and self._shared_half > 0
++            and (self._shared_half % 512) == 0
++            and getattr(qm, "fast_packed", False)
++            and (__import__("os").environ.get("VLLM_KIMI_K3_W34F_FUSED_MIDDLE", "1") == "1")
++        )
++        self._w45f_split_ok = (
++            bool(act_ok)
++            and self._shared_half > 0
++            and self._w45f_routed_dim > 0
++            and (self._shared_half % 128) == 0
++            and (self._w45f_routed_dim % 128) == 0
++            and bool(getattr(qm, "is_w4a8", False))
++            and not bool(getattr(qm, "_use_w4a4", False))
++            and (_w45f_get_split_silu_quant_kernel() is not None)
++            and (__import__("os").environ.get("VLLM_KIMI_K3_W45F_FUSED_SPLIT_SILU", "1") == "1")
++        )
++
++    def forward(self, x: torch.Tensor, routed_out: torch.Tensor | None = None) -> torch.Tensor:
++        if routed_out is not None and self._w34f_fused_mid_ok:
++            return self.quant_method.apply_fused_silu_cat(
++                self, x, routed_out, self._shared_half, self._situ_beta, self._situ_linear_beta
++            )
++        return self.quant_method.apply(self, x, None)
++
++    def forward_prequant(self, q_x: torch.Tensor, x_s: torch.Tensor, m: int, m_pad: int, out_dtype: torch.dtype) -> torch.Tensor:
++        return self.quant_method.apply_prequant(self, q_x, x_s, m, m_pad, out_dtype)
++
++
++def _w34f_fuse_moe_layers(model, qm, use_e8m0: bool, dev, rank: int, shape_to_mod: dict, qm_w4a8=None):
++    """Fuse replicated FP8/W4A8 [shared_gate_up ; routed_down] (front) & [shared_down | routed_up] (back)
++    per MegaMoE layer: -440 launches/step, 124/148 (84%) SM util at M=64, zero extra VRAM."""
++    if __import__("os").environ.get("VLLM_KIMI_K3_W34_FUSE_MOE_DUAL", "0") != "1":
++        return 0, 0, ""
++    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
++        deepgemm_post_process_fp8_weight_block,
++    )
++    from vllm.third_party.deep_gemm import per_block_cast_to_fp8
++
++    use_w4a8 = (qm_w4a8 is not None)
++    active_qm = qm_w4a8 if use_w4a8 else qm
++    rl2_tol = 0.16 if use_w4a8 else 0.08
++    fused = 0
++    saved_bytes = 0
++    st_msg = ""
++    _ep_routed_env = __import__("os").environ.get("VLLM_KIMI_K3_W37_EP_ROUTED", "0") == "1"
++    for mod_name, mlp in model.named_modules():
++        _is_mega = bool(getattr(mlp, "use_mega_moe", False))
++        _is_ep_routed = (
++            _ep_routed_env
++            and (not _is_mega)
++            and getattr(mlp, "use_latent_moe", False)
++            and hasattr(mlp, "experts")
++            and hasattr(mlp, "gate")
++        )
++        if not (_is_mega or _is_ep_routed):
++            continue
++        se = getattr(mlp, "shared_experts", None)
++        rd = getattr(mlp, "routed_expert_down_proj", None)
++        ru = getattr(mlp, "routed_expert_up_proj", None)
++        if se is None or rd is None or ru is None:
++            continue
++        if getattr(se, "shard_sequence_parallel", False):
++            continue
++        sgu = getattr(se, "gate_up_proj", None)
++        sd = getattr(se, "down_proj", None)
++        if sgu is None or sd is None:
++            continue
++        mods4 = (sgu, rd, sd, ru)
++        if any(
++            getattr(m, "bias", None) is not None
++            or not isinstance(getattr(m, "weight", None), torch.Tensor)
++            or m.weight.ndim != 2
++            or m.weight.dtype != torch.bfloat16
++            for m in mods4
++        ):
++            continue
++        if sgu.weight.shape[1] != rd.weight.shape[1] or sd.weight.shape[0] != ru.weight.shape[0]:
++            continue
++        if any((int(m.weight.shape[0]) % 128) != 0 or (int(m.weight.shape[1]) % 128) != 0 for m in mods4):
++            continue
++
++        _do_st = (fused == 0 and rank == 0)
++        # 1. Fused Front: [shared_gate_up (2*I, H) ; routed_down (L, H)] -> (2*I + L, H)
++        w_sgu_raw = sgu.weight.detach()
++        w_rd_raw = rd.weight.detach()
++        orig_b = w_sgu_raw.numel() * w_sgu_raw.element_size() + w_rd_raw.numel() * w_rd_raw.element_size()
++        k_front = int(w_sgu_raw.shape[1])
++        split_f = int(w_sgu_raw.shape[0])
++        if use_w4a8:
++            w_f_cpu = torch.cat((w_sgu_raw, w_rd_raw), dim=0)
++            dg_wf, dg_wsf = qm_w4a8.quantize_weight(w_f_cpu, dev=dev)
++            del w_f_cpu
++        else:
++            w_sgu_g = w_sgu_raw.to(device=dev) if w_sgu_raw.device.type == "cpu" else w_sgu_raw
++            w_rd_g = w_rd_raw.to(device=dev) if w_rd_raw.device.type == "cpu" else w_rd_raw
++            w_f_bf16 = torch.cat((w_sgu_g, w_rd_g), dim=0)
++            wq_f, ws_f = per_block_cast_to_fp8(w_f_bf16, use_ue8m0=use_e8m0, gran_k=128)
++            dg_wf, dg_wsf = deepgemm_post_process_fp8_weight_block(
++                wq=wq_f, ws=ws_f, quant_block_shape=(128, 128), use_e8m0=use_e8m0
++            )
++            del wq_f, ws_f, w_f_bf16, w_sgu_g, w_rd_g
++        front_mod = _W34FusedLinear(dg_wf, dg_wsf, active_qm)
++
++        # 2. Back projection: either separate (shared_down || MegaMoE overlap!) or fused [shared_down | routed_up]
++        w_sd_raw = sd.weight.detach()
++        w_ru_raw = ru.weight.detach()
++        orig_b += w_sd_raw.numel() * w_sd_raw.element_size() + w_ru_raw.numel() * w_ru_raw.element_size()
++        k_back = int(w_sd_raw.shape[1]) + int(w_ru_raw.shape[1])
++        split_b = int(w_sd_raw.shape[1])
++        _act_ok, _situ_beta, _situ_lbeta = _w34_extract_situ_params(getattr(se, "act_fn", None))
++        _overlap_sd = __import__("os").environ.get("VLLM_KIMI_K3_W34F_OVERLAP_SHARED_DOWN", "0") == "1"
++        if _overlap_sd:
++            if use_w4a8:
++                dg_wsd, dg_wssd = qm_w4a8.quantize_weight(w_sd_raw, dev=dev)
++                dg_wru, dg_wsru = qm_w4a8.quantize_weight(w_ru_raw, dev=dev)
++            else:
++                w_sd_g = w_sd_raw.to(device=dev) if w_sd_raw.device.type == "cpu" else w_sd_raw
++                w_ru_g = w_ru_raw.to(device=dev) if w_ru_raw.device.type == "cpu" else w_ru_raw
++                wq_sd, ws_sd = per_block_cast_to_fp8(w_sd_g, use_ue8m0=use_e8m0, gran_k=128)
++                dg_wsd, dg_wssd = deepgemm_post_process_fp8_weight_block(wq=wq_sd, ws=ws_sd, quant_block_shape=(128, 128), use_e8m0=use_e8m0)
++                wq_ru, ws_ru = per_block_cast_to_fp8(w_ru_g, use_ue8m0=use_e8m0, gran_k=128)
++                dg_wru, dg_wsru = deepgemm_post_process_fp8_weight_block(wq=wq_ru, ws=ws_ru, quant_block_shape=(128, 128), use_e8m0=use_e8m0)
++                del w_sd_g, w_ru_g, wq_sd, ws_sd, wq_ru, ws_ru
++            sd_mod = _W34FusedLinear(
++                dg_wsd, dg_wssd, active_qm, shared_half=split_b, routed_dim=int(w_rd_raw.shape[0]),
++                act_ok=_act_ok, situ_beta=_situ_beta, situ_linear_beta=_situ_lbeta,
++            )
++            ru_mod = _W34FusedLinear(dg_wru, dg_wsru, active_qm)
++            back_mod = None
++        else:
++            if use_w4a8:
++                dg_wb, dg_wsb = qm_w4a8.quantize_weight_cat_k(w_sd_raw, w_ru_raw, dev=dev)
++            else:
++                w_sd_g = w_sd_raw.to(device=dev) if w_sd_raw.device.type == "cpu" else w_sd_raw
++                w_ru_g = w_ru_raw.to(device=dev) if w_ru_raw.device.type == "cpu" else w_ru_raw
++                w_b_bf16 = torch.cat((w_sd_g, w_ru_g), dim=1)
++                wq_b, ws_b = per_block_cast_to_fp8(w_b_bf16, use_ue8m0=use_e8m0, gran_k=128)
++                dg_wb, dg_wsb = deepgemm_post_process_fp8_weight_block(
++                    wq=wq_b, ws=ws_b, quant_block_shape=(128, 128), use_e8m0=use_e8m0
++                )
++                del wq_b, ws_b, w_b_bf16, w_sd_g, w_ru_g
++            back_mod = _W34FusedLinear(
++                dg_wb, dg_wsb, active_qm, shared_half=split_b,
++                act_ok=_act_ok, situ_beta=_situ_beta, situ_linear_beta=_situ_lbeta,
++            )
++            sd_mod = ru_mod = None
++
++        if _do_st and torch.cuda.is_available():
++            x_t = torch.randn((16, k_front), dtype=torch.bfloat16, device=dev) * 0.2
++            w_sgu_t = w_sgu_raw.to(device=dev) if w_sgu_raw.device.type == "cpu" else w_sgu_raw
++            w_rd_t = w_rd_raw.to(device=dev) if w_rd_raw.device.type == "cpu" else w_rd_raw
++            ref_sgu = torch.nn.functional.linear(x_t, w_sgu_t).float()
++            ref_rd = torch.nn.functional.linear(x_t, w_rd_t).float()
++            del w_sgu_t, w_rd_t
++            got_f = front_mod(x_t)
++            rl2_sgu = float((got_f[:, :split_f].float() - ref_sgu).norm().item() / max(ref_sgu.norm().item(), 1e-6))
++            rl2_rd = float((got_f[:, split_f:].float() - ref_rd).norm().item() / max(ref_rd.norm().item(), 1e-6))
++            a_t = se.act_fn(got_f[:, :split_f].contiguous())
++            r_t = torch.randn((16, int(w_ru_raw.shape[1])), dtype=torch.bfloat16, device=dev) * 0.2
++            w_sd_t = w_sd_raw.to(device=dev) if w_sd_raw.device.type == "cpu" else w_sd_raw
++            w_ru_t = w_ru_raw.to(device=dev) if w_ru_raw.device.type == "cpu" else w_ru_raw
++            ref_b = (torch.nn.functional.linear(a_t, w_sd_t) + torch.nn.functional.linear(r_t, w_ru_t)).float()
++            # High-magnitude SiTU saturation selftest (gate ~ +/-10, up ~ +/-35): plain SiLU fails with rl2 > 1.5!
++            f_big = torch.empty((16, int(got_f.shape[1])), dtype=torch.bfloat16, device=dev)
++            f_big[:, :split_b] = torch.randn((16, split_b), dtype=torch.bfloat16, device=dev) * 8.0
++            f_big[:, split_b:split_f] = torch.randn((16, split_b), dtype=torch.bfloat16, device=dev) * 28.0
++            f_big[:, split_f:] = torch.randn((16, int(got_f.shape[1]) - split_f), dtype=torch.bfloat16, device=dev) * 0.2
++            ref_big = torch.nn.functional.linear(se.act_fn(f_big[:, :split_f].contiguous()), w_sd_t).float()
++            del w_sd_t, w_ru_t
++            rl2_big = 0.0
++            w46d_st_tag = ""
++            if _overlap_sd:
++                if getattr(sd_mod, "_w45f_split_ok", False):
++                    q_sd_t, s_sd_t, r_chk_t, m_pad_t = active_qm.split_silu_quant_mxfp8(
++                        got_f, split_b, _situ_beta, _situ_lbeta
++                    )
++                    if not torch.equal(r_chk_t, got_f[:, split_f:].contiguous()):
++                        raise RuntimeError(f"[wave45f][selftest] routed_x split mismatch on {mod_name}")
++                    got_b = (sd_mod.forward_prequant(q_sd_t, s_sd_t, 16, m_pad_t, got_f.dtype) + ru_mod(r_t)).float()
++                    del q_sd_t, s_sd_t, r_chk_t
++                    q_big, s_big, _, m_pad_big = active_qm.split_silu_quant_mxfp8(
++                        f_big, split_b, _situ_beta, _situ_lbeta
++                    )
++                    got_big = sd_mod.forward_prequant(q_big, s_big, 16, m_pad_big, f_big.dtype).float()
++                    rl2_big = float((got_big - ref_big).norm().item() / max(ref_big.norm().item(), 1e-6))
++                    del q_big, s_big, got_big
++                    # W46D startup selftest: verify fused RMSNorm(3584)+MXFP8+routed_up matches stock routed_expert_norm+routed_up!
++                    _rn_mod = getattr(mlp, "routed_expert_norm", None)
++                    if _rn_mod is not None and hasattr(active_qm, "apply_rmsnorm_fused") and int(r_t.shape[1]) == 3584:
++                        _rn_ref = ru_mod(_rn_mod(r_t)).float()
++                        _rn_got = active_qm.apply_rmsnorm_fused(
++                            ru_mod, r_t, _rn_mod.weight, float(getattr(_rn_mod, "variance_epsilon", 1e-5))
++                        ).float()
++                        _rn_rl2 = float((_rn_got - _rn_ref).norm().item() / max(_rn_ref.norm().item(), 1e-6))
++                        _rn_nf = int((~torch.isfinite(_rn_got)).sum().item())
++                        del _rn_ref, _rn_got
++                        if _rn_nf != 0 or _rn_rl2 > 0.06:
++                            raise RuntimeError(
++                                f"[wave46d][selftest] fused routed_expert_norm+quant FAILED on {mod_name}: rl2={_rn_rl2:.5f} nf={_rn_nf}"
++                            )
++                        w46d_st_tag = f" w46d_rl2={_rn_rl2:.4f}"
++                else:
++                    got_b = (sd_mod(a_t) + ru_mod(r_t)).float()
++            else:
++                got_b = back_mod(got_f, r_t).float() if back_mod._w34f_fused_mid_ok else back_mod(torch.cat((a_t, r_t), dim=-1)).float()
++                if back_mod._w34f_fused_mid_ok:
++                    z_r = torch.zeros_like(r_t)
++                    got_big = back_mod(f_big, z_r).float()
++                    rl2_big = float((got_big - ref_big).norm().item() / max(ref_big.norm().item(), 1e-6))
++                    del z_r, got_big
++            rl2_b = float((got_b - ref_b).norm().item() / max(ref_b.norm().item(), 1e-6))
++            nf = int((~torch.isfinite(got_f)).sum().item()) + int((~torch.isfinite(got_b)).sum().item())
++            if nf != 0 or max(rl2_sgu, rl2_rd, rl2_b, rl2_big) > rl2_tol:
++                raise RuntimeError(
++                    f"[wave34f][selftest] FAILED on {mod_name}: w4a8={use_w4a8} situ=({_situ_beta},{_situ_lbeta}) "
++                    f"rl2_sgu={rl2_sgu:.5f} rl2_rd={rl2_rd:.5f} rl2_b={rl2_b:.5f} rl2_big={rl2_big:.5f} nf={nf}"
++                )
++            st_msg = (
++                f"selftest({mod_name}) w4a8={use_w4a8} overlap_sd={_overlap_sd} situ=({_situ_beta},{_situ_lbeta}) "
++                f"front=({int(dg_wf.shape[0])},{k_front}) back=({int(w_sd_raw.shape[0])},{k_back}) "
++                f"rl2=({rl2_sgu:.4f},{rl2_rd:.4f},{rl2_b:.4f},big={rl2_big:.4f}){w46d_st_tag} nonfin=0"
++            )
++            del x_t, ref_sgu, ref_rd, got_f, a_t, r_t, ref_b, got_b, f_big, ref_big
++
++        mlp._w34f_front = front_mod
++        mlp._w34f_front_split = split_f
++        mlp._w34f_back = back_mod
++        mlp._w34f_shared_down = sd_mod
++        mlp._w34f_routed_up = ru_mod
++        mlp._w34f_overlap_sd = _overlap_sd
++        mlp._w34f_back_split = split_b
++        mlp._w34f_enabled = True
++        mlp._w34f_ep_routed_mode = bool(_is_ep_routed)
++        if _overlap_sd and not hasattr(mlp, "_w34f_sd_events"):
++            mlp._w34f_sd_events = (torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event())
++
++        # Free all 4 original BF16 weights immediately (0.00 GiB extra VRAM!)
++        for _m in mods4:
++            _m.weight = torch.nn.Parameter(torch.empty((0, 0), dtype=torch.float8_e4m3fn, device=dev), requires_grad=False)
++            _m._w34_cpu_staged = False
++        if _overlap_sd:
++            new_b = (
++                dg_wf.numel() * dg_wf.element_size() + dg_wsf.numel() * dg_wsf.element_size()
++                + dg_wsd.numel() * dg_wsd.element_size() + dg_wssd.numel() * dg_wssd.element_size()
++                + dg_wru.numel() * dg_wru.element_size() + dg_wsru.numel() * dg_wsru.element_size()
++            )
++            shape_to_mod.setdefault((int(dg_wsd.shape[0]), split_b, use_w4a8), sd_mod)
++            shape_to_mod.setdefault((int(dg_wru.shape[0]), k_back - split_b, use_w4a8), ru_mod)
++        else:
++            new_b = (
++                dg_wf.numel() * dg_wf.element_size() + dg_wsf.numel() * dg_wsf.element_size()
++                + dg_wb.numel() * dg_wb.element_size() + dg_wsb.numel() * dg_wsb.element_size()
++            )
++            shape_to_mod.setdefault((int(dg_wb.shape[0]), k_back, use_w4a8), back_mod)
++        saved_bytes += max(0, orig_b - new_b)
++        shape_to_mod.setdefault((int(dg_wf.shape[0]), k_front, use_w4a8), front_mod)
++        fused += 1
++        del w_sgu_raw, w_rd_raw, w_sd_raw, w_ru_raw
++        if fused % 4 == 0 and torch.cuda.is_available():
++            torch.cuda.empty_cache()
++        if rank == 0 and fused in (1, 30, 60, 92):
++            print(f"[wave34f][progress] fused {fused}/92 MegaMoE layers (w4a8={use_w4a8}, alloc={torch.cuda.memory_allocated(dev)/(1024**3):.2f} GiB)", flush=True)
++
++    if fused and rank == 0:
++        print(
++            f"[wave34f] dual-fused {fused} MegaMoE layers (w4a8={use_w4a8}, W_front=[shared_gu;routed_down], W_back=[shared_down|routed_up], "
++            f"saved=-{saved_bytes / (1024**3):.2f} GiB/GPU, {st_msg})",
++            flush=True,
++        )
++    return fused, saved_bytes, st_msg
++
++
++def w34_apply_to_model(model) -> int:
++    """Post-load hook converting eligible 128x128 non-routed BF16 linears -> Blackwell DeepGEMM E8M0 FP8 or W4A8."""
++    if not _W34_LOADTIME_FP8:
++        return 0
++    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
++        deepgemm_post_process_fp8_weight_block,
++    )
++    from vllm.third_party.deep_gemm import per_block_cast_to_fp8
++    from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
++
++    use_e8m0 = bool(is_deep_gemm_e8m0_used())
++    qm = _W34DeepGemmFp8LinearMethod(use_e8m0)
++    w4a8_scope = __import__("os").environ.get("VLLM_KIMI_K3_W34_W4A8_SCOPE", "none").strip().lower()
++    qm_w4a8 = _W34DeepGemmW4A8LinearMethod() if (use_e8m0 and w4a8_scope in ("moe", "all")) else None
++    converted = 0
++    saved_bytes = 0
++    selftest_msg = ""
++    shape_to_mod: dict[tuple, object] = {}
++    rank = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
++    dev = torch.device("cuda", rank) if torch.cuda.is_available() else torch.device("cpu")
++    import gc as _gc
++    _gc.collect()
++    if torch.cuda.is_available():  # _W34_SELFTEST_R0_V3
++        torch.cuda.empty_cache()
++        if rank == 0:
++            print(
++                f"[wave34][start] entering w34_apply_to_model (w4a8_scope={w4a8_scope}, "
++                f"alloc={torch.cuda.memory_allocated(dev)/(1024**3):.2f} GiB, "
++                f"reserved={torch.cuda.memory_reserved(dev)/(1024**3):.2f} GiB)",
++                flush=True,
++            )
++
++    with torch.no_grad():
++        _fused_n, _fused_saved, _ = _w34f_fuse_moe_layers(
++            model, qm, use_e8m0, dev, rank, shape_to_mod, qm_w4a8=qm_w4a8
++        )
++        saved_bytes += _fused_saved
++        converted += 4 * _fused_n
++        _has_mega = any(getattr(m, "use_mega_moe", False) for m in model.modules()) or (
++        __import__("os").environ.get("VLLM_KIMI_K3_W37_EP_ROUTED", "0") == "1"
++    )
++        _inc_routed = _has_mega and __import__("os").environ.get("VLLM_KIMI_K3_W34_INCLUDE_ROUTED_PROJ", "1") == "1"
++        _w34_sufs = list(_W34_SAFE_SUFFIXES) + ([".routed_expert_down_proj", ".routed_expert_up_proj"] if _inc_routed else [])
++        if __import__("os").environ.get("VLLM_KIMI_K3_W34_INCLUDE_DSA_GPROJ", "0") == "1":
++            _w34_sufs.append(".self_attn.g_proj")
++        _inc_w46e = __import__("os").environ.get("VLLM_KIMI_K3_W46_DSA_FP8_QB_WQI", "0") == "1"
++        if _inc_w46e:
++            _w34_sufs += [".self_attn.q_b_proj", ".dsa_indexer.wq_index"]
++        non_moe_converted = 0
++        _w46c_st_done = False
++        _w46e_st_done = False
++        for mod_name, mod in model.named_modules():
++            _dotted = f".{mod_name}"
++            if not any(_dotted.endswith(s) for s in _w34_sufs):
++                continue
++            w = getattr(mod, "weight", None)
++            if not isinstance(w, torch.Tensor) or w.ndim != 2 or w.dtype != torch.bfloat16:
++                continue
++            if getattr(mod, "bias", None) is not None or not hasattr(mod, "quant_method"):
++                continue
++            out_dim, in_dim = int(w.shape[0]), int(w.shape[1])
++            if out_dim < 128 or in_dim < 128 or (out_dim % 128) != 0 or (in_dim % 128) != 0:
++                continue
++            _is_routed_proj = _inc_routed and (_dotted.endswith(".routed_expert_down_proj") or _dotted.endswith(".routed_expert_up_proj"))
++            # Wave 46E: lossless block-128x128 FP8 E8M0 (NEVER W4A8!) for 24x DSA q_b_proj & 24x wq_index (-792 MiB/GPU + 2x DSA prefill!)
++            _is_w46e_fp8 = _inc_w46e and (_dotted.endswith(".self_attn.q_b_proj") or _dotted.endswith(".dsa_indexer.wq_index"))
++            if (not _is_routed_proj) and (not _is_w46e_fp8) and _w34_is_protected(f"{mod_name}.weight"):
++                continue
++
++            _use_w4_mod = (w4a8_scope == "all" and qm_w4a8 is not None and not _is_w46e_fp8)
++            _active_qm = qm_w4a8 if _use_w4_mod else qm
++            _do_selftest = (non_moe_converted == 0 and rank == 0)
++            _need_w46e_st = (not _w46e_st_done and rank == 0 and _is_w46e_fp8 and _dotted.endswith(".self_attn.q_b_proj") and torch.cuda.is_available())
++            w_raw = w.detach()
++            orig_bytes = w_raw.numel() * w_raw.element_size()
++            if _use_w4_mod:
++                dg_w, dg_ws = qm_w4a8.quantize_weight(w_raw, dev=dev)
++                w_gpu = w_raw.to(device=dev) if (_do_selftest and w_raw.device.type == "cpu") else (w_raw if _do_selftest else None)
++            else:
++                w_gpu = w_raw.to(device=dev) if w_raw.device.type == "cpu" else w_raw
++                wq, ws = per_block_cast_to_fp8(w_gpu, use_ue8m0=use_e8m0, gran_k=128)
++                dg_w, dg_ws = deepgemm_post_process_fp8_weight_block(
++                    wq=wq,
++                    ws=ws,
++                    quant_block_shape=(128, 128),
++                    use_e8m0=use_e8m0,
++                )
++                del wq, ws
++                if not (_do_selftest or _need_w46e_st):
++                    del w_gpu
++                    w_gpu = None
++            del w_raw
++
++            # Live 1-shot numerical self-test on rank 0 (after empty_cache, avoids 8-rank workspace peak)
++            if _do_selftest and w_gpu is not None and w_gpu.is_cuda:
++                x_t = torch.randn((16, in_dim), dtype=torch.bfloat16, device=w_gpu.device) * 0.2
++                ref_y = torch.nn.functional.linear(x_t, w_gpu).float()
++                mod.weight = torch.nn.Parameter(dg_w, requires_grad=False)
++                mod.register_buffer("w34_weight_scale", dg_ws, persistent=False)
++                mod.quant_method = _active_qm
++                mod._w34_cpu_staged = False
++                del w, w_gpu
++                got_y = _active_qm.apply(mod, x_t, None).float()
++                diff = (got_y - ref_y).abs()
++                rel_l2 = float(diff.norm().item() / max(ref_y.norm().item(), 1e-6))
++                nonfin = int((~torch.isfinite(got_y)).sum().item())
++                tol = 0.16 if _use_w4_mod else 0.08
++                if nonfin != 0 or rel_l2 > tol:
++                    raise RuntimeError(f"[wave34][selftest] FAILED on {mod_name}: w4a8={_use_w4_mod} rel_l2={rel_l2:.5f} nonfin={nonfin}")
++                selftest_msg = f"selftest({mod_name}) w4a8={_use_w4_mod} rel_l2={rel_l2:.5f} nonfin=0"
++                del x_t, ref_y, got_y, diff
++                new_bytes = dg_w.numel() * dg_w.element_size() + dg_ws.numel() * dg_ws.element_size()
++                saved_bytes += max(0, orig_bytes - new_bytes)
++                converted += 1
++                non_moe_converted += 1
++                shape_to_mod.setdefault((out_dim, in_dim, _use_w4_mod), mod)
++                continue
++            else:
++                mod.weight = torch.nn.Parameter(dg_w, requires_grad=False)
++                mod.register_buffer("w34_weight_scale", dg_ws, persistent=False)
++                mod.quant_method = _active_qm
++                mod._w34_cpu_staged = False
++
++            # W46E startup selftest: verify lossless FP8 E8M0 q_b_proj matches BF16 reference on rank 0!
++            if _need_w46e_st and w_gpu is not None and w_gpu.is_cuda:
++                _w46e_st_done = True
++                _qx = torch.randn((16, in_dim), dtype=torch.bfloat16, device=w_gpu.device) * 0.2
++                _qref = torch.nn.functional.linear(_qx, w_gpu).float()
++                del w_gpu
++                w_gpu = None
++                _qgot = _active_qm.apply(mod, _qx, None).float()
++                _qrl2 = float((_qgot - _qref).norm().item() / max(_qref.norm().item(), 1e-6))
++                _qnf = int((~torch.isfinite(_qgot)).sum().item())
++                del _qx, _qref, _qgot
++                if _qnf != 0 or _qrl2 > 0.08:
++                    raise RuntimeError(f"[wave46e][selftest] FP8 q_b_proj FAILED on {mod_name}: rl2={_qrl2:.5f} nf={_qnf}")
++                selftest_msg += f" w46e_fp8_qb({mod_name})_rl2={_qrl2:.4f}"
++            elif w_gpu is not None:
++                del w_gpu
++                w_gpu = None
++
++            # W46C startup selftest: run ONCE on rank 0 on the FIRST converted 12288->7168 W4A8 KDA o_proj!
++            if (
++                not _w46c_st_done
++                and rank == 0
++                and _use_w4_mod
++                and in_dim == 12288
++                and out_dim == 7168
++                and torch.cuda.is_available()
++                and hasattr(_active_qm, "apply_kda_onorm_fused")
++            ):
++                _w46c_st_done = True
++                _kx = torch.randn((16, 12288), dtype=torch.bfloat16, device=dev) * 0.5
++                _kbig = torch.randn((16, 49408), dtype=torch.bfloat16, device=dev) * 0.5
++                _kg = _kbig[:, 36864:49152]  # exact stride=(49408, 1) view!
++                _knw = torch.randn((128,), dtype=torch.bfloat16, device=dev) * 0.5 + 1.0
++                _xf = _kx.view(16, 96, 128).float()
++                _rstd = torch.rsqrt(_xf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
++                _yref = (_xf * _rstd * _knw.float() * torch.sigmoid(_kg.view(16, 96, 128).float())).to(torch.bfloat16).view(16, 12288)
++                _oref = _active_qm.apply(mod, _yref, None).float()
++                _ogot = _active_qm.apply_kda_onorm_fused(mod, _kx, _kg, _knw, 1e-6).float()
++                _orl2 = float((_ogot - _oref).norm().item() / max(_oref.norm().item(), 1e-6))
++                _onf = int((~torch.isfinite(_ogot)).sum().item())
++                del _kx, _kbig, _kg, _knw, _xf, _rstd, _yref, _oref, _ogot
++                if _onf != 0 or _orl2 > 0.06:
++                    raise RuntimeError(f"[wave46c][selftest] fused KDA o_norm+quant FAILED on {mod_name}: rl2={_orl2:.5f} nf={_onf}")
++                selftest_msg += f" w46c_onorm({mod_name})_rl2={_orl2:.4f}"
++
++            new_bytes = dg_w.numel() * dg_w.element_size() + dg_ws.numel() * dg_ws.element_size()
++            saved_bytes += max(0, orig_bytes - new_bytes)
++            converted += 1
++            non_moe_converted += 1
++            shape_to_mod.setdefault((out_dim, in_dim, _use_w4_mod), mod)
++            del w
++            if converted % 4 == 0 and torch.cuda.is_available():
++                torch.cuda.empty_cache()
++            if rank == 0 and non_moe_converted in (50, 100, 160):
++                print(f"[wave34][progress] converted {non_moe_converted} non-MoE linears (alloc={torch.cuda.memory_allocated(dev)/(1024**3):.2f} GiB)", flush=True)
++
++        # Defensive safety: restore any unexpectedly unconverted CPU-staged weight back onto GPU
++        for _mn, _m in model.named_modules():
++            if getattr(_m, "_w34_cpu_staged", False):
++                _mw = getattr(_m, "weight", None)
++                if isinstance(_mw, torch.Tensor) and _mw.device.type == "cpu":
++                    _mw.data = _mw.data.to(device=dev)
++                if hasattr(_m, "_w34_orig_qm"):
++                    _m.quant_method = _m._w34_orig_qm
++                _m._w34_cpu_staged = False
++
++    if torch.cuda.is_available():
++        torch.cuda.empty_cache()
++    if rank == 0:
++        print(
++            f"[wave34] converted {converted} non-routed BF16 linears -> Blackwell DeepGEMM "
++            f"(e8m0={use_e8m0}, saved=-{saved_bytes / (1024**3):.2f} GiB/GPU, {selftest_msg})",
++            flush=True,
++        )
++    # Arm compile-safe static W46C/W46D booleans ONCE before torch.compile traces forward()!
++    _w46c_env = (__import__("os").environ.get("VLLM_KIMI_K3_W46_FUSED_KDA_ONORM", "1") == "1")
++    _w46d_env = (__import__("os").environ.get("VLLM_KIMI_K3_W46_FUSED_ROUTED_NORM", "1") == "1")
++    _w46c_armed = 0
++    _w46c_total = 0
++    _w46d_armed = 0
++    _w46d_total = 0
++    for _mn, _m in model.named_modules():
++        if hasattr(_m, "o_norm") and hasattr(_m, "o_proj") and hasattr(_m, "in_proj_qkvgfab"):
++            _w46c_total += 1
++            _o_qm = getattr(_m.o_proj, "quant_method", None)
++            _ok_c = (
++                _w46c_env
++                and getattr(_m, "gemm_rs_ar", None) is None
++                and getattr(_m, "_kda_wide_har", None) is None
++                and getattr(_m.o_proj, "bias", None) is None
++                and (int(getattr(_m.o_proj, "tp_size", 1)) == 1 or not getattr(_m.o_proj, "reduce_results", True))
++                and int(getattr(_m, "head_dim", 0)) == 128
++                and (int(getattr(_m, "local_projection_size", 0)) % 128) == 0
++                and bool(getattr(_o_qm, "is_w4a8", False))
++                and not bool(getattr(_o_qm, "_use_w4a4", False))
++                and hasattr(_o_qm, "apply_kda_onorm_fused")
++                and getattr(_m.o_norm, "bias", None) is None
++                and getattr(_m.o_norm, "weight", None) is not None
++                and int(_m.o_norm.weight.numel()) == 128
++                and bool(getattr(_m.o_norm, "norm_before_gate", True))
++                and str(getattr(_m.o_norm, "activation", "sigmoid")) == "sigmoid"
++            )
++            _m._w46c_enabled = bool(_ok_c)
++            if _ok_c:
++                _w46c_armed += 1
++        elif hasattr(_m, "_w34f_routed_up"):
++            _w46d_total += 1
++            _m._w46d_env_on = bool(_w46d_env)
++            if _w46d_env:
++                _w46d_armed += 1
++    if rank == 0 and (_w46c_total > 0 or _w46d_total > 0):
++        print(
++            f"[wave46] armed static compile-safe fusions: W46C KDA o_norm+MXFP8={_w46c_armed}/{_w46c_total}, "
++            f"W46D MoE routed_norm+MXFP8={_w46d_armed}/{_w46d_total}",
++            flush=True,
++        )
++
++    _w34_prewarm_deepgemm_shapes(shape_to_mod, qm, rank)
++    return converted
++
++
++def w34_apply_to_dspark(draft_model) -> int:
++    """Convert DSpark draft 128x128 BF16 linears -> FP8 (lossless draft!) or W4A8 (-2.3 to -3.2 GiB/GPU, zero verifier impact)."""
++    if not _W34_LOADTIME_FP8:
++        return 0
++    _mode = __import__("os").environ.get("VLLM_KIMI_K3_W34_DSPARK", "0").strip().lower()
++    if _mode not in ("1", "w4a8", "fp8"):
++        return 0
++    from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
++    use_e8m0 = bool(is_deep_gemm_e8m0_used())
++    if not use_e8m0:
++        return 0
++    _use_fp8 = (_mode == "fp8")
++    if _use_fp8:
++        from vllm.model_executor.layers.quantization.utils.fp8_utils import deepgemm_post_process_fp8_weight_block
++        from vllm.third_party.deep_gemm import per_block_cast_to_fp8
++        active_qm = _W34DeepGemmFp8LinearMethod(use_e8m0)
++    else:
++        active_qm = _W34DeepGemmW4A8LinearMethod()
++    rank = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
++    dev = torch.device("cuda", rank) if torch.cuda.is_available() else torch.device("cpu")
++    _dspark_sufs = (".mlp.gate_up_proj", ".mlp.down_proj", ".self_attn.o_proj", ".self_attn.qkv_proj", ".fc")
++    converted = 0
++    saved_bytes = 0
++    shape_to_mod: dict[tuple, object] = {}
++    # MOON_W47A_DSPARK_EMPTY_CACHE_V1: Release cached model-load allocator blocks before DSpark .fc FP8 conversion!
++    if torch.cuda.is_available():
++        torch.cuda.empty_cache()
++    with torch.no_grad():
++        for mod_name, mod in draft_model.named_modules():
++            _dotted = f".{mod_name}"
++            if not any(_dotted.endswith(s) for s in _dspark_sufs):
++                continue
++            w = getattr(mod, "weight", None)
++            if not isinstance(w, torch.Tensor) or w.ndim != 2 or w.dtype != torch.bfloat16:
++                continue
++            if getattr(mod, "bias", None) is not None or not hasattr(mod, "quant_method"):
++                continue
++            out_dim, in_dim = int(w.shape[0]), int(w.shape[1])
++            if out_dim < 128 or in_dim < 128 or (out_dim % 128) != 0 or (in_dim % 128) != 0:
++                continue
++            orig_bytes = w.numel() * w.element_size()
++            if _use_fp8:
++                wq, ws = per_block_cast_to_fp8(w.detach(), use_ue8m0=use_e8m0, gran_k=128)
++                dg_w, dg_ws = deepgemm_post_process_fp8_weight_block(wq=wq, ws=ws, quant_block_shape=(128, 128), use_e8m0=use_e8m0)
++                del wq, ws
++            else:
++                dg_w, dg_ws = active_qm.quantize_weight(w.detach(), dev=dev)
++            mod.weight = torch.nn.Parameter(dg_w, requires_grad=False)
++            mod.register_buffer("w34_weight_scale", dg_ws, persistent=False)
++            mod.quant_method = active_qm
++            new_bytes = dg_w.numel() * dg_w.element_size() + dg_ws.numel() * dg_ws.element_size()
++            saved_bytes += max(0, orig_bytes - new_bytes)
++            converted += 1
++            shape_to_mod.setdefault((out_dim, in_dim, not _use_fp8), mod)
++            del w
++    if torch.cuda.is_available():
++        torch.cuda.empty_cache()
++    if rank == 0:
++        print(
++            f"[wave34][dspark] converted {converted} DSpark draft BF16 linears -> {'FP8 E8M0 (lossless!)' if _use_fp8 else 'W4A8 MXFP8xMXFP4'} "
++            f"(saved=-{saved_bytes / (1024**3):.2f} GiB/GPU, zero verifier impact!)",
++            flush=True,
++        )
++    _w34_prewarm_deepgemm_shapes(shape_to_mod, active_qm, rank)
++    return converted
++
++
++def w34_convert_routed_proj(layers) -> int:
++    """After pack_front & WideMoE clone their 1/8 BF16 shards, convert replicated
++    routed_expert_down_proj & routed_expert_up_proj -> DeepGEMM E8M0 FP8 (-3.7 GiB/GPU, 2x prefill FLOPs)."""
++    if not _W34_LOADTIME_FP8:
++        return 0
++    if __import__("os").environ.get("VLLM_KIMI_K3_W34_INCLUDE_ROUTED_PROJ", "1") != "1":
++        return 0
++    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
++        deepgemm_post_process_fp8_weight_block,
++    )
++    from vllm.third_party.deep_gemm import per_block_cast_to_fp8
++    from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
++
++    use_e8m0 = bool(is_deep_gemm_e8m0_used())
++    qm = _W34DeepGemmFp8LinearMethod(use_e8m0)
++    converted = 0
++    saved_bytes = 0
++    shape_to_mod: dict[tuple[int, int], object] = {}
++    rank = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
++    if torch.cuda.is_available():
++        torch.cuda.empty_cache()
++    with torch.no_grad():
++        for layer in layers:
++            if not getattr(layer, "is_moe_layer", False):
++                continue
++            mlp = layer.mlp
++            for attr in ("routed_expert_down_proj", "routed_expert_up_proj"):
++                mod = getattr(mlp, attr, None)
++                if mod is None:
++                    continue
++                w = getattr(mod, "weight", None)
++                if not isinstance(w, torch.Tensor) or w.ndim != 2 or w.dtype != torch.bfloat16:
++                    continue
++                out_dim, in_dim = int(w.shape[0]), int(w.shape[1])
++                if (out_dim % 128) != 0 or (in_dim % 128) != 0:
++                    continue
++                orig_bytes = w.numel() * w.element_size()
++                wq, ws = per_block_cast_to_fp8(w.detach(), use_ue8m0=use_e8m0, gran_k=128)
++                dg_w, dg_ws = deepgemm_post_process_fp8_weight_block(
++                    wq=wq, ws=ws, quant_block_shape=(128, 128), use_e8m0=use_e8m0
++                )
++                mod.weight = torch.nn.Parameter(dg_w, requires_grad=False)
++                mod.register_buffer("w34_weight_scale", dg_ws, persistent=False)
++                mod.quant_method = qm
++                new_bytes = dg_w.numel() * dg_w.element_size() + dg_ws.numel() * dg_ws.element_size()
++                saved_bytes += max(0, orig_bytes - new_bytes)
++                converted += 1
++                shape_to_mod.setdefault((out_dim, in_dim), mod)
++                del w, wq, ws
++                if converted % 32 == 0 and torch.cuda.is_available():
++                    torch.cuda.empty_cache()
++    if torch.cuda.is_available():
++        torch.cuda.empty_cache()
++    if rank == 0:
++        print(
++            f"[wave34] converted {converted} replicated routed_expert_down/up_proj -> DeepGEMM "
++            f"(e8m0={use_e8m0}, extra_saved=-{saved_bytes / (1024**3):.2f} GiB/GPU)",
++            flush=True,
++        )
++    _w34_prewarm_deepgemm_shapes(shape_to_mod, qm, rank)
++    return converted
++
++
+ def padded_router(moe):
+     """Return (weight[896, 7168], bias[896] FP32) cached on moe, masking pruned experts >= E_l with -inf."""
+     cached = getattr(moe, "_spec_padded_router_896", None)
+diff --git a/vllm/v1/worker/gpu/spec_decode/dspark/utils.py b/vllm/v1/worker/gpu/spec_decode/dspark/utils.py
+index 52cdcb0..2f5ac22 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dspark/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/dspark/utils.py
+@@ -121,6 +121,15 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
+     # VllmConfig post-init restores the target's quant config because the target
+     # config is retained for DSpark's target-layer metadata, so we must override it.
+     draft_vllm_config.quant_config = get_draft_quant_config(vllm_config)
++    # MOON_W34_DSPARK_SAFETENSORS_TP1: stream 4.62 GiB DSpark via safetensors to avoid +9.2 GiB GPU staging peak
++    if (
++        draft_vllm_config.load_config.load_format == 'fastsafetensors'
++        and __import__('os').environ.get('VLLM_KIMI_K3_W34_LOADTIME_FP8', '0') == '1'
++    ):
++        draft_vllm_config.load_config = replace(draft_vllm_config.load_config, load_format='safetensors')
++        import torch as _w34_t
++        if _w34_t.cuda.is_available():
++            _w34_t.cuda.empty_cache()
+ 
+     with set_model_tag("dspark_head"):
+         draft_model = get_model(
+@@ -157,4 +166,13 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
+     # KIMI_DSPARK_LOAD_HOOK
+     if hasattr(draft_model, "_install_kimi_dspark_turbo"):
+         draft_model._install_kimi_dspark_turbo()
++    # MOON_W34_DSPARK_W4A8_HOOK
++    try:
++        from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import w34_apply_to_dspark
++        w34_apply_to_dspark(draft_model)
++    except Exception as _e:
++        print(f'[wave34][dspark] skip W4A8: {_e}', flush=True)
++    import torch as _w34_t2
++    if _w34_t2.cuda.is_available():
++        _w34_t2.cuda.empty_cache()
+     return draft_model

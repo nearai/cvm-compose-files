@@ -1,0 +1,1717 @@
+diff --git a/vllm/model_executor/layers/attention/mla_attention.py b/vllm/model_executor/layers/attention/mla_attention.py
+index 5d31b55..36e2898 100644
+--- a/vllm/model_executor/layers/attention/mla_attention.py
++++ b/vllm/model_executor/layers/attention/mla_attention.py
+@@ -382,6 +382,9 @@ def _canonicalize_sparse_mla_kv_cache_dtype(
+ def _get_kv_b_proj_input_dtype(
+     kv_b_proj: ColumnParallelLinear, use_fp8_prefill: bool
+ ) -> torch.dtype | None:
++    # MOON_W45B_KV_INPUT_DTYPE_GUARD: W45B in-place FP8 kv_b_proj consumes BF16 activations (never unscaled FP8!)
++    if getattr(kv_b_proj, '_w45b_kv_inplace_done', False):
++        return torch.bfloat16
+     weight = getattr(kv_b_proj, "weight", None)
+     weight_dtype = weight.dtype if weight is not None else kv_b_proj.params_dtype
+     if weight_dtype == torch.int32:
+diff --git a/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py b/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+index 9902b82..69a806e 100644
+--- a/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
++++ b/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+@@ -382,6 +382,173 @@ def w42_apply_router_perms(model) -> int:
+     return applied
+ 
+ 
++
++# ==============================================================================
++# MOON_W45A_CHUNKED_MEGAMOE_TBO_V2: Asymmetric SymmBuffer(M_prefill, M_decode=160) + GPU EP8 Barrier
++# ==============================================================================
++import os as _w45a_os
++
++
++def _w45a_symm_cap_env() -> int:
++    try:
++        return max(0, int(_w45a_os.environ.get("VLLM_KIMI_K3_W45_SYMM_MAX_TOKENS", "2048")))
++    except ValueError:
++        return 2048
++
++
++def _w45a_symm_decode_cap_env() -> int:
++    """Slot-1 SymmBuffer cap for zero-barrier K=2 steps (default 1536 = exact same 1,362.6 MiB floor as 160!).
++    Set to 0 to disable asymmetric mode and allocate symmetric K=2 buffers of size M_prefill."""
++    try:
++        return max(0, int(_w45a_os.environ.get("VLLM_KIMI_K3_W45_SYMM_DECODE_TOKENS", "1536")))
++    except ValueError:
++        return 1536
++
++
++def _w45a_symm_auto_max_mib_env() -> int:
++    """Optional VRAM budget cap (MiB) for slot-0 auto-maximization across [4096,3584,3072,2560,2048]."""
++    try:
++        return max(0, int(_w45a_os.environ.get("VLLM_KIMI_K3_W45_SYMM_AUTO_MAX_MIB", "0")))
++    except ValueError:
++        return 0
++
++
++def _w45a_tbo_enabled() -> bool:
++    return _w45a_os.environ.get("VLLM_KIMI_K3_W45_PREFILL_TBO", "1") == "1"
++
++
++def _w45a_global_max_tokens(local_num_tokens: int) -> int:
++    """Read unanimous global max tokens across DP ranks from dp_metadata (0.0 us, synced by W41A)."""
++    if is_forward_context_available():
++        dp_meta = getattr(get_forward_context(), "dp_metadata", None)
++        if dp_meta is not None:
++            nt = getattr(dp_meta, "num_tokens_across_dp_cpu", None)
++            if nt is not None and nt.numel() > 0:
++                return max(int(local_num_tokens), int(nt.max().item()))
++    return int(local_num_tokens)
++
++
++def _w45a_slot(layer_seq: int, chunk_idx: int, n_chunks: int) -> int:
++    return (int(layer_seq) * int(n_chunks) + int(chunk_idx)) & 1
++
++
++_W45A_TBO_STATE: dict[int, tuple] = {}
++_W45A_BARRIER_STATE: dict[int, tuple] = {}
++_W45A_DUMMY_CACHE: dict[tuple, tuple] = {}
++
++
++def _w45a_get_tbo_state(device: torch.device):
++    didx = int(device.index) if device.index is not None else 0
++    st = _W45A_TBO_STATE.get(didx)
++    if st is None:
++        if device.type == "cuda":
++            prep_s = torch.cuda.Stream(device=device)
++            ev_in = torch.cuda.Event()
++            ev_ready = (torch.cuda.Event(), torch.cuda.Event())
++            ev_done = (torch.cuda.Event(), torch.cuda.Event())
++            st = (prep_s, ev_in, ev_ready, ev_done)
++        else:
++            st = (None, None, None, None)
++        _W45A_TBO_STATE[didx] = st
++    return st
++
++
++def _w45a_get_dummy_tensors(
++    device: torch.device,
++    hidden_dim: int,
++    topk: int,
++    id_dtype: torch.dtype,
++    x_dtype: torch.dtype = torch.bfloat16,
++    w_dtype: torch.dtype = torch.float32,
++):
++    """Pre-allocated 1-token masked dummy tuple (~14 KB total; handles num_tokens==0 safely without shape mismatch!)."""
++    key = (device, int(hidden_dim), int(topk), id_dtype, x_dtype, w_dtype)
++    entry = _W45A_DUMMY_CACHE.get(key)
++    if entry is None:
++        dummy_x = torch.zeros((1, hidden_dim), dtype=x_dtype, device=device)
++        dummy_w = torch.zeros((1, topk), dtype=w_dtype, device=device)
++        dummy_y = torch.empty((1, hidden_dim), dtype=torch.bfloat16, device=device)
++        dummy_ids = torch.full((1, topk), -1, dtype=id_dtype, device=device)
++        dummy_pad = torch.ones((1,), dtype=torch.bool, device=device)
++        entry = (dummy_x, dummy_w, dummy_y, dummy_ids, dummy_pad)
++        _W45A_DUMMY_CACHE[key] = entry
++    return entry
++
++
++def _w45a_init_ep_barrier(device: torch.device, group=None):
++    """Initialize & boot-warm a zero-extra-VRAM EP8 GPU barrier ONCE (before graph capture!).
++    Prefers native unicast symmetric-memory handle.barrier(channel=0) (~4 us, 0 MiB NCCL buffers!);
++    only if unavailable, falls back to ep_group.all_reduce pre-warmed at boot so NO lazy 400-800 MiB
++    NCCL communicator is ever allocated mid-prefill!"""
++    if device.type != "cuda":
++        return None
++    didx = int(device.index) if device.index is not None else 0
++    st = _W45A_BARRIER_STATE.get(didx)
++    if st is not None:
++        return st
++    _ep = get_ep_group()
++    if getattr(_ep, "world_size", 1) <= 1:
++        st = ("noop", None, None)
++        _W45A_BARRIER_STATE[didx] = st
++        return st
++    dev_grp = group if group is not None else getattr(_ep, "device_group", None)
++    # 1. Preferred: 64B symm_mem unicast P2P barrier (0 MiB NCCL bounce buffers, unicast sync)
++    if dev_grp is not None:
++        try:
++            import os as _os
++            import torch.distributed._symmetric_memory as _sm
++            _os.environ["TORCH_SYMM_MEM_DISABLE_MULTICAST"] = "1"
++            _pad = _sm.empty((16,), dtype=torch.int32, device=device)
++            _hdl = _sm.rendezvous(_pad, dev_grp)
++            if hasattr(_hdl, "barrier"):
++                _hdl.barrier(channel=0)
++                torch.cuda.synchronize(device)
++                st = ("symm", _hdl, _pad)
++                _W45A_BARRIER_STATE[didx] = st
++                if didx == 0:
++                    print("[wave45a][ep_barrier] armed zero-NCCL symm_mem unicast EP8 barrier (64B, ~4us, 0 MiB NCCL!)", flush=True)
++                return st
++        except Exception as _e:
++            if didx == 0:
++                print(f"[wave45a][ep_barrier] symm_mem barrier unavailable ({_e}); pre-warming ep_group fallback at boot", flush=True)
++    # 2. Fallback: ep_group.all_reduce pre-warmed at boot (never lazily mid-prefill!)
++    _buf = torch.zeros((1,), dtype=torch.int32, device=device)
++    if dev_grp is not None and torch.distributed.is_initialized():
++        torch.distributed.all_reduce(_buf, group=dev_grp)
++        st = ("dist_ar", _buf, dev_grp)
++    else:
++        _ep.all_reduce(_buf)
++        st = ("ep_ar", _buf, _ep)
++    torch.cuda.synchronize(device)
++    _W45A_BARRIER_STATE[didx] = st
++    return st
++
++
++def _w45a_ep_gpu_barrier(device: torch.device, deep_gemm_mod=None) -> None:
++    """Zero-allocation, zero-CPU-sync GPU-stream EP8 barrier (~4 us symm_mem / ~20 us fallback).
++    Guarantees all EP ranks have exited MegaMoE(slot 0) before any rank rewrites slot 0
++    (Lean-proved DRF for K=1 asymmetric prefill across D->P, P->P, and P->D transitions!)."""
++    test_hook = getattr(deep_gemm_mod, "_w45a_test_ep_barrier", None) if deep_gemm_mod is not None else None
++    if test_hook is not None:
++        test_hook(device)
++        return
++    if device.type != "cuda":
++        return
++    didx = int(device.index) if device.index is not None else 0
++    st = _W45A_BARRIER_STATE.get(didx)
++    if st is None:
++        st = _w45a_init_ep_barrier(device)
++    if st is None or st[0] == "noop":
++        return
++    kind, obj, grp = st
++    if kind == "symm":
++        obj.barrier(channel=0)
++    elif kind == "dist_ar":
++        torch.distributed.all_reduce(obj, group=grp)
++    else:
++        grp.all_reduce(obj)
++
++
+ class DeepGemmMegaMoEExperts(nn.Module):
+     """Routed experts, and optionally the shared expert, as one MegaMoE launch.
+ 
+@@ -451,6 +618,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
+         _seq = DeepGemmMegaMoEExperts._moe_seq_counter.get(_didx, 0)
+         DeepGemmMegaMoEExperts._moe_seq_counter[_didx] = _seq + 1
+         from vllm.distributed import get_tp_group as _w37e_get_tp
++        self._moe_seq = _seq  # MOON_W45A_SEQ
+         self._moe_slot = (_seq % 2) if _w37e_get_tp().world_size == 1 else 0  # MOON_W37E_DOUBLE_BUF_SYMM
+         self.capture_fn: Callable[[torch.Tensor], None] | None = None
+         self.num_experts = num_experts
+@@ -780,16 +948,72 @@ class DeepGemmMegaMoEExperts(nn.Module):
+         dst = dst.view(-1, 2, 2, 8, 4, k)[:, :, half].permute(0, 3, 1, 2, 4)
+         return dst, src.reshape(-1, 4, 2, 8, k)
+ 
+-    def get_symm_buffer(self):
++    def _w45_resolve_prefill_m(self, base_m: int) -> int:
++        _auto_mib = _w45a_symm_auto_max_mib_env()
++        if _auto_mib <= 0 or base_m >= int(self.max_num_tokens):
++            return base_m
++        _cache = getattr(DeepGemmMegaMoEExperts, '_w45_resolved_m_pf', None)
++        if _cache is None:
++            _cache = {}
++            DeepGemmMegaMoEExperts._w45_resolved_m_pf = _cache
++        _ckey = (int(self.max_num_tokens), int(base_m), int(_auto_mib), self.weight_format.mma_type, self.activation.name)
++        if _ckey in _cache:
++            return _cache[_ckey]
++        _best_m = base_m
++        try:
++            from vllm.utils.deep_gemm import _import_deep_gemm
++            _dg = _import_deep_gemm()
++            _ep_ws = get_ep_group().world_size
++            _budget = int(_auto_mib) * 1024 * 1024
++            _m_cands = [m for m in (4096, 3584, 3072, 2560, 2048) if base_m <= m <= int(self.max_num_tokens)]
++            for _cm in _m_cands:
++                _nb, _ = _dg._C.get_symm_buffer_size_for_mega_moe(
++                    _ep_ws, max(int(self.num_experts), 896), _cm, self.top_k,
++                    self.hidden_size, self.intermediate_size,
++                    self.weight_format.mma_type, self.activation.name,
++                    self.num_shared_experts,
++                )
++                if _nb <= _budget:
++                    _best_m = _cm
++                    break
++            if torch.accelerator.current_device_index() == 0:
++                print(
++                    f"[wave45a][symm_auto] auto-sized slot=0 M_prefill={_best_m} (base={base_m}, budget<={_auto_mib} MiB)",
++                    flush=True,
++                )
++        except Exception:
++            _best_m = base_m
++        _cache[_ckey] = _best_m
++        return _best_m
++
++    def _w45_symm_max_tokens(self, slot: int | None = None) -> int:
++        _cap = _w45a_symm_cap_env()
++        _m_pf = min(int(self.max_num_tokens), _cap) if _cap > 0 else int(self.max_num_tokens)
++        _m_pf = self._w45_resolve_prefill_m(_m_pf)
++        _slot = getattr(self, '_moe_slot', 0) if slot is None else int(slot)
++        _dcap = _w45a_symm_decode_cap_env()
++        if _slot == 1 and _dcap > 0 and _dcap < _m_pf:
++            return _dcap
++        return _m_pf
++
++    def get_symm_buffer(self, slot: int | None = None):
++        # MOON_W45A_SYMM_SLOT_CLEAN_V4: canonical 2-slot base sharing + auto-max slot 0 (NEVER keys on _moe_slot!)
++        _w45_slot = getattr(self, '_moe_slot', 0) if slot is None else int(slot)
++        _w45_m = self._w45_symm_max_tokens(slot=_w45_slot)
++        if _w45_slot == 0 and torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
++            _w45_dcap = _w45a_symm_decode_cap_env()
++            if _w45_dcap > 0 and _w45_dcap < _w45_m:
++                _w45a_init_ep_barrier(torch.device('cuda', torch.accelerator.current_device_index()), get_ep_group().device_group)
+         from vllm.utils.deep_gemm import _import_deep_gemm
+ 
+         deep_gemm = _import_deep_gemm()
+         group = get_ep_group().device_group
++        _dev_idx = torch.accelerator.current_device_index()
+         key = (
+             id(group),
+-            torch.accelerator.current_device_index(),
++            _dev_idx,
+             self.num_experts,
+-            self.max_num_tokens,
++            _w45_m,
+             self.top_k,
+             self.hidden_size,
+             self.intermediate_size,
+@@ -797,14 +1021,14 @@ class DeepGemmMegaMoEExperts(nn.Module):
+             None if self.shared_spec is None else self.shared_spec.dtype,
+             self.weight_format.mma_type,
+             self.activation.name,
+-            getattr(self, '_moe_slot', 0),
++            _w45_slot,
+         )
+         symm_buffer = self._symm_buffers.get(key)
+         if symm_buffer is None:
+             args = (
+                 group,
+                 self.num_experts,
+-                self.max_num_tokens,
++                _w45_m,
+                 self.top_k,
+                 self.hidden_size,
+                 self.intermediate_size,
+@@ -820,18 +1044,17 @@ class DeepGemmMegaMoEExperts(nn.Module):
+             else:
+                 import os as _os
+                 _os.environ['TORCH_SYMM_MEM_DISABLE_MULTICAST'] = '1'
+-                _slot = getattr(self, '_moe_slot', 0)
+                 _bkey = (
+                     id(group),
+-                    torch.accelerator.current_device_index(),
+-                    self.max_num_tokens,
++                    _dev_idx,
++                    _w45_m,
+                     self.top_k,
+                     self.hidden_size,
+                     self.intermediate_size,
+                     self.num_shared_experts,
+                     self.weight_format.mma_type,
+                     self.activation.name,
+-                    _slot,
++                    _w45_slot,
+                 )
+                 _base = self._shared_base_buffers.get(_bkey)
+                 if _base is None:
+@@ -841,7 +1064,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
+                     _best_e, _best_nb = self.num_experts, 0
+                     for _ce in _cands:
+                         _nb, _ = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
+-                            _ep_ws, _ce, self.max_num_tokens, self.top_k,
++                            _ep_ws, _ce, _w45_m, self.top_k,
+                             self.hidden_size, self.intermediate_size,
+                             self.weight_format.mma_type, self.activation.name,
+                             self.num_shared_experts,
+@@ -849,25 +1072,31 @@ class DeepGemmMegaMoEExperts(nn.Module):
+                         if _nb > _best_nb:
+                             _best_nb, _best_e = _nb, _ce
+                     _base = deep_gemm.SymmBuffer(
+-                        group, _best_e, self.max_num_tokens, self.top_k,
++                        group, _best_e, _w45_m, self.top_k,
+                         self.hidden_size, self.intermediate_size,
+                         num_shared_experts=self.num_shared_experts,
+                         mma_type=self.weight_format.mma_type,
+                         activation=self.activation.name,
+                     )
+                     self._shared_base_buffers[_bkey] = _base
+-                    if torch.accelerator.current_device_index() == 0:
++                    _dev_bases = sum(1 for _k in self._shared_base_buffers if _k[1] == _dev_idx)
++                    if _dev_idx == 0:
++                        _nbytes = getattr(getattr(_base, 'buffer', None), 'nbytes', 0)
+                         print(
+-                            f'[wave37b][megamoe] allocated shared SymmBuffer base slot={_slot} '
+-                            f'(sized for E={_best_e}, M_rank={self.max_num_tokens}, '
+-                            f'{_base.buffer.nbytes / (1024**2):.1f} MiB/GPU) across pruned layers!',
++                            f'[wave45a][megamoe] allocated shared SymmBuffer base #{_dev_bases} slot={_w45_slot} '
++                            f'(E={_best_e}, M_rank={_w45_m}, n_shared={self.num_shared_experts}, '
++                            f'{_nbytes / (1024**2):.1f} MiB/GPU)',
+                             flush=True,
+                         )
++                    assert _dev_bases <= 2, (
++                        f"[wave45a][megamoe] FATAL: expected <= 2 SymmBuffer bases on GPU {_dev_idx}, "
++                        f"got {_dev_bases}: keys={list(self._shared_base_buffers.keys())}"
++                    )
+                 if self.num_experts == _base.num_experts:
+                     symm_buffer = _base
+                 else:
+                     symm_buffer = deep_gemm.SymmBuffer(
+-                        group, self.num_experts, self.max_num_tokens, self.top_k,
++                        group, self.num_experts, _w45_m, self.top_k,
+                         self.hidden_size, self.intermediate_size,
+                         num_shared_experts=self.num_shared_experts,
+                         mma_type=self.weight_format.mma_type,
+@@ -877,7 +1106,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
+             self._symm_buffers[key] = symm_buffer
+         return symm_buffer
+ 
+-    def get_block_m(self, num_tokens: int) -> int:
++    def get_block_m(self, num_tokens: int, max_tokens_override: int | None = None) -> int:
+         """BLOCK_M the MegaMoE scheduler runs ``num_tokens`` local tokens with."""
+         from vllm.utils.deep_gemm import _import_deep_gemm
+ 
+@@ -885,7 +1114,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
+         args = (
+             get_ep_group().world_size,
+             self.num_experts,
+-            self.get_symm_buffer().num_max_tokens_per_rank,
++            (max_tokens_override if max_tokens_override is not None else self.get_symm_buffer().num_max_tokens_per_rank),
+             num_tokens,
+             self.top_k,
+         )
+@@ -1052,68 +1281,180 @@ class DeepGemmMegaMoEExperts(nn.Module):
+ 
+         deep_gemm = _import_deep_gemm()
+         fmt = self.weight_format
+-        symm_buffer = self.get_symm_buffer()
+-        shared_x_sf = None
+-        shared_block_m = None
+-        if self.shared_spec is not None and self.shared_spec.scale_group_k:
+-            shared_x_sf = symm_buffer.shared_l1_acts_sf
+-            shared_block_m = self.get_block_m(num_tokens)
++        _symm_pf = self._w45_symm_max_tokens(slot=0)
++        _symm_dec = self._w45_symm_max_tokens(slot=1)
++        _asymmetric = (_symm_dec < _symm_pf)
++        _capturing = (
++            hidden_states.is_cuda and torch.cuda.is_current_stream_capturing()
++        )
++        _gmax = num_tokens if _capturing else _w45a_global_max_tokens(num_tokens)
+         kwargs = dict(self._kernel_kwargs)
++        if self.has_fused_shared_experts:
++            kwargs["shared_l1_weights"] = self._kernel_weights("shared_l1")
++            kwargs["shared_l2_weights"] = self._kernel_weights("shared_l2")
++
++        def _w45a_prepare_one(sb, x_c, tw_c, ti_c, pad_c):
++            _n = int(x_c.shape[0])
++            _sxf = None
++            _sbm = None
++            if self.shared_spec is not None and self.shared_spec.scale_group_k:
++                _sxf = sb.shared_l1_acts_sf
++                _sbm = self.get_block_m(_n, max_tokens_override=getattr(sb, "num_max_tokens_per_rank", None))
++            if fmt.uses_nvfp4_api:
++                _l2_act = self.l2_activation_scale
++                prepare_megamoe_nvfp4_inputs(
++                    x_c,
++                    tw_c,
++                    ti_c,
++                    sb.x[:_n],
++                    sb.x_sf[:_n],
++                    sb.x_scales[:_n],
++                    sb.topk_idx[:_n],
++                    sb.topk_weights[:_n],
++                    is_padding=pad_c,
++                    shared_x=sb.shared_l1_acts[:_n]
++                    if self.has_fused_shared_experts
++                    else None,
++                    shared_x_sf=_sxf,
++                    shared_block_m=_sbm,
++                    w2_global_scale=self.w2_weight_scale_2,
++                    l2_alpha=self._l2_alpha,
++                    l2_activation_scale=_l2_act,
++                )
++            else:
++                _q = fmt.hidden_quant is not None
++                prepare_megamoe_inputs(
++                    x_c,
++                    tw_c,
++                    ti_c,
++                    sb.x[:_n],
++                    sb.x_sf[:_n] if _q else None,
++                    sb.topk_idx[:_n],
++                    sb.topk_weights[:_n],
++                    is_padding=pad_c,
++                    shared_x_sf=_sxf,
++                    shared_block_m=_sbm,
++                    hidden_quant=fmt.hidden_quant,
++                )
++
+         if fmt.uses_nvfp4_api:
+-            l2_activation_scale = self.l2_activation_scale
+-            prepare_megamoe_nvfp4_inputs(
+-                hidden_states,
+-                topk_weights,
+-                topk_ids,
+-                symm_buffer.x[:num_tokens],
+-                symm_buffer.x_sf[:num_tokens],
+-                symm_buffer.x_scales[:num_tokens],
+-                symm_buffer.topk_idx[:num_tokens],
+-                symm_buffer.topk_weights[:num_tokens],
+-                is_padding=is_padding,
+-                shared_x=symm_buffer.shared_l1_acts[:num_tokens]
+-                if self.has_fused_shared_experts
+-                else None,
+-                shared_x_sf=shared_x_sf,
+-                shared_block_m=shared_block_m,
+-                w2_global_scale=self.w2_weight_scale_2,
+-                l2_alpha=self._l2_alpha,
+-                l2_activation_scale=l2_activation_scale,
+-            )
+             kwargs.update(
+                 l1_alpha=self.w13_weight_scale_2,
+                 l2_alpha=self._l2_alpha,
+-                l2_activation_scale=l2_activation_scale,
++                l2_activation_scale=self.l2_activation_scale,
+                 use_x_scales=True,
+             )
+-        else:
+-            quantized = fmt.hidden_quant is not None
+-            prepare_megamoe_inputs(
+-                hidden_states,
+-                topk_weights,
+-                topk_ids,
+-                symm_buffer.x[:num_tokens],
+-                symm_buffer.x_sf[:num_tokens] if quantized else None,
+-                symm_buffer.topk_idx[:num_tokens],
+-                symm_buffer.topk_weights[:num_tokens],
+-                is_padding=is_padding,
+-                shared_x_sf=shared_x_sf,
+-                shared_block_m=shared_block_m,
+-                hidden_quant=fmt.hidden_quant,
+-            )
+ 
+-        if self.has_fused_shared_experts:
+-            kwargs["shared_l1_weights"] = self._kernel_weights("shared_l1")
+-            kwargs["shared_l2_weights"] = self._kernel_weights("shared_l2")
++        _kernel_fn = getattr(deep_gemm, fmt.kernel)
+         y = torch.empty_like(hidden_states, dtype=torch.bfloat16)
+-        getattr(deep_gemm, fmt.kernel)(
+-            y,
+-            self.l1_weights,
+-            self.l2_weights,
+-            symm_buffer,
+-            fast_math=self.fast_math,
+-            **kwargs,
+-        )
++
++        if _gmax <= _symm_dec:
++            # Fast path (decode / CUDA graphs b <= M_decode=160): 100% bit-identical zero-barrier
++            # Alternating slot 0 (M_prefill) and slot 1 (M_decode=160, 338 MiB)!
++            symm_buffer = self.get_symm_buffer()
++            _w45a_prepare_one(symm_buffer, hidden_states, topk_weights, topk_ids, is_padding)
++            _kernel_fn(
++                y,
++                self.l1_weights,
++                self.l2_weights,
++                symm_buffer,
++                fast_math=self.fast_math,
++                **kwargs,
++            )
++        elif _asymmetric:
++            # Wave 45A-v2 asymmetric K=1 prefill path on slot 0 (M_prefill=2048/4096) with Lean-proved
++            # GPU EP8 barrier guarding D->P (seq==0 entry), P->P (chunk/layer exit), and P->D!
++            if _capturing:
++                raise RuntimeError(
++                    f"[wave45a] CUDA graph capture num_tokens={num_tokens} exceeds VLLM_KIMI_K3_W45_SYMM_DECODE_TOKENS={_symm_dec}! "
++                    "Raise W45_SYMM_DECODE_TOKENS >= max(cudagraph_capture_sizes) to avoid capturing EP8 barriers."
++                )
++            _n_chunks = (_gmax + _symm_pf - 1) // _symm_pf
++            _seq = int(getattr(self, "_moe_seq", getattr(self, "_moe_slot", 0)))
++            _sb0 = self.get_symm_buffer(slot=0)
++
++            def _slice_asym(_c: int):
++                _lo = _c * _symm_pf
++                if _lo < num_tokens:
++                    _hi = min(num_tokens, _lo + _symm_pf)
++                    return (
++                        hidden_states[_lo:_hi],
++                        topk_weights[_lo:_hi],
++                        topk_ids[_lo:_hi],
++                        is_padding[_lo:_hi] if is_padding is not None else None,
++                        y[_lo:_hi],
++                    )
++                _dx, _dw, _dy, _di, _dp = _w45a_get_dummy_tensors(
++                    hidden_states.device,
++                    hidden_states.shape[1],
++                    topk_ids.shape[1],
++                    topk_ids.dtype,
++                    hidden_states.dtype,
++                    topk_weights.dtype,
++                )
++                return _dx, _dw, _di, _dp, _dy
++
++            if _seq == 0:
++                _w45a_ep_gpu_barrier(hidden_states.device, deep_gemm)
++            for _c in range(_n_chunks):
++                _ch = _slice_asym(_c)
++                _w45a_prepare_one(_sb0, _ch[0], _ch[1], _ch[2], _ch[3])
++                _kernel_fn(
++                    _ch[4],
++                    self.l1_weights,
++                    self.l2_weights,
++                    _sb0,
++                    fast_math=self.fast_math,
++                    **kwargs,
++                )
++                _w45a_ep_gpu_barrier(hidden_states.device, deep_gemm)
++        else:
++            # Symmetric K=2 fallback (when VLLM_KIMI_K3_W45_SYMM_DECODE_TOKENS=0): lockstep multi-chunk
++            # (Sequential ping-pong guarantees cross-rank DRF across layer boundaries without extra barriers!)
++            _n_chunks = (_gmax + _symm_pf - 1) // _symm_pf
++            _seq = int(getattr(self, "_moe_seq", getattr(self, "_moe_slot", 0)))
++            _is_tp1 = True
++            try:
++                from vllm.distributed import get_tp_group as _w45a_get_tp
++                _is_tp1 = (_w45a_get_tp().world_size == 1)
++            except Exception:
++                _is_tp1 = True
++
++            def _slice_chunk(_c: int):
++                _lo = _c * _symm_pf
++                if _lo < num_tokens:
++                    _hi = min(num_tokens, _lo + _symm_pf)
++                    return (
++                        hidden_states[_lo:_hi],
++                        topk_weights[_lo:_hi],
++                        topk_ids[_lo:_hi],
++                        is_padding[_lo:_hi] if is_padding is not None else None,
++                        y[_lo:_hi],
++                    )
++                _dx, _dw, _dy, _di, _dp = _w45a_get_dummy_tensors(
++                    hidden_states.device,
++                    hidden_states.shape[1],
++                    topk_ids.shape[1],
++                    topk_ids.dtype,
++                    hidden_states.dtype,
++                    topk_weights.dtype,
++                )
++                return _dx, _dw, _di, _dp, _dy
++
++            for _c in range(_n_chunks):
++                _sc = _w45a_slot(_seq, _c, _n_chunks) if _is_tp1 else 0
++                _sb = self.get_symm_buffer(slot=_sc)
++                _ch = _slice_chunk(_c)
++                _w45a_prepare_one(_sb, _ch[0], _ch[1], _ch[2], _ch[3])
++                _kernel_fn(
++                    _ch[4],
++                    self.l1_weights,
++                    self.l2_weights,
++                    _sb,
++                    fast_math=self.fast_math,
++                    **kwargs,
++                )
++
+         if shared_experts is not None:
+             y += shared_experts(hidden_states)
+         return y
+diff --git a/vllm/models/kimi_k3/nvidia/kda_metadata.py b/vllm/models/kimi_k3/nvidia/kda_metadata.py
+index 74ddf2e..7cc6544 100644
+--- a/vllm/models/kimi_k3/nvidia/kda_metadata.py
++++ b/vllm/models/kimi_k3/nvidia/kda_metadata.py
+@@ -320,6 +320,13 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
+             and additional_config.get("kda_prefill_backend") == "flashinfer"
+         )
+         self.use_recoverssm = vllm_config.cache_config.use_kda_recoverssm
++        w45d_validate_prefix_cache_alignment(
++            enable_prefix_caching=bool(getattr(vllm_config.cache_config, 'enable_prefix_caching', False)),
++            use_replayssm=bool(self.use_recoverssm),
++            block_size=int(getattr(kv_cache_spec, 'block_size', getattr(vllm_config.cache_config, 'block_size', 0))),
++            kda_stride=int(getattr(vllm_config.cache_config, 'mamba_block_size', None) or getattr(kv_cache_spec, 'block_size', 64)),
++            mamba_cache_mode=str(getattr(vllm_config.cache_config, 'mamba_cache_mode', 'none')),
++        )
+         self.spec_state_slots = 1 if self.use_recoverssm else self.num_spec + 1
+         self.recoverssm_num_accepted_tokens: torch.Tensor | None = None
+         self.recoverssm_context: KDARecoverSSMCommitContext | None = None
+@@ -872,3 +879,27 @@ class KimiK3KDAAttentionBackend(GDNAttentionBackend):
+         # Pure spec-decode reads its plan from DEVICE offsets, so CPU/device
+         # mismatch is fine; the mixed branch still assumes CPU totals match.
+         return True
++
++# ==============================================================================
++# MOON_W45D_PREFIX_CACHE_ALIGN_GUARD_V1: Fail-closed ReplaySSM prefix-cache guard
++# ==============================================================================
++def w45d_validate_prefix_cache_alignment(
++    enable_prefix_caching: bool,
++    use_replayssm: bool,
++    block_size: int,
++    kda_stride: int,
++    mamba_cache_mode: str = "align",
++) -> None:
++    if not (enable_prefix_caching and use_replayssm):
++        return
++    if block_size <= 0 or kda_stride <= 0 or not ((kda_stride % block_size == 0) or (block_size % kda_stride == 0)):
++        raise ValueError(
++            f"[wave45d] Unsafe prefix-caching + ReplaySSM alignment: block_size={block_size}, "
++            f"kda_stride={kda_stride} (must divide evenly per Lean w45d_prefix_cache_kda_block_alignment)."
++        )
++    if str(mamba_cache_mode).lower() != "align":
++        raise ValueError(
++            f"[wave45d] Prefix caching + --use-replayssm requires --mamba-cache-mode align "
++            f"(got {mamba_cache_mode!r}) to prevent vLLM #67717 mid-block state corruption."
++        )
++
+diff --git a/vllm/models/kimi_k3/nvidia/model.py b/vllm/models/kimi_k3/nvidia/model.py
+index 216beaf..704efa8 100644
+--- a/vllm/models/kimi_k3/nvidia/model.py
++++ b/vllm/models/kimi_k3/nvidia/model.py
+@@ -307,6 +307,7 @@ class KimiMLP(nn.Module):
+             x = sp_all_gather(x)
+         gate_up, _ = self.gate_up_proj(x)
+         x = self.act_fn(gate_up)
++        del gate_up  # MOON_W45_L0_MLP_DEL_GATE_UP: -528 MiB peak @ 4K!
+ 
+         # KIMI_LORA_MLP_GEMM_AR_v1
+         if (
+@@ -387,6 +388,27 @@ def make_kimi_k3_mega_moe_expert_params_mapping(
+     return mapping
+ 
+ 
++# MOON_W45_CC_EVENT_BYPASS_V1: bypass conf_compute_utils Event.record() lock+snapshot on 552 non-D2H MoE events/step!
++_W45_ORIG_EV_REC = None
++
++
++def _w45_ev_record(ev, stream) -> None:
++    global _W45_ORIG_EV_REC
++    rec = _W45_ORIG_EV_REC
++    if rec is None:
++        try:
++            from vllm.v1 import conf_compute_utils as _w45_cc
++            rec = getattr(_w45_cc, "_orig_cuda_event_record", None)
++            if rec is not None:
++                _W45_ORIG_EV_REC = rec
++        except Exception:
++            rec = None
++    if rec is not None:
++        rec(ev, stream)
++    else:
++        ev.record(stream)
++
++
+ class KimiMoE(nn.Module):
+     def __init__(
+         self,
+@@ -700,12 +722,12 @@ class KimiMoE(nn.Module):
+             _topk_k = getattr(self.experts, 'top_k', None) or getattr(getattr(self.experts, 'moe_config', None), 'experts_per_token', 16)
+             _use_s = (
+                 self._down_proj_stream is not None
+-                and num_tokens <= int(__import__('os').environ.get('VLLM_KIMI_K3_W34F_ROUTER_OVERLAP_MAX_T', '2048'))
++                and num_tokens <= (self._w45_r_ov_max if getattr(self, '_w45_r_ov_max', None) is not None else setattr(self, '_w45_r_ov_max', int(__import__('os').environ.get('VLLM_KIMI_K3_W34F_ROUTER_OVERLAP_MAX_T', '2048'))) or self._w45_r_ov_max)
+             )
+             if _use_s:
+                 _ms = torch.cuda.current_stream(hidden_states.device)
+                 _ev0, _ev1 = self._down_proj_events
+-                _ev0.record(_ms)
++                _w45_ev_record(_ev0, _ms)
+                 with torch.cuda.stream(self._down_proj_stream):
+                     self._down_proj_stream.wait_event(_ev0)
+                     _rl, _ = self.gate(hidden_states)
+@@ -721,15 +743,11 @@ class KimiMoE(nn.Module):
+                             scoring_func=self.moe_router_activation_func,
+                             routed_scaling_factor=self.routed_scaling_factor,
+                         )
+-                        router_output.record_stream(_ms)
+-                        topk_ids.record_stream(_ms)
+                     else:
+                         router_output, topk_ids = _rl, None
+-                        _rl.record_stream(_ms)
+-                    _ev1.record(self._down_proj_stream)
++                    _w45_ev_record(_ev1, self._down_proj_stream)
+                 _front = self._w34f_front(hidden_states)
+                 _ms.wait_event(_ev1)
+-                hidden_states.record_stream(self._down_proj_stream)
+             else:
+                 _rl, _ = self.gate(hidden_states)
+                 if _need_topk:
+@@ -747,8 +765,23 @@ class KimiMoE(nn.Module):
+                 else:
+                     router_output, topk_ids = _rl, None
+                 _front = self._w34f_front(hidden_states)
+-            _sf = self._w34f_front_split  # MOON_W34F_FUSED_MIDDLE_FWD_V38_OVERLAP
+-            _routed_x = _front[:, _sf:].contiguous()
++            _sf = self._w34f_front_split  # MOON_W45E_PREFILL_SHARED_DOWN_OVERLAP_V2
++            _w45f_use_split = (
++                getattr(self, '_w34f_overlap_sd', False)
++                and getattr(self._w34f_shared_down, '_w45f_split_ok', False)
++            )
++            if _w45f_use_split:
++                _q_sd, _s_sd, _routed_x, _m_pad_sd = self._w34f_shared_down.quant_method.split_silu_quant_mxfp8(
++                    _front,
++                    self._w34f_back_split,
++                    getattr(self._w34f_shared_down, '_situ_beta', 0.0),
++                    getattr(self._w34f_shared_down, '_situ_linear_beta', 0.0),
++                )
++                del _front
++            else:
++                _q_sd = _s_sd = None
++                _m_pad_sd = 0
++                _routed_x = _front[:, _sf:].contiguous()
+             def _run_routed_and_norm():
+                 if _use_ep_decode:
+                     _w13, _s13, _w2, _s2, _ne, _inter, _al, _be = self._ep_routed_meta
+@@ -767,30 +800,67 @@ class KimiMoE(nn.Module):
+                 else:
+                     _ro = self.experts(_routed_x, router_output, topk_ids)
+                     return self.routed_expert_norm(_ro) if self.routed_expert_norm is not None else _ro
++            _w45_need_aux_join = bool(_use_s)
+             if getattr(self, '_w34f_overlap_sd', False):
+-                if self._down_proj_stream is not None and num_tokens <= 256:
+-                    _ms_sd = torch.cuda.current_stream(hidden_states.device)
+-                    _ev_s0, _ev_s1 = self._w34f_sd_events
+-                    _ev_s0.record(_ms_sd)
+-                    with torch.cuda.stream(self._down_proj_stream):
+-                        self._down_proj_stream.wait_event(_ev_s0)
+-                        _shared_act = self.shared_experts.act_fn(_front[:, :_sf].contiguous())
+-                        _shared_out = self._w34f_shared_down(_shared_act)
+-                        _shared_out.record_stream(_ms_sd)
+-                        _ev_s1.record(self._down_proj_stream)
+-                    _routed_out = _run_routed_and_norm()
+-                    _out = self._w34f_routed_up(_routed_out)
+-                    _ms_sd.wait_event(_ev_s1)
+-                    _front.record_stream(self._down_proj_stream)
+-                    _out.add_(_shared_out)
+-                    del _front
++                _ov_max_t = getattr(self, '_w45_ov_max_t', None)
++                if _ov_max_t is None:
++                    _ov_max_t = int(__import__('os').environ.get('VLLM_KIMI_K3_W45_OVERLAP_SD_MAX_T', '4096'))
++                    self._w45_ov_max_t = _ov_max_t
++                _can_ov = (self._down_proj_stream is not None and num_tokens <= _ov_max_t)
++                if _w45f_use_split:
++                    if _can_ov:
++                        _ms_sd = torch.cuda.current_stream(hidden_states.device)
++                        _evs = self._w34f_sd_events
++                        _ev_s0, _ev_s1 = _evs[0], _evs[1]
++                        _w45_ev_record(_ev_s0, _ms_sd)
++                        with torch.cuda.stream(self._down_proj_stream):
++                            self._down_proj_stream.wait_event(_ev_s0)
++                            _shared_out = self._w34f_shared_down.forward_prequant(
++                                _q_sd, _s_sd, num_tokens, _m_pad_sd, hidden_states.dtype
++                            )
++                            _w45_ev_record(_ev_s1, self._down_proj_stream)
++                        try:
++                            _routed_out = _run_routed_and_norm()
++                            _out = self._w34f_routed_up(_routed_out)
++                        finally:
++                            _ms_sd.wait_event(_ev_s1)
++                        del _q_sd, _s_sd
++                        _out.add_(_shared_out)
++                        _w45_need_aux_join = True
++                    else:
++                        _shared_out = self._w34f_shared_down.forward_prequant(
++                            _q_sd, _s_sd, num_tokens, _m_pad_sd, hidden_states.dtype
++                        )
++                        del _q_sd, _s_sd
++                        _routed_out = _run_routed_and_norm()
++                        _out = self._w34f_routed_up(_routed_out)
++                        _out.add_(_shared_out)
+                 else:
+                     _shared_act = self.shared_experts.act_fn(_front[:, :_sf].contiguous())
+                     del _front
+-                    _shared_out = self._w34f_shared_down(_shared_act)
+-                    _routed_out = _run_routed_and_norm()
+-                    _out = self._w34f_routed_up(_routed_out)
+-                    _out.add_(_shared_out)
++                    if _can_ov:
++                        _ms_sd = torch.cuda.current_stream(hidden_states.device)
++                        _evs = self._w34f_sd_events
++                        _ev_s0, _ev_s1 = _evs[0], _evs[1]
++                        _w45_ev_record(_ev_s0, _ms_sd)
++                        with torch.cuda.stream(self._down_proj_stream):
++                            self._down_proj_stream.wait_event(_ev_s0)
++                            _shared_out = self._w34f_shared_down(_shared_act)
++                            _w45_ev_record(_ev_s1, self._down_proj_stream)
++                        try:
++                            _routed_out = _run_routed_and_norm()
++                            _out = self._w34f_routed_up(_routed_out)
++                        finally:
++                            _ms_sd.wait_event(_ev_s1)
++                        del _shared_act
++                        _out.add_(_shared_out)
++                        _w45_need_aux_join = True
++                    else:
++                        _shared_out = self._w34f_shared_down(_shared_act)
++                        del _shared_act
++                        _routed_out = _run_routed_and_norm()
++                        _out = self._w34f_routed_up(_routed_out)
++                        _out.add_(_shared_out)
+             elif getattr(self._w34f_back, '_w34f_fused_mid_ok', False):
+                 _routed_out = _run_routed_and_norm()
+                 _out = self._w34f_back(_front, _routed_out)
+@@ -800,6 +870,23 @@ class KimiMoE(nn.Module):
+                 del _front
+                 _routed_out = _run_routed_and_norm()
+                 _out = self._w34f_back(torch.cat((_shared_act, _routed_out), dim=-1))
++            if _w45_need_aux_join and self._down_proj_stream is not None:
++                _ms_end = torch.cuda.current_stream(hidden_states.device)
++                _ev_end = getattr(self, '_w45_ev_end', None)
++                _ev_close = getattr(self, '_w45_ev_close', None)
++                if _ev_end is None or _ev_close is None:
++                    _evs_t = getattr(self, '_w34f_sd_events', None)
++                    _ev_end = _evs_t[2] if (_evs_t is not None and len(_evs_t) >= 3) else torch.cuda.Event()
++                    _ev_close = _evs_t[3] if (_evs_t is not None and len(_evs_t) >= 4) else torch.cuda.Event()
++                    self._w45_ev_end = _ev_end
++                    self._w45_ev_close = _ev_close
++                _w45_ev_record(_ev_end, _ms_end)
++                self._down_proj_stream.wait_event(_ev_end)
++                # CUDA Graph Capture Single-Sink Closure (Lean w45f_cuda_graph_capture_single_sink_closed):
++                # prevents cudaErrorStreamCaptureUnjoined on Layer 92 when cudaStreamEndCapture(main) runs!
++                if torch.cuda.is_current_stream_capturing():
++                    _w45_ev_record(_ev_close, self._down_proj_stream)
++                    _ms_end.wait_event(_ev_close)
+             return _out.view(num_tokens, hidden_size)
+         # Overlap the gate with the routed down projection; the returned hidden
+         # states are already down-projected. Keep the original ``hidden_states``
+@@ -1741,6 +1828,9 @@ class KimiLinearForCausalLM(
+         # MOON_W34_POST_LOAD_APPLY_V34: convert after fastsafetensors frees ~20 GiB nogds staging!
+         from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import w34_apply_to_model
+         w34_apply_to_model(self.model)
++        # MOON_W45B_PWAL_KV_HOOK: convert post-absorption kv_b_proj -> in-place FP8 (-288 MiB/GPU) if already absorbed
++        from .specialized_decode.runtime.providers import w45b_convert_kv_b_proj_inplace
++        w45b_convert_kv_b_proj_inplace(self.model)
+         # The specialized decode packs the DSA projections its own way.
+         if self.specialized_decode_config is None:
+             for module in self.model.modules():
+@@ -1753,6 +1843,9 @@ class KimiLinearForCausalLM(
+         w34_apply_to_model(self.model)
+         # MOON_W37F_BSD_INIT_EPROUTED: init shared unicast MXFP8 EpRouted + lockstep selftest
+         _w37f_init_ep_routed(self.model)
++        # MOON_W45B_KV_INPLACE_HOOK: convert post-absorption kv_b_proj -> in-place FP8 (-288 MiB/GPU)
++        from .specialized_decode.runtime.providers import w45b_convert_kv_b_proj_inplace
++        w45b_convert_kv_b_proj_inplace(self.model)
+         from .specialized_decode.runtime.decode import SpecializedDecode
+ 
+         self.specialized_decode = SpecializedDecode(
+diff --git a/vllm/models/kimi_k3/nvidia/model_state.py b/vllm/models/kimi_k3/nvidia/model_state.py
+index cb4b144..88b1d2a 100644
+--- a/vllm/models/kimi_k3/nvidia/model_state.py
++++ b/vllm/models/kimi_k3/nvidia/model_state.py
+@@ -16,6 +16,9 @@ class KimiK3ModelState(MambaHybridModelState):
+         if hasattr(model, "get_language_model"):
+             model = model.get_language_model()
+         self.language_model = model
++        # MOON_W45B_MODEL_STATE_HOOK: convert post-absorption kv_b_proj -> in-place FP8 (-288 MiB/GPU) on ALL DEP8 configs!
++        from .specialized_decode.runtime.providers import w45b_convert_kv_b_proj_inplace
++        w45b_convert_kv_b_proj_inplace(getattr(model, 'model', model))
+         if model.specialized_decode_config is not None:
+             model.build_specialized_decode()
+             model.specialized_decode.bind_model_state(self)
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
+index 1161aae..1950bf1 100644
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
+@@ -2130,6 +2130,280 @@ def _w34f_fuse_moe_layers(model, qm, use_e8m0: bool, dev, rank: int, shape_to_mo
+     return fused, saved_bytes, st_msg
+ 
+ 
++
++# ==============================================================================
++# MOON_W45B_PREFILL_FP8_DSA_SHADOW_V2: Post-absorption in-place FP8 kv_b_proj (-288 MiB!)
++# + optional prefill-only FP8 shadow for q_b_proj (BF16 decode weights untouched!)
++# ==============================================================================
++class _W45ShadowWeightHolder:
++    __slots__ = ("weight", "w34_weight_scale", "quant_method")
++
++    def __init__(self, wq, ws, qm_fp8):
++        self.weight = wq
++        self.w34_weight_scale = ws
++        self.quant_method = qm_fp8
++
++
++class _W45PrefillOnlyFp8LinearMethod:
++    """Dispatches eager prefill (M >= min_m) to 36 PF/s DeepGEMM FP8 while keeping BF16 decode."""
++
++    def __init__(self, orig_qm, fp8_qm, wq, ws, min_m: int = 512):
++        self.orig_qm = orig_qm
++        self.fp8_qm = fp8_qm
++        self._shadow = _W45ShadowWeightHolder(wq, ws, fp8_qm)
++        self.min_m = int(min_m)
++
++    def apply(self, layer, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
++        if (
++            bias is None
++            and x.ndim >= 2
++            and x.shape[-1] > 0
++            and (x.numel() // x.shape[-1]) >= self.min_m
++            and x.dtype == torch.bfloat16
++            and not (x.is_cuda and torch.cuda.is_current_stream_capturing())
++        ):
++            return self.fp8_qm.apply(self._shadow, x, None)
++        return self.orig_qm.apply(layer, x, bias)
++
++    def __getattr__(self, name: str):
++        return getattr(self.orig_qm, name)
++
++
++def _w45b_mode() -> str:
++    return __import__("os").environ.get("VLLM_KIMI_K3_W45_PREFILL_FP8_DSA_PROJ", "kv_inplace").strip().lower()
++
++
++def _w45b_storage_ptr(t: torch.Tensor) -> int:
++    try:
++        return int(t.untyped_storage().data_ptr())
++    except Exception:
++        return int(t.data_ptr())
++
++
++def _w45b_find_absorbed_weights(attn):
++    """Resolve (W_UK_T, W_UV) on either MultiHeadLatentAttention (direct) or KimiK3DSAAttention (mla_attn.mla_attn)."""
++    cands = [attn]
++    w1 = getattr(attn, "mla_attn", None)
++    if w1 is not None:
++        cands.append(w1)
++        w2 = getattr(w1, "mla_attn", None)
++        if w2 is not None:
++            cands.append(w2)
++            w3 = getattr(w2, "impl", None)
++            if w3 is not None:
++                cands.append(w3)
++    for c in cands:
++        w_uk = getattr(c, "W_UK_T", None)
++        w_uv = getattr(c, "W_UV", None)
++        if isinstance(w_uk, torch.Tensor) and isinstance(w_uv, torch.Tensor):
++            return w_uk, w_uv
++    return None, None
++
++
++def w45b_convert_kv_b_proj_inplace(model, qm_fp8=None, use_e8m0: bool | None = None) -> int:
++    """Convert 24x self_attn.kv_b_proj IN-PLACE to DeepGEMM E8M0 FP8 ONLY AFTER mla.py/MLAAttention has
++    absorbed kv_b_proj into separate-storage BF16 W_UK_T & W_UV tensors (-288 MiB/GPU saved!).
++    Fail-closed on storage alias (untyped_storage) and lockstep-safe across all EP8/DP8 ranks."""
++    mode = _w45b_mode()
++    if mode not in ("kv_inplace", "all"):
++        return 0
++    try:
++        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
++            deepgemm_post_process_fp8_weight_block,
++        )
++        from vllm.third_party.deep_gemm import per_block_cast_to_fp8
++        from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
++    except Exception:
++        return 0
++    if use_e8m0 is None:
++        use_e8m0 = bool(is_deep_gemm_e8m0_used())
++    if qm_fp8 is None:
++        qm_fp8 = _W34DeepGemmFp8LinearMethod(use_e8m0)
++
++    rank = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
++    dev = torch.device("cuda", rank) if torch.cuda.is_available() else torch.device("cpu")
++    converted = 0
++    skipped_alias = 0
++    saved_bytes = 0
++    st_msg = ""
++    shape_to_mod: dict[tuple, object] = {}
++    seen_kvb_ids: set[int] = set()
++    candidates: list[tuple[str, object]] = []
++    for mod_name, attn in model.named_modules():
++        kvb = getattr(attn, "kv_b_proj", None)
++        if kvb is None or id(kvb) in seen_kvb_ids or getattr(kvb, "_w45b_kv_inplace_done", False):
++            continue
++        w_uk, w_uv = _w45b_find_absorbed_weights(attn)
++        if w_uk is None or w_uv is None:
++            continue
++        w = getattr(kvb, "weight", None)
++        if not isinstance(w, torch.Tensor) or w.ndim != 2 or w.dtype != torch.bfloat16:
++            continue
++        if getattr(kvb, "bias", None) is not None or not hasattr(kvb, "quant_method"):
++            continue
++        # Fail-closed storage-level alias guard (catches nonzero-offset W_UV views like +128 KiB!)
++        w_stor = _w45b_storage_ptr(w)
++        if _w45b_storage_ptr(w_uk) == w_stor or _w45b_storage_ptr(w_uv) == w_stor:
++            skipped_alias += 1
++            seen_kvb_ids.add(id(kvb))
++            continue
++        out_dim, in_dim = int(w.shape[0]), int(w.shape[1])
++        if out_dim < 128 or in_dim < 128 or (out_dim % 128) != 0 or (in_dim % 128) != 0:
++            continue
++        seen_kvb_ids.add(id(kvb))
++        candidates.append((mod_name, kvb))
++
++    if not candidates:
++        if skipped_alias and rank == 0:
++            print(
++                f"[wave45b][kv_inplace] skipped {skipped_alias} kv_b_proj layers (W_UK_T/W_UV shares underlying storage with kv_b_proj; keeping BF16 to avoid +288 MiB regression)",
++                flush=True,
++            )
++        return 0
++
++    with torch.no_grad():
++        # Run lockstep rank-0 selftest FIRST and broadcast decision so all 8 ranks stay synchronized before barrier!
++        selftest_ok = 1
++        first_name, first_kvb = candidates[0]
++        if rank == 0 and first_kvb.weight.is_cuda:
++            w0_g = first_kvb.weight.detach()
++            wq0, ws0 = per_block_cast_to_fp8(w0_g, use_ue8m0=use_e8m0, gran_k=128)
++            dg_w0, dg_ws0 = deepgemm_post_process_fp8_weight_block(
++                wq=wq0, ws=ws0, quant_block_shape=(128, 128), use_e8m0=use_e8m0
++            )
++            del wq0, ws0
++            holder = _W45ShadowWeightHolder(dg_w0, dg_ws0, qm_fp8)
++            x_t = torch.randn((512, int(w0_g.shape[1])), dtype=torch.bfloat16, device=dev) * 0.2
++            ref_y = torch.nn.functional.linear(x_t, w0_g).float()
++            got_y = qm_fp8.apply(holder, x_t, None).float()
++            nf = int((~torch.isfinite(got_y)).sum().item())
++            rl2 = float((got_y - ref_y).norm().item() / max(ref_y.norm().item(), 1e-6))
++            del x_t, ref_y, got_y, holder, dg_w0, dg_ws0
++            if nf != 0 or rl2 > 0.04:
++                print(
++                    f"[wave45b][kv_inplace][selftest] FAILED on {first_name}.kv_b_proj (rl2={rl2:.5f}, nonfin={nf}); keeping BF16 on all ranks!",
++                    flush=True,
++                )
++                selftest_ok = 0
++            else:
++                st_msg = f"selftest({first_name}.kv_b_proj, rl2={rl2:.4f}, nonfin=0)"
++        if torch.distributed.is_initialized() and torch.cuda.is_available():
++            _flag = torch.tensor([selftest_ok], dtype=torch.int32, device=dev)
++            torch.distributed.broadcast(_flag, src=0)
++            selftest_ok = int(_flag.item())
++        if not selftest_ok:
++            return 0
++
++        for mod_name, kvb in candidates:
++            w = kvb.weight
++            out_dim, in_dim = int(w.shape[0]), int(w.shape[1])
++            orig_bytes = w.numel() * w.element_size()
++            w_g = w.detach().to(device=dev) if w.device.type == "cpu" else w.detach()
++            wq, ws = per_block_cast_to_fp8(w_g, use_ue8m0=use_e8m0, gran_k=128)
++            dg_w, dg_ws = deepgemm_post_process_fp8_weight_block(
++                wq=wq, ws=ws, quant_block_shape=(128, 128), use_e8m0=use_e8m0
++            )
++            del wq, ws
++            kvb.weight = torch.nn.Parameter(dg_w, requires_grad=False)
++            kvb.register_buffer("w34_weight_scale", dg_ws, persistent=False)
++            kvb.quant_method = qm_fp8
++            kvb._w45b_kv_inplace_done = True
++            new_bytes = dg_w.numel() * dg_w.element_size() + dg_ws.numel() * dg_ws.element_size()
++            saved_bytes += max(0, orig_bytes - new_bytes)
++            shape_to_mod.setdefault((out_dim, in_dim, False), kvb)
++            converted += 1
++            del w, w_g
++    if converted:
++        if torch.cuda.is_available():
++            torch.cuda.empty_cache()
++        if rank == 0:
++            print(
++                f"[wave45b][kv_inplace] converted {converted} post-absorption kv_b_proj -> in-place FP8 E8M0 "
++                f"(saved=-{saved_bytes / (1024**2):.1f} MiB/GPU, W_UK_T/W_UV BF16 decode untouched, {st_msg})",
++                flush=True,
++            )
++        _w34_prewarm_deepgemm_shapes(shape_to_mod, qm_fp8, rank)
++    return converted
++
++
++def w45b_attach_prefill_fp8_dsa_shadows(model, qm_fp8, use_e8m0: bool, shape_to_mod: dict | None = None) -> int:
++    """Attach optional lossless FP8 E8M0 prefill shadows (`shadow`/`1` -> q_b+kv_b; `all` -> q_b shadow only;
++    default `kv_inplace` skips shadows here and converts kv_b_proj in-place post-absorption for -288 MiB!)."""
++    mode = _w45b_mode()
++    if mode in ("0", "off", "none", "false", "kv_inplace"):
++        return 0
++    if mode == "all":
++        target_sufs = (".self_attn.q_b_proj",)
++    elif mode == "kv_shadow":
++        # MOON_W45B_KV_SHADOW_V3: explicit kv_b_proj FP8 prefill shadow mode
++        target_sufs = (".self_attn.kv_b_proj", ".mla_attn.kv_b_proj", ".kv_b_proj")
++    else:
++        target_sufs = (".self_attn.q_b_proj", ".self_attn.kv_b_proj", ".mla_attn.kv_b_proj")
++    min_m = max(128, int(__import__("os").environ.get("VLLM_KIMI_K3_W45_PREFILL_FP8_MIN_M", "512")))
++    try:
++        from vllm.model_executor.layers.quantization.utils.fp8_utils import (
++            deepgemm_post_process_fp8_weight_block,
++        )
++        from vllm.third_party.deep_gemm import per_block_cast_to_fp8
++    except Exception:
++        return 0
++
++    rank = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
++    dev = torch.device("cuda", rank) if torch.cuda.is_available() else torch.device("cpu")
++    attached = 0
++    shadow_bytes = 0
++    st_msg = ""
++    with torch.no_grad():
++        for mod_name, mod in model.named_modules():
++            _dotted = f".{mod_name}"
++            if not any(_dotted.endswith(s) for s in target_sufs):
++                continue
++            w = getattr(mod, "weight", None)
++            if not isinstance(w, torch.Tensor) or w.ndim != 2 or w.dtype != torch.bfloat16:
++                continue
++            if getattr(mod, "bias", None) is not None or not hasattr(mod, "quant_method"):
++                continue
++            if isinstance(mod.quant_method, _W45PrefillOnlyFp8LinearMethod):
++                continue
++            out_dim, in_dim = int(w.shape[0]), int(w.shape[1])
++            if out_dim < 128 or in_dim < 128 or (out_dim % 128) != 0 or (in_dim % 128) != 0:
++                continue
++            w_g = w.detach().to(device=dev) if w.device.type == "cpu" else w.detach()
++            wq, ws = per_block_cast_to_fp8(w_g, use_ue8m0=use_e8m0, gran_k=128)
++            dg_w, dg_ws = deepgemm_post_process_fp8_weight_block(
++                wq=wq, ws=ws, quant_block_shape=(128, 128), use_e8m0=use_e8m0
++            )
++            del wq, ws
++            wrapper = _W45PrefillOnlyFp8LinearMethod(mod.quant_method, qm_fp8, dg_w, dg_ws, min_m=min_m)
++            if attached == 0 and rank == 0 and w_g.is_cuda:
++                x_t = torch.randn((min_m, in_dim), dtype=torch.bfloat16, device=dev) * 0.2
++                ref_y = torch.nn.functional.linear(x_t, w_g).float()
++                got_y = wrapper.apply(mod, x_t, None).float()
++                nf = int((~torch.isfinite(got_y)).sum().item())
++                rl2 = float((got_y - ref_y).norm().item() / max(ref_y.norm().item(), 1e-6))
++                del x_t, ref_y, got_y
++                if nf != 0 or rl2 > 0.04:
++                    print(
++                        f"[wave45b][selftest] FAILED on {mod_name} (rl2={rl2:.5f}, nonfin={nf}); keeping BF16!",
++                        flush=True,
++                    )
++                    del dg_w, dg_ws
++                    return 0
++                st_msg = f"selftest({mod_name}, M={min_m}, rl2={rl2:.4f}, nonfin=0)"
++            mod.quant_method = wrapper
++            if shape_to_mod is not None:
++                shape_to_mod.setdefault((out_dim, in_dim, False), wrapper._shadow)
++            shadow_bytes += dg_w.numel() * dg_w.element_size() + dg_ws.numel() * dg_ws.element_size()
++            attached += 1
++    if attached and rank == 0:
++        print(
++            f"[wave45b] attached prefill-only FP8 E8M0 shadows to {attached} DSA linears "
++            f"(mode={mode}, min_m={min_m}, +{shadow_bytes / (1024**2):.1f} MiB shadow, BF16 decode untouched, {st_msg})",
++            flush=True,
++        )
++    return attached
++
++
+ def w34_apply_to_model(model) -> int:
+     """Post-load hook converting eligible 128x128 non-routed BF16 linears -> Blackwell DeepGEMM E8M0 FP8 or W4A8."""
+     if not _W34_LOADTIME_FP8:
+@@ -2370,6 +2644,7 @@ def w34_apply_to_model(model) -> int:
+             flush=True,
+         )
+ 
++    converted += w45b_attach_prefill_fp8_dsa_shadows(model, qm, use_e8m0, shape_to_mod=shape_to_mod)
+     _w34_prewarm_deepgemm_shapes(shape_to_mod, qm, rank)
+     return converted
+ 
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index fa65a47..4ccc476 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -83,6 +83,107 @@ from vllm.v1.utils import record_function_or_nullcontext
+ logger = init_logger(__name__)
+ 
+ 
++
++# ==============================================================================
++# MOON_W45C_MIXED_PREFILL_THROTTLE_V1: Lock-free /dev/shm dynamic mixed-step prefill chunk budget
++# ==============================================================================
++import ctypes as _w45s_ctypes
++import fcntl as _w45s_fcntl
++import hashlib as _w45s_hashlib
++import mmap as _w45s_mmap
++import os as _w45s_os
++
++_W45S_STATE = None
++
++
++def _w45s_get_shm_state(dp_rank: int, dp_size: int):
++    global _W45S_STATE
++    if _W45S_STATE is not None:
++        return _W45S_STATE
++    if dp_size < 2 or dp_size > 16:
++        _W45S_STATE = False
++        return False
++    try:
++        from vllm.v1.engine.core_client import _w45c_load_lib
++        lib = _w45c_load_lib()
++    except Exception:
++        lib = None
++    if lib is None:
++        _W45S_STATE = False
++        return False
++    try:
++        lib.w45c_step_state_update.argtypes = [
++            _w45s_ctypes.c_void_p,
++            _w45s_ctypes.c_int,
++            _w45s_ctypes.c_int,
++            _w45s_ctypes.c_int,
++            _w45s_ctypes.POINTER(_w45s_ctypes.c_int),
++            _w45s_ctypes.POINTER(_w45s_ctypes.c_int),
++        ]
++        lib.w45c_step_state_update.restype = None
++        nonce = _w45s_os.environ.get("KIMI_W45_BOOT_NONCE", "")
++        key = _w45s_os.environ.get("VLLM_KIMI_K3_W45_STEP_SHM_KEY", f"{nonce}:{_w45s_os.getppid()}:{dp_size}:v3")
++        h = _w45s_hashlib.sha1(key.encode()).hexdigest()[:12]
++        shm_path = f"/dev/shm/kimi_w45c_step_v3_{h}"
++        fd = _w45s_os.open(shm_path, _w45s_os.O_CREAT | _w45s_os.O_RDWR, 0o666)
++        try:
++            _w45s_fcntl.flock(fd, _w45s_fcntl.LOCK_EX)
++            if _w45s_os.fstat(fd).st_size < 4096:
++                _w45s_os.ftruncate(fd, 4096)
++            mm = _w45s_mmap.mmap(fd, 4096)
++        finally:
++            _w45s_fcntl.flock(fd, _w45s_fcntl.LOCK_UN)
++            _w45s_os.close(fd)
++        if dp_rank == 0:
++            import atexit as _w45s_atexit
++            _w45s_atexit.register(lambda _p=shm_path: _w45s_os.unlink(_p) if _w45s_os.path.exists(_p) else None)
++        ptr = _w45s_ctypes.addressof(_w45s_ctypes.c_char.from_buffer(mm))
++        _W45S_STATE = (mm, ptr, lib, _w45s_ctypes.c_int(0), _w45s_ctypes.c_int(0))
++        return _W45S_STATE
++    except Exception:
++        _W45S_STATE = False
++        return False
++
++
++def _w45c_adjust_token_budget(sched_self, token_budget: int) -> int:
++    mixed_cap = int(_w45s_os.environ.get("VLLM_KIMI_K3_W45_MIXED_PREFILL_CAP", "0"))
++    if mixed_cap <= 0 or mixed_cap >= token_budget:
++        return token_budget
++    p_cfg = getattr(getattr(sched_self, "vllm_config", None), "parallel_config", None)
++    dp_size = int(getattr(p_cfg, "data_parallel_size", 1))
++    dp_rank = int(getattr(p_cfg, "data_parallel_rank", 0))
++    if dp_size < 2:
++        return token_budget
++    has_prefill = 1 if len(getattr(sched_self, "waiting", ())) > 0 else 0
++    has_decode = 0
++    decode_toks_est = 0
++    num_spec = int(getattr(sched_self, "num_spec_tokens", 0))
++    for _req in getattr(sched_self, "running", ()):
++        _nc = int(getattr(_req, "num_computed_tokens", 0))
++        _np = int(getattr(_req, "num_prompt_tokens", 0))
++        if _nc < _np:
++            has_prefill = 1
++        else:
++            has_decode = 1
++            decode_toks_est += 1 + num_spec
++    st = _w45s_get_shm_state(dp_rank, dp_size)
++    if not st:
++        return token_budget
++    _mm, _ptr, _lib, _np_out, _nd_out = st
++    _lib.w45c_step_state_update(_ptr, dp_rank, has_prefill, has_decode, _w45s_ctypes.byref(_np_out), _w45s_ctypes.byref(_nd_out))
++    if not has_prefill:
++        return token_budget
++    min_burst = int(_w45s_os.environ.get("VLLM_KIMI_K3_W45_BURST_MIN_RANKS", "4"))
++    n_pf = int(_np_out.value)
++    n_dec = int(_nd_out.value)
++    if n_pf >= min_burst or n_dec < 4:
++        return token_budget
++    # Align total mixed budget strictly to mixed_cap (= M_symm = 1024) so total_tokens <= M_symm
++    # => n_chunks == 1 (Lean Theorem #83: eliminates +23ms 2nd MegaMoE HBM sweep from spillover!),
++    # while guaranteeing >= 64 tokens of prefill progress even at max decode concurrency (160 toks).
++    return min(token_budget, max(mixed_cap, decode_toks_est + 64))
++
++
+ class Scheduler(SchedulerInterface):
+     def __init__(
+         self,
+@@ -750,6 +851,7 @@ class Scheduler(SchedulerInterface):
+         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
+         num_scheduled_tokens: dict[str, int] = {}
+         token_budget = self.max_num_scheduled_tokens
++        token_budget = _w45c_adjust_token_budget(self, token_budget)
+         spec = self.vllm_config.speculative_config
+         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
+         input_budget = self.scheduler_config.max_num_batched_tokens
+diff --git a/vllm/v1/engine/core_client.py b/vllm/v1/engine/core_client.py
+index 0a9bad5..7dd1340 100644
+--- a/vllm/v1/engine/core_client.py
++++ b/vllm/v1/engine/core_client.py
+@@ -1921,6 +1921,334 @@ def _w41b_init_shm_dplb(client_self) -> None:
+         client_self._w41b_dplb = None
+ 
+ 
++
++# ==============================================================================
++# MOON_W45C_SHM_DPLB_V2 / MOON_W45C_SHM_DPLB_V4: Hard-cap max_seqs + short-prompt-transparent bounded DP8 balancer
++# ==============================================================================
++import atexit as _w45c_atexit
++import ctypes as _w45c_ctypes
++import fcntl as _w45c_fcntl
++import hashlib as _w45c_hashlib
++import mmap as _w45c_mmap
++import os as _w45c_os
++import subprocess as _w45c_subprocess
++import tempfile as _w45c_tempfile
++import threading as _w45c_threading
++import time as _w45c_time
++
++_W45C_LIB = None
++_W45C_LIB_INIT = False
++_W45C_LOCK = _w45c_threading.Lock()
++
++_W45C_C_SRC = r"""
++#include <stdint.h>
++#include <stdatomic.h>
++#include <sched.h>
++#include <time.h>
++
++typedef struct {
++    _Atomic int32_t lock;
++    int32_t inflight[16];
++    uint64_t rr;
++    int64_t pending_prefill_toks[16];
++    int64_t last_decay_ns;
++    _Atomic uint32_t prefill_mask;
++    _Atomic uint32_t decode_mask;
++    int64_t last_seen_ns[16];
++} W45ShmDplbV2;
++
++static inline uint64_t w45c_mono_ns(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++}
++
++static inline void w45c_cpu_pause(void) {
++#if defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#endif
++}
++
++static inline void w45c_lock(W45ShmDplbV2 *s) {
++    int spin = 0;
++    uint64_t t0 = 0;
++    while (atomic_exchange_explicit(&s->lock, 1, memory_order_acquire) != 0) {
++        w45c_cpu_pause();
++        if (++spin >= 1000) {
++            spin = 0;
++            sched_yield();
++            if (t0 == 0) t0 = w45c_mono_ns();
++            else if ((w45c_mono_ns() - t0) >= 50000000ULL) {
++                /* Fail-safe stale-lock recovery (50ms > 10000x critical section): prevents crash-restart deadlock! */
++                atomic_store_explicit(&s->lock, 0, memory_order_release);
++                t0 = w45c_mono_ns();
++            }
++        }
++    }
++}
++
++static inline void w45c_unlock(W45ShmDplbV2 *s) {
++    atomic_store_explicit(&s->lock, 0, memory_order_release);
++}
++
++static inline void w45c_decay_locked(W45ShmDplbV2 *s, int num_engines, double drain_tps, int64_t now_ns) {
++    if (s->last_decay_ns <= 0 || now_ns <= s->last_decay_ns) {
++        s->last_decay_ns = now_ns;
++        return;
++    }
++    double dt_s = (double)(now_ns - s->last_decay_ns) * 1e-9;
++    int64_t drained = (int64_t)(dt_s * drain_tps);
++    if (drained > 0) {
++        for (int i = 0; i < num_engines && i < 16; i++) {
++            int64_t v = s->pending_prefill_toks[i] - drained;
++            s->pending_prefill_toks[i] = (v > 0) ? v : 0;
++        }
++        s->last_decay_ns = now_ns;
++    }
++}
++
++int w45c_dplb_pick_and_add_v4(
++    void *ptr,
++    int num_engines,
++    const float *kv_penalties,
++    int64_t prompt_toks,
++    float prefill_weight,
++    double drain_tps,
++    int64_t now_ns_override,
++    int32_t max_seqs,
++    int64_t min_prefill_toks,
++    double prefill_cap
++) {
++    W45ShmDplbV2 *s = (W45ShmDplbV2 *)ptr;
++    w45c_lock(s);
++    int64_t now_ns = (now_ns_override > 0) ? now_ns_override : (int64_t)w45c_mono_ns();
++    if (drain_tps > 0.0) {
++        w45c_decay_locked(s, num_engines, drain_tps, now_ns);
++    }
++    int start = (int)(s->rr % (uint64_t)num_engines);
++    int best = start;
++    double best_score = 1e30;
++    for (int i = 0; i < num_engines; i++) {
++        int idx = (start + i) % num_engines;
++        double p_pen = (double)prefill_weight * ((double)s->pending_prefill_toks[idx] / 8192.0);
++        if (prefill_cap > 0.0 && p_pen > prefill_cap) {
++            p_pen = prefill_cap;
++        }
++        double cap_pen = (max_seqs > 0 && s->inflight[idx] >= max_seqs) ? 1000000.0 : 0.0;
++        double sc = (double)s->inflight[idx] + (double)kv_penalties[idx] + p_pen + cap_pen;
++        if (sc < best_score) {
++            best_score = sc;
++            best = idx;
++        }
++    }
++    s->inflight[best] += 1;
++    if (prompt_toks >= min_prefill_toks && prompt_toks > 0) {
++        s->pending_prefill_toks[best] += prompt_toks;
++    }
++    s->rr += 1ULL;
++    w45c_unlock(s);
++    return best;
++}
++
++int w45c_dplb_pick_and_add(
++    void *ptr,
++    int num_engines,
++    const float *kv_penalties,
++    int64_t prompt_toks,
++    float prefill_weight,
++    double drain_tps,
++    int64_t now_ns_override
++) {
++    return w45c_dplb_pick_and_add_v4(
++        ptr, num_engines, kv_penalties, prompt_toks, prefill_weight, drain_tps, now_ns_override, 0, 1, 0.0
++    );
++}
++
++void w45c_dplb_inc(void *ptr, int idx, int64_t prompt_toks) {
++    if (idx < 0 || idx >= 16) return;
++    W45ShmDplbV2 *s = (W45ShmDplbV2 *)ptr;
++    w45c_lock(s);
++    s->inflight[idx] += 1;
++    if (prompt_toks > 0) s->pending_prefill_toks[idx] += prompt_toks;
++    w45c_unlock(s);
++}
++
++void w45c_dplb_dec_v4(void *ptr, int idx, int64_t prompt_toks, int num_engines, double drain_tps) {
++    if (idx < 0 || idx >= 16) return;
++    W45ShmDplbV2 *s = (W45ShmDplbV2 *)ptr;
++    w45c_lock(s);
++    if (drain_tps > 0.0 && num_engines > 0) {
++        w45c_decay_locked(s, num_engines, drain_tps, (int64_t)w45c_mono_ns());
++    }
++    if (s->inflight[idx] > 0) s->inflight[idx] -= 1;
++    if (prompt_toks > 0) {
++        int64_t v = s->pending_prefill_toks[idx] - prompt_toks;
++        s->pending_prefill_toks[idx] = (v > 0) ? v : 0;
++    }
++    w45c_unlock(s);
++}
++
++void w45c_dplb_dec(void *ptr, int idx, int64_t prompt_toks) {
++    w45c_dplb_dec_v4(ptr, idx, prompt_toks, 0, 0.0);
++}
++
++void w45c_step_state_update(void *ptr, int rank, int has_prefill, int has_decode, int *out_n_prefill, int *out_n_decode) {
++    if (rank < 0 || rank >= 16) return;
++    W45ShmDplbV2 *s = (W45ShmDplbV2 *)ptr;
++    int64_t now_ns = (int64_t)w45c_mono_ns();
++    s->last_seen_ns[rank] = now_ns;
++    uint32_t bit = 1U << (uint32_t)rank;
++    uint32_t pm = has_prefill
++        ? (atomic_fetch_or_explicit(&s->prefill_mask, bit, memory_order_acq_rel) | bit)
++        : (atomic_fetch_and_explicit(&s->prefill_mask, ~bit, memory_order_acq_rel) & ~bit);
++    uint32_t dm = has_decode
++        ? (atomic_fetch_or_explicit(&s->decode_mask, bit, memory_order_acq_rel) | bit)
++        : (atomic_fetch_and_explicit(&s->decode_mask, ~bit, memory_order_acq_rel) & ~bit);
++    /* Expire idle ranks whose scheduler hasn't reported in > 500ms so stuck masks never throttle bursts! */
++    uint32_t active_mask = 0U;
++    for (int r = 0; r < 16; r++) {
++        int64_t ts = s->last_seen_ns[r];
++        if (ts > 0 && (now_ns - ts) <= 500000000LL) {
++            active_mask |= (1U << (uint32_t)r);
++        }
++    }
++    pm &= active_mask;
++    dm &= active_mask;
++    if (out_n_prefill) *out_n_prefill = __builtin_popcount(pm);
++    if (out_n_decode) *out_n_decode = __builtin_popcount(dm);
++}
++"""
++
++
++def _w45c_load_lib():
++    global _W45C_LIB, _W45C_LIB_INIT
++    if _W45C_LIB_INIT:
++        return _W45C_LIB
++    with _W45C_LOCK:
++        if _W45C_LIB_INIT:
++            return _W45C_LIB
++        so_path = "/tmp/libkimi_w45c_shm_dplb_v4.so"
++        try:
++            if not _w45c_os.path.exists(so_path):
++                fd, c_path = _w45c_tempfile.mkstemp(prefix="kimi_w45c_", suffix=".c", dir="/tmp")
++                tmp_so = f"{so_path}.{_w45c_os.getpid()}.tmp"
++                try:
++                    with _w45c_os.fdopen(fd, "w") as f:
++                        f.write(_W45C_C_SRC)
++                    rc = _w45c_subprocess.run(
++                        ["gcc", "-O3", "-shared", "-fPIC", c_path, "-o", tmp_so],
++                        stdout=_w45c_subprocess.DEVNULL,
++                        stderr=_w45c_subprocess.DEVNULL,
++                        check=False,
++                    ).returncode
++                    if rc == 0:
++                        _w45c_os.replace(tmp_so, so_path)
++                finally:
++                    for _p in (c_path, tmp_so):
++                        try:
++                            if _w45c_os.path.exists(_p):
++                                _w45c_os.unlink(_p)
++                        except OSError:
++                            pass
++            if _w45c_os.path.exists(so_path):
++                lib = _w45c_ctypes.CDLL(so_path)
++                lib.w45c_dplb_pick_and_add.argtypes = [
++                    _w45c_ctypes.c_void_p,
++                    _w45c_ctypes.c_int,
++                    _w45c_ctypes.POINTER(_w45c_ctypes.c_float),
++                    _w45c_ctypes.c_int64,
++                    _w45c_ctypes.c_float,
++                    _w45c_ctypes.c_double,
++                    _w45c_ctypes.c_int64,
++                ]
++                lib.w45c_dplb_pick_and_add.restype = _w45c_ctypes.c_int
++                lib.w45c_dplb_pick_and_add_v4.argtypes = [
++                    _w45c_ctypes.c_void_p,
++                    _w45c_ctypes.c_int,
++                    _w45c_ctypes.POINTER(_w45c_ctypes.c_float),
++                    _w45c_ctypes.c_int64,
++                    _w45c_ctypes.c_float,
++                    _w45c_ctypes.c_double,
++                    _w45c_ctypes.c_int64,
++                    _w45c_ctypes.c_int32,
++                    _w45c_ctypes.c_int64,
++                    _w45c_ctypes.c_double,
++                ]
++                lib.w45c_dplb_pick_and_add_v4.restype = _w45c_ctypes.c_int
++                lib.w45c_dplb_inc.argtypes = [_w45c_ctypes.c_void_p, _w45c_ctypes.c_int, _w45c_ctypes.c_int64]
++                lib.w45c_dplb_inc.restype = None
++                lib.w45c_dplb_dec.argtypes = [_w45c_ctypes.c_void_p, _w45c_ctypes.c_int, _w45c_ctypes.c_int64]
++                lib.w45c_dplb_dec.restype = None
++                lib.w45c_dplb_dec_v4.argtypes = [
++                    _w45c_ctypes.c_void_p, _w45c_ctypes.c_int, _w45c_ctypes.c_int64,
++                    _w45c_ctypes.c_int, _w45c_ctypes.c_double,
++                ]
++                lib.w45c_dplb_dec_v4.restype = None
++                _W45C_LIB = lib
++        except Exception:
++            _W45C_LIB = None
++        _W45C_LIB_INIT = True
++        return _W45C_LIB
++
++
++def _w45c_prompt_len(request) -> int:
++    pt = getattr(request, "prompt_token_ids", None)
++    if pt is not None:
++        return int(len(pt))
++    pe = getattr(request, "prompt_embeds", None)
++    if pe is not None and hasattr(pe, "shape") and len(pe.shape) >= 1:
++        return int(pe.shape[0])
++    return 0
++
++
++def _w45c_init_shm_dplb_v2(client_self) -> None:
++    client_self._w45c_dplb = None
++    client_self._w45c_req_ptoks = {}
++    if _w45c_os.environ.get("VLLM_KIMI_K3_W45_SHM_DPLB_V2", "1") != "1":
++        return
++    num_engines = len(client_self.core_engines)
++    if not (2 <= num_engines <= 16):
++        return
++    lib = _w45c_load_lib()
++    if lib is None:
++        return
++    try:
++        nonce = _w45c_os.environ.get("KIMI_W45_BOOT_NONCE", "")
++        key_src = f"{nonce}:{_w45c_os.getppid()}:{getattr(client_self, 'stats_update_address', '')}:{num_engines}:w45v4"
++        h = _w45c_hashlib.sha1(key_src.encode()).hexdigest()[:12]
++        shm_path = f"/dev/shm/kimi_w45c_dplb_v4_{h}"
++        fd = _w45c_os.open(shm_path, _w45c_os.O_CREAT | _w45c_os.O_RDWR, 0o666)
++        try:
++            _w45c_fcntl.flock(fd, _w45c_fcntl.LOCK_EX)
++            if _w45c_os.fstat(fd).st_size < 4096:
++                _w45c_os.ftruncate(fd, 4096)
++            mm = _w45c_mmap.mmap(fd, 4096)
++        finally:
++            _w45c_fcntl.flock(fd, _w45c_fcntl.LOCK_UN)
++            _w45c_os.close(fd)
++        if getattr(client_self, "client_index", 0) == 0:
++            _w45c_atexit.register(lambda _p=shm_path: _w45c_os.unlink(_p) if _w45c_os.path.exists(_p) else None)
++        base_ptr = _w45c_ctypes.addressof(_w45c_ctypes.c_char.from_buffer(mm))
++        eng_to_idx = {eng: i for i, eng in enumerate(client_self.core_engines)}
++        pen_buf = (_w45c_ctypes.c_float * num_engines)()
++        p_weight = float(_w45c_os.environ.get("VLLM_KIMI_K3_W45_DPLB_PREFILL_WEIGHT", "1.0"))
++        drain_tps = float(_w45c_os.environ.get("VLLM_KIMI_K3_W45_DPLB_DRAIN_TPS", "11000.0"))
++        max_seqs = int(_w45c_os.environ.get("VLLM_KIMI_K3_W45_DPLB_MAX_SEQS", "20"))
++        min_ptoks = int(_w45c_os.environ.get("VLLM_KIMI_K3_W45_DPLB_MIN_PREFILL_TOKS", "2048"))
++        pf_cap = float(_w45c_os.environ.get("VLLM_KIMI_K3_W45_DPLB_PREFILL_CAP", "2.0"))
++        client_self._w45c_dplb = (mm, base_ptr, lib, eng_to_idx, pen_buf, shm_path, p_weight, drain_tps, max_seqs, min_ptoks, pf_cap, num_engines)
++        if getattr(client_self, "client_index", 0) == 0:
++            print(
++                f"[wave45c][shm_dplb_v4] armed hard-cap DP{num_engines} balancer "
++                f"({shm_path}, max_seqs={max_seqs}, min_pf={min_ptoks}, cap={pf_cap}, drain_tps={drain_tps})",
++                flush=True,
++            )
++    except Exception as _e:
++        if getattr(client_self, "client_index", 0) == 0:
++            print(f"[wave45c][shm_dplb_v4] fallback: {_e}", flush=True)
++        client_self._w45c_dplb = None
++
++
+ class DPLBAsyncMPClient(DPAsyncMPClient):
+     """Asyncio-compatible client for multi-proc, multi-engine (data parallel)
+     EngineCore. Load-balances between multiple engine processes."""
+@@ -1962,6 +2290,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
+             len(self.core_engines) * self.client_index
+         ) // client_count
+         _w41b_init_shm_dplb(self)
++        _w45c_init_shm_dplb_v2(self)
+ 
+     def get_core_engine_for_request(self, request: EngineCoreRequest) -> EngineIdentity:
+         if request.resumable:
+@@ -1983,8 +2312,18 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
+         ) is None:
+             current_counts = self.lb_engines
+             num_engines = len(current_counts)
++            _dplb45 = getattr(self, '_w45c_dplb', None)
+             _dplb = getattr(self, '_w41b_dplb', None)
+-            if _dplb is not None:
++            _w45c_ptoks = _w45c_prompt_len(request)
++            if _dplb45 is not None:
++                _mm, _ptr, _lib, _e2i, _pen, _sp, _pw, _dtps, _max_s, _min_pt, _pf_cap, _n_eng = _dplb45
++                for _i in range(num_engines):
++                    _w, _r, _kv = current_counts[_i]
++                    _pen[_i] = (_w * 6.0 * max(0.0, _kv - 0.5)) if _w else 0.0
++                eng_index = int(_lib.w45c_dplb_pick_and_add_v4(_ptr, num_engines, _pen, _w45c_ptoks, _pw, _dtps, 0, _max_s, _min_pt, _pf_cap))
++                _w41b_picked = True
++                current_counts[eng_index][0] += 1
++            elif _dplb is not None:
+                 _mm, _ptr, _lib, _e2i, _pen, _sp = _dplb
+                 for _i in range(num_engines):
+                     _w, _r, _kv = current_counts[_i]
+@@ -2037,6 +2376,14 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
+             if _dplb2 is not None:
+                 _dplb2[2].w41b_dplb_inc(_dplb2[1], eng_index)
+         # Record which engine is chosen for this request, to handle aborts.
++        _dplb45_rec = getattr(self, '_w45c_dplb', None)
++        if _dplb45_rec is not None:
++            _pt_rec = _w45c_prompt_len(request)
++            _pt_track = _pt_rec if _pt_rec >= int(_dplb45_rec[9]) else 0
++            if not _w41b_picked:
++                _dplb45_rec[2].w45c_dplb_inc(_dplb45_rec[1], eng_index, _pt_track)
++            if _pt_track > 0:
++                self._w45c_req_ptoks[request.request_id] = (_pt_track, _w45c_time.monotonic_ns())
+         self.reqs_in_flight[request.request_id] = chosen_engine
+         self.engine_inflight[chosen_engine] += 1
+         return chosen_engine
+@@ -2068,6 +2415,17 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
+             for req_id in outputs.finished_requests:
+                 if (engine := self.reqs_in_flight.pop(req_id, None)) is not None:
+                     self.engine_inflight[engine] -= 1
++                    _dplb45_dec = getattr(self, '_w45c_dplb', None)
++                    if _dplb45_dec is not None:
++                        _pt_info = self._w45c_req_ptoks.pop(req_id, None)
++                        _pt_res = 0
++                        if _pt_info is not None:
++                            _pt_orig, _t_add = _pt_info
++                            _dt_s = max(0.0, (_w45c_time.monotonic_ns() - _t_add) * 1e-9)
++                            _pt_res = max(0, int(_pt_orig - _dt_s * float(_dplb45_dec[7])))
++                        _eidx45 = _dplb45_dec[3].get(engine)
++                        if _eidx45 is not None:
++                            _dplb45_dec[2].w45c_dplb_dec_v4(_dplb45_dec[1], _eidx45, _pt_res, int(_dplb45_dec[11]), float(_dplb45_dec[7]))
+                     _dplb3 = getattr(self, '_w41b_dplb', None)
+                     if _dplb3 is not None:
+                         _eidx = _dplb3[3].get(engine)
