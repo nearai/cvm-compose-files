@@ -1,0 +1,543 @@
+--- /dev/null
++++ b/vllm_near_async_engram.py
+@@ -0,0 +1,516 @@
++import ctypes
++import os
++import subprocess
++import threading
++import time
++import torch
++import triton
++import triton.language as tl
++
++_C_SRC = r"""
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <omp.h>
++
++static int near_engram_async_threads(void) {
++    static int cached = 0;
++    if (cached == 0) {
++        const char* env = getenv("VLLM_NEAR_ENGRAM_ASYNC_OMP_THREADS");
++        if (!env) env = getenv("VLLM_NEAR_ENGRAM_OMP_THREADS");
++        int n = env ? atoi(env) : 8;
++        if (n < 1) n = 1;
++        if (n > 16) n = 16;
++        cached = n;
++    }
++    return cached;
++}
++
++typedef struct {
++    uint64_t key;
++    int32_t val;
++    uint32_t gen;
++} Slot;
++
++typedef struct {
++    Slot* ht;
++    int64_t cap;
++    uint32_t gen;
++    int64_t* ul;
++    uint8_t* uo;
++    int32_t* li;
++    int64_t nt_cap;
++} HeadScratch;
++
++static HeadScratch* g_hs = NULL;
++static int64_t g_nheads = 0;
++
++static inline int64_t align16(int64_t x) { return (x + 15) & ~15LL; }
++
++static void ensure_scratch(int64_t total_heads, int64_t nt) {
++    int64_t cap = 64;
++    while (cap < nt * 2) cap <<= 1;
++    if (total_heads > g_nheads) {
++        HeadScratch* nh = (HeadScratch*)calloc((size_t)total_heads, sizeof(HeadScratch));
++        if (g_hs) {
++            memcpy(nh, g_hs, (size_t)g_nheads * sizeof(HeadScratch));
++            free(g_hs);
++        }
++        g_hs = nh;
++        g_nheads = total_heads;
++    }
++    for (int64_t h = 0; h < total_heads; ++h) {
++        HeadScratch* s = &g_hs[h];
++        if (s->cap < cap) {
++            free(s->ht);
++            s->ht = (Slot*)calloc((size_t)cap, sizeof(Slot));
++            s->cap = cap;
++            s->gen = 1;
++        }
++        if (s->nt_cap < nt) {
++            int64_t ncap = nt < 4096 ? 4096 : nt;
++            free(s->ul); free(s->uo); free(s->li);
++            s->ul = (int64_t*)malloc((size_t)ncap * sizeof(int64_t));
++            s->uo = (uint8_t*)malloc((size_t)ncap * sizeof(uint8_t));
++            s->li = (int32_t*)malloc((size_t)ncap * sizeof(int32_t));
++            s->nt_cap = ncap;
++        }
++    }
++}
++
++static inline void copy_row(
++    uint8_t* __restrict__ dst_v, uint8_t* __restrict__ dst_s,
++    const uint8_t* __restrict__ w_ptr, const uint8_t* __restrict__ s_ptr,
++    int64_t r, int64_t dim, int64_t nb
++) {
++    memcpy(dst_v, w_ptr + r * dim, (size_t)dim);
++    if (nb == 8) {
++        *(uint64_t*)dst_s = ((const uint64_t*)s_ptr)[r];
++    } else if (nb == 4) {
++        *(uint32_t*)dst_s = ((const uint32_t*)s_ptr)[r];
++    } else {
++        memcpy(dst_s, s_ptr + r * nb, (size_t)nb);
++    }
++}
++
++void gather_direct_1layer(
++    const int32_t* __restrict__ ids,
++    int64_t nt, int64_t num_layers, int64_t total_cols,
++    int64_t dim, int64_t nb, int64_t pf_dist,
++    int64_t l_idx, int64_t hstart, int64_t heads, int64_t vstart, int64_t vlen,
++    const uint8_t* __restrict__ w_ptr, const uint8_t* __restrict__ s_ptr,
++    uint8_t* __restrict__ ov, uint8_t* __restrict__ os, uint8_t* __restrict__ oo
++) {
++    const int64_t ntot = nt * heads;
++    const int64_t row_stride = num_layers * total_cols;
++    const int64_t loff = l_idx * total_cols + hstart;
++    int nth = (ntot >= 2048) ? near_engram_async_threads() : 4;
++    #pragma omp parallel num_threads(nth)
++    {
++        int tid = omp_get_thread_num();
++        int nthr = omp_get_num_threads();
++        int64_t s = (ntot * tid) / nthr;
++        int64_t e = (ntot * (tid + 1)) / nthr;
++        for (int64_t idx = s; idx < e; ++idx) {
++            if (pf_dist > 0 && idx + pf_dist < e) {
++                int64_t pidx = idx + pf_dist;
++                int64_t pt = pidx / heads;
++                int64_t ph = pidx - pt * heads;
++                int64_t pid = (int64_t)ids[pt * row_stride + loff + ph];
++                int64_t ploc = pid - vstart;
++                if (ploc >= 0 && ploc < vlen) {
++                    __builtin_prefetch(w_ptr + ploc * dim, 0, 0);
++                    __builtin_prefetch(w_ptr + ploc * dim + 128, 0, 0);
++                    __builtin_prefetch(s_ptr + ploc * nb, 0, 0);
++                }
++            }
++            int64_t t = idx / heads;
++            int64_t h = idx - t * heads;
++            int64_t id = (int64_t)ids[t * row_stride + loff + h];
++            int64_t loc = id - vstart;
++            if (loc >= 0 && loc < vlen) {
++                copy_row(ov + idx * dim, os + idx * nb, w_ptr, s_ptr, loc, dim, nb);
++                oo[idx] = 1;
++            } else {
++                oo[idx] = 0;
++            }
++        }
++    }
++}
++
++void gather_dedup_1layer(
++    const int32_t* __restrict__ ids,
++    int64_t nt, int64_t num_layers, int64_t total_cols,
++    int64_t dim, int64_t nb, int64_t pf_dist,
++    int64_t l_idx, int64_t hstart, int64_t heads, int64_t vstart, int64_t vlen,
++    const uint8_t* __restrict__ w_ptr, const uint8_t* __restrict__ s_ptr,
++    uint8_t* __restrict__ pin_base,
++    int64_t* __restrict__ out_meta
++) {
++    ensure_scratch(heads, nt);
++    const int64_t row_stride = num_layers * total_cols;
++    const int64_t loff = l_idx * total_cols + hstart;
++    int64_t ucnt[64];
++    int64_t ubase[64];
++    int nth = near_engram_async_threads();
++    if (nth > (int)heads) nth = (int)heads;
++    #pragma omp parallel for schedule(static) num_threads(nth)
++    for (int64_t h = 0; h < heads; ++h) {
++        HeadScratch* sc = &g_hs[h];
++        uint32_t gen = ++sc->gen;
++        if (gen == 0) {
++            memset(sc->ht, 0, (size_t)sc->cap * sizeof(Slot));
++            gen = sc->gen = 1;
++        }
++        const uint64_t mask = (uint64_t)(sc->cap - 1);
++        Slot* ht = sc->ht;
++        int64_t* ul = sc->ul;
++        uint8_t* uo = sc->uo;
++        int32_t* li = sc->li;
++        int64_t uc = 0;
++        for (int64_t t = 0; t < nt; ++t) {
++            int64_t id = (int64_t)ids[t * row_stride + loff + h];
++            int64_t loc = id - vstart;
++            uint8_t own = (loc >= 0 && loc < vlen) ? 1 : 0;
++            uint64_t key = own ? ((uint64_t)loc + 2ULL) : 1ULL;
++            uint64_t slot = (key * 11400714819323198485ULL) & mask;
++            while (1) {
++                if (ht[slot].gen != gen) {
++                    ht[slot].gen = gen;
++                    ht[slot].key = key;
++                    ht[slot].val = (int32_t)uc;
++                    ul[uc] = loc;
++                    uo[uc] = own;
++                    li[t] = (int32_t)uc;
++                    ++uc;
++                    break;
++                }
++                if (ht[slot].key == key) {
++                    li[t] = ht[slot].val;
++                    break;
++                }
++                slot = (slot + 1) & mask;
++            }
++        }
++        ucnt[h] = uc;
++    }
++    int64_t utot = 0;
++    for (int64_t h = 0; h < heads; ++h) { ubase[h] = utot; utot += ucnt[h]; }
++    int64_t n = nt * heads;
++    int64_t off_i = 0;
++    int64_t off_v = align16(off_i + n * 4);
++    int64_t off_s = align16(off_v + utot * dim);
++    int64_t off_o = align16(off_s + utot * nb);
++    int64_t total_bytes = align16(off_o + utot);
++
++    int32_t* oinv = (int32_t*)(pin_base + off_i);
++    uint8_t* ov = pin_base + off_v;
++    uint8_t* os = pin_base + off_s;
++    uint8_t* oo = pin_base + off_o;
++
++    #pragma omp parallel for schedule(static) num_threads(nth)
++    for (int64_t h = 0; h < heads; ++h) {
++        HeadScratch* sc = &g_hs[h];
++        int64_t uc = ucnt[h];
++        int64_t base = ubase[h];
++        const int64_t* ul = sc->ul;
++        const uint8_t* uo = sc->uo;
++        const int32_t* li = sc->li;
++        for (int64_t u = 0; u < uc; ++u) {
++            if (pf_dist > 0 && u + pf_dist < uc && uo[u + pf_dist]) {
++                int64_t pr = ul[u + pf_dist];
++                __builtin_prefetch(w_ptr + pr * dim, 0, 0);
++                __builtin_prefetch(w_ptr + pr * dim + 128, 0, 0);
++                __builtin_prefetch(s_ptr + pr * nb, 0, 0);
++            }
++            int64_t dst = base + u;
++            if (uo[u]) {
++                copy_row(ov + dst * dim, os + dst * nb, w_ptr, s_ptr, ul[u], dim, nb);
++                oo[dst] = 1;
++            } else {
++                oo[dst] = 0;
++            }
++        }
++        int32_t b32 = (int32_t)base;
++        for (int64_t t = 0; t < nt; ++t) {
++            oinv[t * heads + h] = b32 + li[t];
++        }
++    }
++    out_meta[0] = off_i; out_meta[1] = off_v; out_meta[2] = off_s;
++    out_meta[3] = off_o; out_meta[4] = utot; out_meta[5] = total_bytes;
++}
++"""
++
++_LIB = None
++
++
++def get_lib():
++    global _LIB
++    if _LIB is not None:
++        return _LIB
++    so_path = f"/tmp/libnear_async_engram_{os.getpid()}.so"
++    c_path = f"/tmp/libnear_async_engram_{os.getpid()}.c"
++    with open(c_path, "w") as f:
++        f.write(_C_SRC)
++    subprocess.run(
++        ["gcc", "-O3", "-march=native", "-fopenmp", "-shared", "-fPIC", c_path, "-o", so_path],
++        check=True,
++    )
++    os.remove(c_path)
++    lib = ctypes.CDLL(so_path)
++    p = ctypes.c_void_p
++    i64 = ctypes.c_int64
++    lib.gather_direct_1layer.argtypes = [p, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, p, p, p, p, p]
++    lib.gather_direct_1layer.restype = None
++    lib.gather_dedup_1layer.argtypes = [p, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, p, p, p, p]
++    lib.gather_dedup_1layer.restype = None
++    _LIB = lib
++    return lib
++
++
++@triton.jit
++def _fused_dequant_1layer_br_kernel(
++    buf_fp8, buf_u8, buf_i32,
++    v_off, s_off, o_off, i_off4, out_ptr, n,
++    DIM: tl.constexpr, BLOCK: tl.constexpr, NB: tl.constexpr,
++    BLOCK_R: tl.constexpr, HAS_INV: tl.constexpr,
++):
++    pid = tl.program_id(0).to(tl.int64)
++    offs_r = tl.arange(0, BLOCK_R).to(tl.int64)
++    offs_d = tl.arange(0, DIM).to(tl.int64)
++    rows = pid * BLOCK_R + offs_r
++    rmask = rows < n
++    if HAS_INV:
++        src_rows = tl.load(buf_i32 + i_off4 + rows, mask=rmask, other=0).to(tl.int64)
++    else:
++        src_rows = rows
++    own = tl.load(buf_u8 + o_off + src_rows, mask=rmask, other=0)[:, None]
++    v_f32 = tl.load(
++        buf_fp8 + v_off + src_rows[:, None] * DIM + offs_d[None, :],
++        mask=rmask[:, None],
++        other=0.0,
++    ).to(tl.float32)
++    s_u8 = tl.load(
++        buf_u8 + s_off + src_rows[:, None] * NB + (offs_d[None, :] // BLOCK),
++        mask=rmask[:, None],
++        other=0,
++    )
++    s_u32 = s_u8.to(tl.uint32)
++    scale_u32 = tl.where(s_u32 == 0, tl.full([BLOCK_R, DIM], 0x00400000, tl.uint32), s_u32 << 23)
++    scale_f32 = scale_u32.to(tl.float32, bitcast=True)
++    deq = tl.where(own != 0, v_f32 * scale_f32, 0.0)
++    tl.store(out_ptr + rows[:, None] * DIM + offs_d[None, :], deq.to(tl.bfloat16), mask=rmask[:, None])
++
++
++def _align16(x: int) -> int:
++    return (x + 15) & ~15
++
++
++def _plain_copy_(dst: torch.Tensor, src: torch.Tensor) -> None:
++    try:
++        from vllm.v1 import conf_compute_utils as _cc
++        _cc._orig_copy_(dst, src, non_blocking=True)
++    except Exception:
++        dst.copy_(src, non_blocking=True)
++
++
++class _AsyncEngramWorker:
++    def __init__(self, device: torch.device):
++        self.device = device
++        self.stream = torch.cuda.Stream(device=device)
++        self.pin = [None, None]
++        self.dev = [None, None]
++        self.cuda_ev = [torch.cuda.Event(), torch.cuda.Event()]
++        self.done_ev = [threading.Event(), threading.Event()]
++        self.done_ev[0].set()
++        self.done_ev[1].set()
++        self.prev_main_ev = torch.cuda.Event()
++        self.job_ev = threading.Event()
++        self.job = None
++        self.err = None
++        self.stats = {"steps": 0, "l0_wait_s": 0.0, "l1_wait_s": 0.0, "bg_total_s": 0.0, "bg_h2d_s": 0.0}
++        self.thread = threading.Thread(target=self._loop, name="near-async-engram", daemon=True)
++        self.thread.start()
++
++    def _ensure_buf(self, slot: int, need: int):
++        cap = _align16(max(need, 1 << 24))
++        if self.pin[slot] is None or self.pin[slot].numel() < cap:
++            self.pin[slot] = torch.empty(cap, dtype=torch.uint8, pin_memory=True)
++        if self.dev[slot] is None or self.dev[slot].numel() < cap:
++            self.dev[slot] = torch.empty(cap, dtype=torch.uint8, device=self.device)
++        return self.pin[slot], self.dev[slot]
++
++    def _run_one(self, slot: int, hashes_cpu: torch.Tensor, engram, use_dedup: bool, pf_dist: int):
++        lib = get_lib()
++        nt = int(hashes_cpu.shape[0])
++        num_layers = int(hashes_cpu.shape[1])
++        total_cols = int(hashes_cpu.shape[2])
++        t_ = engram.embed_tokens
++        h = int(t_.part_n_hash_cols)
++        dim = int(t_.dim)
++        blk = int(t_.block_size)
++        nb = dim // blk
++        n = nt * h
++        worst = (
++            _align16(n * dim)
++            + _align16(n * nb)
++            + _align16(n)
++            + (_align16(n * 4) if use_dedup else 0)
++            + 4096
++        )
++        pin, dev = self._ensure_buf(slot, worst)
++        w_cpu, s_cpu = (
++            (t_._shared_memory.weight, t_._shared_memory.weight_scale_inv)
++            if t_._shared_memory is not None
++            else (t_.weight.data, t_.weight_scale_inv.data)
++        )
++        ids_ptr = hashes_cpu.data_ptr()
++        pin_base = pin.data_ptr()
++
++        if use_dedup:
++            meta = (ctypes.c_int64 * 6)()
++            lib.gather_dedup_1layer(
++                ids_ptr, nt, num_layers, total_cols, dim, nb, pf_dist,
++                int(engram.layer_hash_index), int(t_.head_start), h, int(t_.vocab_start_idx),
++                int(t_.part_num_embeddings),
++                w_cpu.data_ptr(), s_cpu.data_ptr(), pin_base, ctypes.byref(meta),
++            )
++            i_off, v_off, s_off, o_off, off = int(meta[0]), int(meta[1]), int(meta[2]), int(meta[3]), int(meta[5])
++        else:
++            i_off = 0
++            v_off = 0
++            s_off = _align16(v_off + n * dim)
++            o_off = _align16(s_off + n * nb)
++            off = _align16(o_off + n)
++            lib.gather_direct_1layer(
++                ids_ptr, nt, num_layers, total_cols, dim, nb, pf_dist,
++                int(engram.layer_hash_index), int(t_.head_start), h, int(t_.vocab_start_idx),
++                int(t_.part_num_embeddings),
++                w_cpu.data_ptr(), s_cpu.data_ptr(), pin_base + v_off, pin_base + s_off, pin_base + o_off,
++            )
++
++        t_h0 = time.perf_counter()
++        with torch.cuda.stream(self.stream):
++            _plain_copy_(dev[:off], pin[:off])
++            t_h1 = time.perf_counter()
++            self.stats["bg_h2d_s"] += (t_h1 - t_h0)
++            # Order writes to staged_rows after the main stream finishes reading the prior step.
++            if slot == 0:
++                self.stream.wait_event(self.prev_main_ev)
++            dev_fp8 = dev.view(torch.float8_e4m3fn)
++            dev_i32 = dev.view(torch.int32)
++            block_r = 4
++            grid_n = (n + block_r - 1) // block_r
++            _fused_dequant_1layer_br_kernel[(grid_n,)](
++                dev_fp8, dev, dev_i32,
++                v_off, s_off, o_off, i_off >> 2, engram.staged_rows[:nt], n,
++                DIM=dim, BLOCK=blk, NB=nb, BLOCK_R=block_r, HAS_INV=use_dedup,
++                num_warps=4,
++            )
++            self.cuda_ev[slot].record(self.stream)
++
++    def _loop(self):
++        torch.cuda.set_device(self.device)
++        while True:
++            self.job_ev.wait()
++            self.job_ev.clear()
++            hashes_cpu, e0, e1, use_dedup, pf_dist = self.job
++            t0 = time.perf_counter()
++            try:
++                self._run_one(0, hashes_cpu, e0, use_dedup, pf_dist)
++                self.done_ev[0].set()
++                self._run_one(1, hashes_cpu, e1, use_dedup, pf_dist)
++                self.done_ev[1].set()
++                self.stats["bg_total_s"] += (time.perf_counter() - t0)
++            except Exception as ex:
++                self.err = ex
++                self.done_ev[0].set()
++                self.done_ev[1].set()
++
++    def submit(self, hashes_cpu: torch.Tensor, e0, e1, use_dedup: bool, pf_dist: int):
++        # Wait for any in-flight step before reusing staging buffers.
++        self.done_ev[1].wait()
++        if self.err is not None:
++            ex = self.err
++            self.err = None
++            raise ex
++        self.prev_main_ev.record(torch.cuda.current_stream())
++        self.done_ev[0].clear()
++        self.done_ev[1].clear()
++        e0._near_async_slot = 0
++        e1._near_async_slot = 1
++        e0._near_async_worker = self
++        e1._near_async_worker = self
++        self.job = (hashes_cpu, e0, e1, use_dedup, pf_dist)
++        self.job_ev.set()
++
++    def wait_slot(self, slot: int):
++        t0 = time.perf_counter()
++        self.done_ev[slot].wait()
++        dt = time.perf_counter() - t0
++        if self.err is not None:
++            ex = self.err
++            self.err = None
++            raise ex
++        torch.cuda.current_stream().wait_event(self.cuda_ev[slot])
++        if slot == 0:
++            self.stats["l0_wait_s"] += dt
++        else:
++            self.stats["l1_wait_s"] += dt
++            self.stats["steps"] += 1
++            if os.environ.get("VLLM_NEAR_ENGRAM_ASYNC_STATS", "0") == "1":
++                st = self.stats["steps"]
++                if st in (1, 20) or (st % 100 == 0):
++                    print(
++                        f"NEAR async_engram: steps={st} "
++                        f"avg_l0_cpu_wait={self.stats['l0_wait_s']/st*1e3:.2f}ms "
++                        f"avg_l1_cpu_wait={self.stats['l1_wait_s']/st*1e3:.2f}ms "
++                        f"avg_bg_total={self.stats['bg_total_s']/st*1e3:.2f}ms "
++                        f"avg_bg_h2d={self.stats['bg_h2d_s']/st*1e3:.2f}ms",
++                        flush=True,
++                    )
++
++
++_WORKERS = {}
++
++
++def async_stage_infwd(hashes_cpu: torch.Tensor, engrams: list, device: torch.device) -> bool:
++    if os.environ.get("VLLM_NEAR_ENGRAM_ASYNC_INFWD", "0") != "1":
++        return False
++    nt = int(hashes_cpu.shape[0])
++    min_nt = int(os.environ.get("VLLM_NEAR_ENGRAM_ASYNC_MIN_NT", "2049"))
++    if nt < min_nt or len(engrams) != 2 or hashes_cpu.ndim != 3:
++        w = _WORKERS.get(device)
++        if w is not None:
++            w.done_ev[1].wait()
++        return False
++    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
++    if torch.cuda.is_current_stream_capturing() or BreakableCUDAGraphCapture.is_active():
++        return False
++    e0, e1 = engrams[0], engrams[1]
++    t0_, t1_ = e0.embed_tokens, e1.embed_tokens
++    if int(t0_.dim) != int(t1_.dim) or int(t0_.block_size) != int(t1_.block_size):
++        return False
++    # Probe token uniqueness with the shared C library when deduplication is enabled.
++    import vllm_near_fast_engram as _fe
++    if hashes_cpu.dtype != torch.int32 or not hashes_cpu.is_contiguous():
++        hashes_cpu = hashes_cpu.to(dtype=torch.int32).contiguous()
++    use_dedup = False
++    if (
++        os.environ.get("VLLM_NEAR_ENGRAM_DEDUP", "1") == "1"
++        and nt >= int(os.environ.get("VLLM_NEAR_ENGRAM_DEDUP_MIN_NT", "512"))
++    ):
++        max_pct = int(os.environ.get("VLLM_NEAR_ENGRAM_DEDUP_MAX_PCT", "92"))
++        pct = _fe.get_lib().probe_unique_pct(
++            hashes_cpu.data_ptr(), nt, int(hashes_cpu.shape[1]), int(hashes_cpu.shape[2]),
++            int(e0.layer_hash_index), int(t0_.head_start), int(t0_.vocab_start_idx),
++            int(t0_.part_num_embeddings),
++        )
++        use_dedup = (pct <= max_pct)
++    pf_dist = int(os.environ.get("VLLM_NEAR_ENGRAM_PREFETCH_DIST", "4"))
++    w = _WORKERS.get(device)
++    if w is None:
++        w = _AsyncEngramWorker(device)
++        _WORKERS[device] = w
++    w.submit(hashes_cpu, e0, e1, use_dedup, pf_dist)
++    return True
+--- a/vllm/models/deepseek_v41/common/engram.py
++++ b/vllm/models/deepseek_v41/common/engram.py
+@@ -1639,6 +1639,9 @@
+     if not engrams or gathered_hashes.shape[0] == 0:
+         return
+     hashes_cpu = gathered_hashes.cpu()
++    import vllm_near_async_engram as _nae
++    if _nae.async_stage_infwd(hashes_cpu, engrams, gathered_hashes.device):
++        return
+     if (_NEAR_PACKED_INFWD or _NEAR_INFWD_MODES) and near_packed_stage_infwd(hashes_cpu, engrams, gathered_hashes.device):
+         return
+     for engram in engrams:
+@@ -1921,6 +1924,11 @@
+         torch.cuda.current_stream().wait_event(event)
+ 
+     def _ready_rows(self, num_tokens: int) -> torch.Tensor:
++        _aw = getattr(self, "_near_async_worker", None)
++        if _aw is not None:
++            _slot = self._near_async_slot
++            self._near_async_worker = None
++            _aw.wait_slot(_slot)
+         if self._prefetch_done is not None and not (
+             # Prestaged FAST rows were copied on the replay stream before the graph:
+             # nothing to wait for, and an outside event cannot join a FULL capture.
