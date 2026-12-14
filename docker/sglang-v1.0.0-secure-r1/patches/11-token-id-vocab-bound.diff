@@ -1,0 +1,74 @@
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 5f44486224..d5efda5a47 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -1278,6 +1278,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                     input_text, is_cross_encoder_request
+                 )
+ 
++        if obj.input_ids is not None and contains_mm_input:
++            # The multimodal processor reads caller ids, so they are bounded here.
++            self._input_ids_array(
++                obj.input_ids, allowed_ids=self._mm_placeholder_ids()
++            )
++
+         if contains_mm_input and get_disagg().language_model_only:
+             raise ValueError(
+                 "Multimodal inputs are not supported when --language-model-only "
+@@ -1728,6 +1734,40 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                 f"got {logprob_start_len!r}."
+             )
+ 
++    def _mm_placeholder_ids(self) -> set:
++        # A model's own placeholder ids may sit at or beyond vocab_size.
++        tokens = getattr(self.mm_processor, "mm_tokens", None)
++        ids = {getattr(self.model_config, "image_token_id", None)}
++        for name in ("image_token_id", "video_token_id", "audio_token_id"):
++            ids.add(getattr(tokens, name, None))
++        return {i for i in ids if type(i) is int}
++
++    def _input_ids_array(
++        self, input_ids, check_vocab: bool = True, allowed_ids=()
++    ) -> array:
++        # Token ids index the embedding table. min/max over a zero-copy numpy view
++        # of the int64 array keeps the check cheap for long prompts.
++        try:
++            ids = array("q", input_ids)
++        except (TypeError, OverflowError):
++            raise ValueError(
++                "input_ids must be a flat list of 64-bit integers."
++            ) from None
++        if check_vocab and ids:
++            vocab_size = self.model_config.vocab_size
++            view = np.frombuffer(ids, dtype=np.int64)
++            if view.min() < 0 or view.max() >= vocab_size:
++                bad = (view < 0) | (view >= vocab_size)
++                if allowed_ids:
++                    bad &= ~np.isin(view, list(allowed_ids))
++                if not bad.any():
++                    return ids
++                raise ValueError(
++                    "input_ids contains an out-of-vocabulary token id; "
++                    f"valid range is [0, {vocab_size})."
++                )
++        return ids
++
+     def _create_tokenized_object(
+         self,
+         obj: Union[GenerateReqInput, EmbeddingReqInput],
+@@ -1739,7 +1779,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+     ) -> Union[TokenizedGenerateReqInput, TokenizedEmbeddingReqInput]:
+         """Create a tokenized request object from common parameters."""
+         input_ids_arr: Optional[array[int]] = (
+-            array("q", input_ids) if input_ids is not None else None
++            self._input_ids_array(
++                input_ids,
++                # Multimodal input_ids come from the processor and were bounded
++                # before it ran.
++                check_vocab=obj.input_ids is not None and not obj.contains_mm_input(),
++            )
++            if input_ids is not None
++            else None
+         )
+         # Parse sampling parameters
+         # Note: if there are preferred sampling params, we use them if they are not

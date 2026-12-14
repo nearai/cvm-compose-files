@@ -1,0 +1,94 @@
+diff --git a/python/sglang/srt/arg_groups/fields/mm.py b/python/sglang/srt/arg_groups/fields/mm.py
+index fe8eaf2238..221759159c 100644
+--- a/python/sglang/srt/arg_groups/fields/mm.py
++++ b/python/sglang/srt/arg_groups/fields/mm.py
+@@ -114,10 +114,10 @@ class Mm(msgspec.Struct):
+         bool,
+         Arg(
+             help="Allow client media to name local files (paths or file:// URLs). "
+-            "Enabled by default; use --no-allow-local-media-files to reject them.",
++            "Disabled by default; SGLANG_ALLOW_LOCAL_MEDIA_PATHS=1 also allows them.",
+             action=argparse.BooleanOptionalAction,
+         ),
+-    ] = True
++    ] = False
+     mm_preprocess_cache_size_mb: A[
+         Optional[int],
+         Arg(
+diff --git a/python/sglang/srt/multimodal/media_io.py b/python/sglang/srt/multimodal/media_io.py
+index eaa0e7daec..f0aff7b6e2 100644
+--- a/python/sglang/srt/multimodal/media_io.py
++++ b/python/sglang/srt/multimodal/media_io.py
+@@ -76,7 +76,12 @@ _media_url_max_file_size_bytes = _DEFAULT_MEDIA_URL_MAX_FILE_SIZE_MB * 1024 * 10
+ _media_url_timeout: Optional[float] = None
+ 
+ 
+-_allow_local_media_files = True
++# Media inputs come from request bodies: local paths and file:// URLs are refused unless
++# the operator opts in with --allow-local-media-files or SGLANG_ALLOW_LOCAL_MEDIA_PATHS=1.
++LOCAL_MEDIA_ENV = "SGLANG_ALLOW_LOCAL_MEDIA_PATHS"
++
++
++_allow_local_media_files = False
+ 
+ 
+ def _normalize_media_domain(domain: str) -> str:
+@@ -111,11 +116,18 @@ def _normalize_media_domain(domain: str) -> str:
+     return normalized
+ 
+ 
++def local_media_allowed() -> bool:
++    return _allow_local_media_files or os.getenv(LOCAL_MEDIA_ENV, "").lower() in (
++        "true",
++        "1",
++    )
++
++
+ def configure_media_url_security(
+     allowed_media_domains: Optional[Sequence[str]] = None,
+     max_file_size_mb: int = _DEFAULT_MEDIA_URL_MAX_FILE_SIZE_MB,
+     timeout: Optional[float] = None,
+-    allow_local_files: bool = True,
++    allow_local_files: bool = False,
+ ) -> list[str]:
+     """Configure process-wide safeguards for client-supplied media URLs.
+ 
+@@ -329,7 +341,7 @@ def shorten_media_source(value: str) -> str:
+ 
+ 
+ def _open_local_media_file(path: str) -> BinaryIO:
+-    if not _allow_local_media_files:
++    if not local_media_allowed():
+         raise ValueError("Local media files are not allowed")
+     try:
+         # A FIFO opens at once instead of waiting for a writer; fstat rejects it.
+@@ -377,7 +389,7 @@ def read_local_media_file(path: str) -> bytes:
+ def is_local_media_path(value: str) -> bool:
+     """Probes the filesystem only when local files are allowed, so a disallowed
+     path never reveals whether it exists."""
+-    return _allow_local_media_files and os.path.exists(value)
++    return local_media_allowed() and os.path.exists(value)
+ 
+ 
+ def _decode_bare_base64(value: str) -> bytes:
+@@ -389,7 +401,7 @@ def _decode_bare_base64(value: str) -> bytes:
+         # Neither base64 nor an existing local file: say both.
+         hint = (
+             "no such file exists"
+-            if _allow_local_media_files
++            if local_media_allowed()
+             else "local media files are not allowed"
+         )
+         raise ValueError(
+diff --git a/python/sglang/srt/multimodal/processors/processor_config.py b/python/sglang/srt/multimodal/processors/processor_config.py
+index bdac0ace95..048f03d63a 100644
+--- a/python/sglang/srt/multimodal/processors/processor_config.py
++++ b/python/sglang/srt/multimodal/processors/processor_config.py
+@@ -13,6 +13,6 @@ class MultimodalProcessorConfig(msgspec.Struct, frozen=True, kw_only=True):
+     allowed_media_domains: list[str] = []
+     media_url_max_file_size_mb: int = 64
+     media_url_timeout: Optional[float] = None
+-    allow_local_media_files: bool = True
++    allow_local_media_files: bool = False
+     # Keep preprocessed features on the GPU; serving sets it for GPU transports.
+     keep_mm_features_on_device: bool = False
