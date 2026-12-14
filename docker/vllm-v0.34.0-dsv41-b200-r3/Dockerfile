@@ -6,17 +6,17 @@ LABEL org.opencontainers.image.version="v0.34.0"
 LABEL nearai.vllm.base="vllm/vllm-openai:v0.34.0"
 LABEL nearai.vllm.base.linux_amd64.digest="sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484"
 LABEL nearai.vllm.upstream.revision="62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
-LABEL nearai.build.recipe="docker/vllm-v0.34.0-dsv41-b200-r2/Dockerfile"
+LABEL nearai.build.recipe="docker/vllm-v0.34.0-dsv41-b200-r3/Dockerfile"
 LABEL nearai.vllm.patch_series="01-48"
 LABEL nearai.vllm.patched_files_sha256="8f067bf471df2860472f1122af12ce3005b28e0be953d255355fa779ad8d3efc"
 LABEL nearai.os.linux_libc_dev="6.8.0-155.155"
 LABEL nearai.os.packages="openssl=3.0.13-0ubuntu3.18 libssl3t64=3.0.13-0ubuntu3.18 libc6=2.39-0ubuntu8.13 libc-bin=2.39-0ubuntu8.13 libc6-dev=2.39-0ubuntu8.13 libc-dev-bin=2.39-0ubuntu8.13 linux-libc-dev=6.8.0-155.155"
 
-COPY PROVENANCE SHA256SUMS PATCHED-FILES.sha256 apply-patches.py /usr/share/nearai/vllm-v0.34.0-dsv41-b200-r2/
-COPY patches/ /usr/share/nearai/vllm-v0.34.0-dsv41-b200-r2/patches/
-COPY fi-autotune/ /usr/share/nearai/vllm-v0.34.0-dsv41-b200-r2/fi-autotune/
+COPY PROVENANCE SHA256SUMS PATCHED-FILES.sha256 apply-patches.py /usr/share/nearai/vllm-v0.34.0-dsv41-b200-r3/
+COPY patches/ /usr/share/nearai/vllm-v0.34.0-dsv41-b200-r3/patches/
+COPY fi-autotune/ /usr/share/nearai/vllm-v0.34.0-dsv41-b200-r3/fi-autotune/
 
-RUN cd /usr/share/nearai/vllm-v0.34.0-dsv41-b200-r2 \
+RUN cd /usr/share/nearai/vllm-v0.34.0-dsv41-b200-r3 \
     && grep -v '  tests/' SHA256SUMS | sha256sum --check --strict - \
     && test -e /usr/local/lib/python3.12/dist-packages/vllm/v1/conf_compute_utils.py \
     && python3 apply-patches.py \
