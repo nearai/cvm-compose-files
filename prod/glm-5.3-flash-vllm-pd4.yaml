@@ -1,0 +1,1507 @@
+# z-ai/glm-5.3-flash | vLLM | P/D disaggregation, 4P TP4+EP4 and 4D DP4+EP4
+# Prefill GPUs 0-3, decode GPUs 4-7. Edit engines together with router and scrape jobs.
+x-logging-conf: &logging-conf
+  driver: "json-file"
+  options:
+    max-size: "100m"
+    max-file: "10"
+    labels: "com.datadoghq.ad.logs,com.docker.compose.service"
+
+x-nvidia: &nvidia
+  runtime: nvidia
+  ipc: host
+  ulimits:
+    memlock: -1
+    nofile:
+      soft: 65535
+      hard: 65535
+
+x-vllm-proxy-common: &vllm-proxy-common
+  image: nearaidev/vllm-proxy-rs@sha256:5e693c0e712cf2ac463392a6dab5feb826484ca382386fb044ddb59694c0018f
+  user: root
+  privileged: true
+  <<: *nvidia
+  extra_hosts:
+    - "compose-manager:host-gateway"
+  volumes:
+    - /var/run/dstack.sock:/var/run/dstack.sock
+    - certs:/etc/letsencrypt:ro
+  restart: unless-stopped
+  logging: *logging-conf
+
+x-glm53-engine-common: &glm53-engine-common
+  <<: *nvidia
+  init: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  image: docker.io/nearaidev/vllm@sha256:02c3e567b3b2a66b430c1b442f1fce2be1fc18db0d2146663672092d2e9b17c8
+  restart: unless-stopped
+  stop_grace_period: 10m
+  logging: *logging-conf
+
+services:
+  model-downloader:
+    image: ghcr.io/astral-sh/uv@sha256:4f5d923c9dcea037f57bda425dd209f3ec643da2f0b74227f68d09dab0b3bb36
+    container_name: model-downloader
+    restart: "no"
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        echo "Downloading zai-org/GLM-5.3-Flash..."
+        uvx --from 'huggingface_hub[hf_xet]' hf download zai-org/GLM-5.3-Flash --revision 84c6a6aa9497188e15a635ba793b0f95a79b1033
+        echo "Downloading the GLM-5.3-Flash chat template..."
+        uvx --from 'huggingface_hub[hf_xet]' hf download zai-org/GLM-5.3-Flash chat_template.jinja --revision 3f1971b7b5f7a528c9c4ef6212c8785298a8c24a
+        echo "Downloading graphistry/GLM-5.3-Flash-W4AFP8..."
+        uvx --from 'huggingface_hub[hf_xet]' hf download graphistry/GLM-5.3-Flash-W4AFP8 --revision 99f1fa70408c52b007d4fd69e02e5a522422e755
+        echo "Download complete."
+    volumes:
+      - huggingface_cache:/root/.cache/huggingface
+    environment:
+      - HF_TOKEN=${HUGGING_FACE_HUB_TOKEN}
+    logging: *logging-conf
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"model-downloader","service":"model-downloader","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"]}]'
+
+  nginx:
+    image: nginx@sha256:9e596d26590907ed433eb53c83c4016038025d4e004b15922786ba85c8957264
+    container_name: nginx
+    depends_on:
+      proxy-glm53:
+        condition: service_started
+    command: /bin/sh -c 'certs="/etc/letsencrypt/live/completions.near.ai/fullchain.pem"; last=$$(stat -L -c %Y $$certs 2>/dev/null); while :; do sleep 60; cur=$$(stat -L -c %Y $$certs 2>/dev/null); if [ -n "$$cur" ] && [ "$$cur" != "$$last" ]; then last=$$cur; echo "certs changed, reloading nginx"; nginx -s reload; fi; done & while :; do sleep 6h; nginx -s reload; done & nginx -g "daemon off;"'
+    ports:
+      - "8000:8000"
+      - "8444:443"
+    volumes:
+      - certs:/etc/letsencrypt:ro
+    configs:
+      - source: nginx_conf
+        target: /etc/nginx/conf.d/default.conf
+        mode: 0644
+    restart: unless-stopped
+    logging: *logging-conf
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"nginx","service":"nginx","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"]}]'
+
+  model-proxy-registrar:
+    image: curlimages/curl@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17
+    container_name: model-proxy-registrar
+    entrypoint: ["sh", "/register.sh"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "[ $$(( $$(date +%s) - $$(cat /tmp/registrar_alive 2>/dev/null || echo 0) )) -lt 180 ]"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 1800s
+    environment:
+      - HOST_IP=${HOST_IP}
+      - HTTP_PORT=${HTTP_PORT:-8000}
+      - TLS_PORT=${TLS_PORT:-8444}
+      - MODEL_PROXY_TOKEN=${MODEL_PROXY_TOKEN}
+      - PROXY_TOKEN=${PROXY_TOKEN}
+    configs:
+      - source: registrar_script
+        target: /register.sh
+        mode: 0755
+    logging: *logging-conf
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"model-proxy-registrar","service":"model-proxy-registrar","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"]}]'
+
+  proxy-glm53:
+    <<: *vllm-proxy-common
+    container_name: proxy-glm53
+    networks:
+      - default
+      - engine-glm53
+    depends_on:
+      engine-egress-probe:
+        condition: service_completed_successfully
+      pd-router-glm53:
+        condition: service_started
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - CLOUD_API_URL=https://cloud-api.near.ai
+      - CLOUD_API_USAGE_TOKEN=${CLOUD_API_USAGE_TOKEN}
+      - COMPOSE_MANAGER_URL=http://compose-manager:8080
+      - LOG_FORMAT=json
+      - MODEL_NAME=z-ai/glm-5.3-flash
+      - VLLM_PROXY_STRICT_REQUEST_MODEL=1
+      - VLLM_PROXY_PRIORITY_LOWER_FIRST=1
+      - OHTTP_ENABLED=true
+      - TOKEN=${PROXY_TOKEN}${PROXY_TOKEN_NEXT:+,${PROXY_TOKEN_NEXT}}
+      - VLLM_BACKEND_URLS=http://pd-router-glm53:9200
+      - VLLM_BACKEND_CONVERSATION_AFFINITY=1
+      - VLLM_BACKEND_AFFINITY_MAX_IMBALANCE=64
+      # Per pair (one pd-router = one backend); keep at or below the engines' --max-num-seqs.
+      - VLLM_BACKEND_MAX_INFLIGHT=128
+      - VLLM_PROXY_MAX_REQUEST_SIZE=104857600
+      - VLLM_PROXY_POOL_IDLE_TIMEOUT_SECS=3
+      - TLS_CERT_PATH=/etc/letsencrypt/live/completions.near.ai/fullchain.pem
+      - USE_NV_ATTESTATION_SDK=true
+      - WEB_CONTEXT_SEARCH_URL=https://api.search.brave.com/res/v1/llm/context
+      - WEB_CONTEXT_SEARCH_API_KEY=${WEB_CONTEXT_SEARCH_API_KEY}
+      - VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}
+      - VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}
+      - REPLICA_STATE_REDIS_URL=${REPLICA_STATE_REDIS_URL:-}
+      - REPLICA_STATE_REDIS_CA_CERT=${REPLICA_STATE_REDIS_CA_CERT:-}
+      - REPLICA_STATE_HOST_ID=${CVM_HOST:-}
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:z-ai/glm-5.3-flash","port:8000","deployment:glm-5.3-flash-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"]}]'
+      nearai.otel.scrape: "true"
+      nearai.otel.job: "inference-proxy"
+      nearai.otel.service: "vllm-proxy"
+      nearai.otel.source: "vllm-proxy"
+      nearai.otel.container_name: "proxy-glm53"
+      nearai.otel.port: "8000"
+      nearai.otel.path: "/metrics"
+      nearai.otel.model: "z-ai/glm-5.3-flash"
+      nearai.otel.deployment: "glm-5.3-flash-vllm-pd4"
+      nearai.otel.env: "${ENV}"
+      nearai.otel.host: "${CVM_HOST}"
+      nearai.otel.host_machine: "${CVM_HOST}"
+      nearai.otel.cvm_name: "${CVM_NAME}"
+      nearai.otel.ip: "${HOST_IP}"
+      nearai.otel.ppcie: "true"
+      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"
+
+  # Network namespace of the two engines of the pair: they reach each other on loopback, and the
+  # router, the proxy and the collector reach them by name on one internal network.
+  sidecar-glm53-netns:
+    image: curlimages/curl@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17
+    container_name: sidecar-glm53-netns
+    entrypoint: ["sleep", "infinity"]
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: "64m"
+    networks:
+      engine-glm53:
+        aliases:
+          - model-vllm-glm53-prefill0
+          - model-vllm-glm53-decode0
+    restart: unless-stopped
+    logging: *logging-conf
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"sidecar-glm53-netns","service":"sidecar-glm53-netns","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}"]}]'
+
+  model-vllm-glm53-prefill0:
+    <<: *glm53-engine-common
+    # One /dev/shm per pair, shared by its two engines through the leader IPC namespace.
+    shm_size: 128g
+    volumes:
+      - huggingface_cache:/root/.cache/huggingface:ro
+      - glm53_kernel_cache:/root/.cache/vllm
+      - humming_cache:/root/.cache/humming
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0","1","2","3","4","5","6","7"]
+              capabilities: [gpu]
+    # Pair leader, no host namespaces: the pair's two engines share this pair-private ipc/pid namespace for
+    # CUDA IPC and NCCL; the other pair, proxy and host daemons stay invisible. The pair restarts as a unit.
+    ipc: shareable
+    container_name: model-vllm-glm53-prefill0
+    network_mode: "service:sidecar-glm53-netns"
+    depends_on:
+      model-downloader:
+        condition: service_completed_successfully
+    environment:
+      - CUDA_VISIBLE_DEVICES=0,1,2,3
+      - HF_HUB_OFFLINE=1
+      - PYTHONUNBUFFERED=1
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - NCCL_DEBUG=WARN
+      # Never set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True here: VMM allocations stop UCX from
+      # using cuda_ipc for the KV handoff.
+      - VLLM_NEAR_DISABLE_UVA=1
+      - VLLM_USE_V2_MODEL_RUNNER=1
+      - VLLM_CONFIDENTIAL_COMPUTE=1
+      - VLLM_NEAR_KDA_FP8=1
+      - VLLM_NEAR_KDA_SLICE=1
+      - CUDA_DEVICE_ORDER=PCI_BUS_ID
+      - OMP_NUM_THREADS=4
+      - HUMMING_COMPILER=nvcc
+      - HUMMING_CACHE_DIR=/root/.cache/humming/prefill0
+      - HUMMING_MAX_PARALLEL_BUILD_WORKERS=8
+      - VLLM_ENGINE_READY_TIMEOUT_S=1800
+      - VLLM_SSM_CONV_STATE_LAYOUT=DS
+      - VLLM_TRUST_REMOTE_PREFILL_CACHED_TOKENS=1
+      # KV moves over UCX cuda_ipc (zero-copy); protocol info at boot logs the selected transport.
+      # tcp carries only UCX wireup (NIXL's peer error handling needs it); KV data uses cuda_ipc.
+      - UCX_TLS=cuda_ipc,cuda_copy,tcp
+      # NIXL notifications by copy: zero-copy pins host buffers (cuMemHostRegister), unsupported in CC.
+      # KV reads stay cuda_ipc zero-copy.
+      - UCX_ZCOPY_THRESH=inf
+      - UCX_LOG_LEVEL=info
+      - UCX_PROTO_INFO=y
+      - VLLM_ADMIT_ROLE=prefill
+      - VLLM_ADMIT_LONG_CUTOFF_TOKENS=32768
+      - VLLM_ADMIT_SHORT_MAX_TOKENS=81920
+      - VLLM_ADMIT_LONG_MAX_INFLIGHT=1
+      - VLLM_ADMIT_LONG_YIELD_SHORT_TOKENS=20480
+      - VLLM_ADMIT_RETRY_AFTER_SHORT_S=1
+      - VLLM_ADMIT_RETRY_AFTER_LONG_S=10
+      # Prompt and stable-prefix Mamba/KDA checkpoints and Mamba-aware eviction (image patches 31-33);
+      # 154827 is the chat template's first user-turn role token. Set on both engines.
+      - VLLM_NEAR_ONEPASS_CKPT=1
+      - VLLM_NEAR_PREFIX_CKPT=1
+      - VLLM_NEAR_PREFIX_CKPT_MARKER_IDS=154827
+      - VLLM_NEAR_MAMBA_AWARE_EVICT=1
+      # Host KV tier: cpu_bytes_to_use is split across the TP workers, one pinned cudaHostAlloc pool each (needs the
+      # unlimited memlock ulimit above).
+      - VLLM_NEAR_CPU_OFFLOAD_HOSTALLOC=1
+      - VLLM_NIXL_SIDE_CHANNEL_PORT=5600
+    command: >
+      /root/.cache/huggingface/hub/models--graphistry--GLM-5.3-Flash-W4AFP8/snapshots/99f1fa70408c52b007d4fd69e02e5a522422e755
+      --served-model-name z-ai/glm-5.3-flash
+      --trust-remote-code
+      --tensor-parallel-size 4
+      --enable-expert-parallel
+      --block-size 2432
+      --max-model-len 1048576
+      --max-num-batched-tokens 8192
+      --max-num-seqs 128
+      --long-prefill-token-threshold 4864
+      --max-num-queued-reqs 96
+      --scheduling-policy fcfs
+      --gpu-memory-utilization 0.90
+      --enable-prompt-tokens-details
+      --chat-template /root/.cache/huggingface/hub/models--zai-org--GLM-5.3-Flash/snapshots/3f1971b7b5f7a528c9c4ef6212c8785298a8c24a/chat_template.jinja
+      --reasoning-parser glm45
+      --tool-call-parser glm47
+      --enable-auto-tool-choice
+      --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
+      --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","prefill_cudagraph_capture_token_sizes":[64,128,192,256,384,512,640,768,896,1024]}'
+      --moe-backend humming
+      --attention-backend FLASHMLA_SPARSE
+      --kv-cache-dtype auto
+      --mamba-ssm-cache-dtype bfloat16
+      --no-disable-hybrid-kv-cache-manager
+      --enable-prefix-caching
+      --prefix-match-unit 64
+      --limit-mm-per-prompt '{"image": 4}'
+      --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_connector_extra_config":{"kv_lease_duration":30,"enable_prog_thread":false}},{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":429496729600,"lazy_offload":false}}]}}'
+      --no-enable-log-requests
+      --host 0.0.0.0
+      --port 9100
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:r1","pd_role:prefill","gpu:0,1,2,3","deployment:glm-5.3-flash-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"]}]'
+      nearai.otel.scrape: "true"
+      nearai.otel.job: "vllm"
+      nearai.otel.service: "vllm"
+      nearai.otel.source: "vllm"
+      nearai.otel.container_name: "model-vllm-glm53-prefill0"
+      nearai.otel.port: "9100"
+      nearai.otel.path: "/metrics"
+      nearai.otel.model: "z-ai/glm-5.3-flash"
+      nearai.otel.model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
+      nearai.otel.served_model: "z-ai/glm-5.3-flash"
+      nearai.otel.deployment: "glm-5.3-flash-vllm-pd4"
+      nearai.otel.env: "${ENV}"
+      nearai.otel.host: "${CVM_HOST}"
+      nearai.otel.host_machine: "${CVM_HOST}"
+      nearai.otel.cvm_name: "${CVM_NAME}"
+      nearai.otel.ip: "${HOST_IP}"
+      nearai.otel.ppcie: "true"
+      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"
+
+  model-vllm-glm53-decode0:
+    <<: *glm53-engine-common
+    volumes:
+      - huggingface_cache:/root/.cache/huggingface:ro
+      - glm53_kernel_cache:/root/.cache/vllm
+      - humming_cache:/root/.cache/humming
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0","1","2","3","4","5","6","7"]
+              capabilities: [gpu]
+    # Shares the pair leader's ipc and pid namespaces (CUDA IPC for KV transfer); not the host's.
+    ipc: "service:model-vllm-glm53-prefill0"
+    pid: "service:model-vllm-glm53-prefill0"
+    container_name: model-vllm-glm53-decode0
+    network_mode: "service:sidecar-glm53-netns"
+    depends_on:
+      model-downloader:
+        condition: service_completed_successfully
+      model-vllm-glm53-prefill0:
+        condition: service_started
+    environment:
+      - CUDA_VISIBLE_DEVICES=4,5,6,7
+      - HF_HUB_OFFLINE=1
+      - PYTHONUNBUFFERED=1
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - NCCL_DEBUG=WARN
+      # Never set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True here: VMM allocations stop UCX from
+      # using cuda_ipc for the KV handoff.
+      - VLLM_NEAR_DISABLE_UVA=1
+      - VLLM_USE_V2_MODEL_RUNNER=1
+      - VLLM_CONFIDENTIAL_COMPUTE=1
+      - VLLM_NEAR_KDA_FP8=1
+      - VLLM_NEAR_KDA_SLICE=1
+      - CUDA_DEVICE_ORDER=PCI_BUS_ID
+      - OMP_NUM_THREADS=4
+      - HUMMING_COMPILER=nvcc
+      - HUMMING_CACHE_DIR=/root/.cache/humming/decode0
+      - HUMMING_MAX_PARALLEL_BUILD_WORKERS=8
+      - VLLM_ENGINE_READY_TIMEOUT_S=1800
+      # Decode admission gate for decode-direct follow-ups: refuses any request with more than
+      # 2048 uncached tokens; requests carrying P/D transfer parameters are exempt.
+      - VLLM_ADMIT_ROLE=prefill
+      - VLLM_ADMIT_LONG_CUTOFF_TOKENS=2048
+      - VLLM_ADMIT_LONG_REJECT_ALL=1
+      - VLLM_ADMIT_SHORT_MAX_TOKENS=4096
+      - VLLM_ADMIT_RETRY_AFTER_SHORT_S=1
+      - VLLM_ADMIT_RETRY_AFTER_LONG_S=1
+      - VLLM_SSM_CONV_STATE_LAYOUT=DS
+      - VLLM_TRUST_REMOTE_PREFILL_CACHED_TOKENS=1
+      # KV moves over UCX cuda_ipc (zero-copy); protocol info at boot logs the selected transport.
+      # tcp carries only UCX wireup (NIXL's peer error handling needs it); KV data uses cuda_ipc.
+      - UCX_TLS=cuda_ipc,cuda_copy,tcp
+      # NIXL notifications by copy: zero-copy pins host buffers (cuMemHostRegister), unsupported in CC.
+      # KV reads stay cuda_ipc zero-copy.
+      - UCX_ZCOPY_THRESH=inf
+      - UCX_LOG_LEVEL=info
+      - UCX_PROTO_INFO=y
+      # Prompt and stable-prefix Mamba/KDA checkpoints and Mamba-aware eviction (image patches 31-33);
+      # 154827 is the chat template's first user-turn role token. Set on both engines.
+      - VLLM_NEAR_ONEPASS_CKPT=1
+      - VLLM_NEAR_PREFIX_CKPT=1
+      - VLLM_NEAR_PREFIX_CKPT_MARKER_IDS=154827
+      - VLLM_NEAR_MAMBA_AWARE_EVICT=1
+      - VLLM_NIXL_SIDE_CHANNEL_PORT=5700
+    command: >
+      /root/.cache/huggingface/hub/models--graphistry--GLM-5.3-Flash-W4AFP8/snapshots/99f1fa70408c52b007d4fd69e02e5a522422e755
+      --served-model-name z-ai/glm-5.3-flash
+      --trust-remote-code
+      --tensor-parallel-size 1
+      --data-parallel-size 4
+      --enable-expert-parallel
+      --all2all-backend flashinfer_all2allv
+      --block-size 2432
+      --max-model-len 1048576
+      --max-num-batched-tokens 8192
+      --max-num-seqs 256
+      --max-num-queued-reqs 192
+      --scheduling-policy fcfs
+      --gpu-memory-utilization 0.90
+      --enable-prompt-tokens-details
+      --chat-template /root/.cache/huggingface/hub/models--zai-org--GLM-5.3-Flash/snapshots/3f1971b7b5f7a528c9c4ef6212c8785298a8c24a/chat_template.jinja
+      --reasoning-parser glm45
+      --tool-call-parser glm47
+      --enable-auto-tool-choice
+      --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
+      --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[1,2,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256,272,288,304,320,336,352,368,384,400,416,432,448,464,480,496,512,576,640,704,768,832,896,960,1024,1152,1280,1408,1536,1664,1792,1920,2048]}'
+      --moe-backend humming
+      --attention-backend FLASHMLA_SPARSE
+      --kv-cache-dtype auto
+      --mamba-ssm-cache-dtype bfloat16
+      --no-disable-hybrid-kv-cache-manager
+      --enable-prefix-caching
+      --prefix-match-unit 64
+      --limit-mm-per-prompt '{"image": 4}'
+      --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"kv_lease_duration":30,"enable_prog_thread":false}}'
+      --no-enable-log-requests
+      --host 0.0.0.0
+      --port 9110
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:r1","pd_role:decode","gpu:4,5,6,7","deployment:glm-5.3-flash-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"]}]'
+      nearai.otel.scrape: "true"
+      nearai.otel.job: "vllm"
+      nearai.otel.service: "vllm"
+      nearai.otel.source: "vllm"
+      nearai.otel.container_name: "model-vllm-glm53-decode0"
+      nearai.otel.port: "9110"
+      nearai.otel.path: "/metrics"
+      nearai.otel.model: "z-ai/glm-5.3-flash"
+      nearai.otel.model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
+      nearai.otel.served_model: "z-ai/glm-5.3-flash"
+      nearai.otel.deployment: "glm-5.3-flash-vllm-pd4"
+      nearai.otel.env: "${ENV}"
+      nearai.otel.host: "${CVM_HOST}"
+      nearai.otel.host_machine: "${CVM_HOST}"
+      nearai.otel.cvm_name: "${CVM_NAME}"
+      nearai.otel.ip: "${HOST_IP}"
+      nearai.otel.ppcie: "true"
+      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"
+
+  pd-router-glm53:
+    # One router per prefill/decode pair.
+    image: docker.io/nearaidev/vllm@sha256:8546fff84d0c8acfd3c3f1dbbc8167f68ea51178fd18e2bdb85087abe29d21ea
+    container_name: pd-router-glm53
+    command:
+      - --prefill
+      - model-vllm-glm53-prefill0:9100
+      - --decode
+      - model-vllm-glm53-decode0:9110
+      - --host
+      - 0.0.0.0
+      - --port
+      - "9200"
+    depends_on:
+      model-vllm-glm53-prefill0:
+        condition: service_started
+      model-vllm-glm53-decode0:
+        condition: service_started
+    networks:
+      - engine-glm53
+    environment:
+      - HF_HUB_OFFLINE=1
+      # Must equal kv_lease_duration in every engine's --kv-transfer-config; the router
+      # refuses a timeout >= lease - 5.
+      - PD_KV_LEASE_S=30
+      - PD_KV_TIMEOUT_S=20
+      - PD_HEALTH_TIMEOUT_S=2
+      - PD_MAX_IMBALANCE=64
+      - PD_STATS_LOG_S=60
+      # Decode-direct: a chat follow-up with a short new tail goes straight to the decode rank that served the
+      # conversation; the decoders' admission gate refuses one that is too long and the router falls back to P/D.
+      - ROUTER_DDIRECT=1
+      - ROUTER_DDIRECT_BLOCK_TOKENS=64
+      - ROUTER_DDIRECT_MAX_TAIL_TOKENS=2048
+      - ROUTER_DDIRECT_MAX_CHUNK_TOKENS=2048
+      - ROUTER_DDIRECT_MAX_D_INFLIGHT=48
+      - ROUTER_DDIRECT_MAX_AGE_S=120
+      - ROUTER_DDIRECT_COUNT_PREV_REPLY=1
+      # Prefix-cache block of the engines' hybrid cache, used for the uncached estimate.
+      - ROUTER_DDIRECT_CACHE_BLOCK_TOKENS=2432
+      # First turns whose stable prefix a decode rank served recently go direct too.
+      - ROUTER_DDIRECT_FIRST_TURN=1
+      - ROUTER_DDIRECT_FIRST_TURN_MAX_TOKENS=2048
+      # While the prefill ranks hold 8 or more requests, short uncached requests go to a decode rank.
+      - ROUTER_DDIRECT_OVERFLOW=1
+      - ROUTER_DDIRECT_OVERFLOW_P_INFLIGHT=8
+      - ROUTER_DDIRECT_OVERFLOW_MAX_TOKENS=2048
+      # Pass prefill prompt token ids to decode so the prompt is tokenized once.
+      - ROUTER_REUSE_PROMPT_IDS=1
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9200/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 1800s
+    restart: unless-stopped
+    logging: *logging-conf
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"]}]'
+      nearai.otel.scrape: "true"
+      nearai.otel.job: "pd-router"
+      nearai.otel.service: "pd-router"
+      nearai.otel.source: "pd-router"
+      nearai.otel.container_name: "pd-router-glm53"
+      nearai.otel.port: "9200"
+      nearai.otel.path: "/metrics"
+      nearai.otel.model: "z-ai/glm-5.3-flash"
+      nearai.otel.deployment: "glm-5.3-flash-vllm-pd4"
+      nearai.otel.env: "${ENV}"
+      nearai.otel.host: "${CVM_HOST}"
+      nearai.otel.host_machine: "${CVM_HOST}"
+      nearai.otel.cvm_name: "${CVM_NAME}"
+      nearai.otel.ip: "${HOST_IP}"
+      nearai.otel.ppcie: "true"
+      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"
+
+  dcgm-glm53:
+    image: nvcr.io/nvidia/k8s/dcgm-exporter@sha256:ed594cf53fe6942e84b07b0740cdcbb249fa4b39cb21feeebf93881ae51f0b5e
+    container_name: dcgm-glm53
+    command: ["-f", "/etc/dcgm-exporter/nearai-counters.csv"]
+    configs:
+      - source: dcgm_counters
+        target: /etc/dcgm-exporter/nearai-counters.csv
+        mode: 0444
+    runtime: nvidia
+    cap_add:
+      - SYS_ADMIN
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0","1","2","3","4","5","6","7"]
+              capabilities: [gpu]
+    restart: unless-stopped
+    logging: *logging-conf
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"dcgm-exporter","service":"dcgm-exporter","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"]}]'
+      nearai.otel.scrape: "true"
+      nearai.otel.job: "dcgm"
+      nearai.otel.service: "dcgm-exporter"
+      nearai.otel.source: "dcgm-exporter"
+      nearai.otel.container_name: "dcgm-glm53"
+      nearai.otel.port: "9400"
+      nearai.otel.path: "/metrics"
+      nearai.otel.model: "z-ai/glm-5.3-flash"
+      nearai.otel.deployment: "glm-5.3-flash-vllm-pd4"
+      nearai.otel.env: "${ENV}"
+      nearai.otel.host: "${CVM_HOST}"
+      nearai.otel.host_machine: "${CVM_HOST}"
+      nearai.otel.cvm_name: "${CVM_NAME}"
+      nearai.otel.ip: "${HOST_IP}"
+      nearai.otel.ppcie: "true"
+      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"
+
+  node-exporter-glm53:
+    image: prom/node-exporter@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe
+    container_name: node-exporter-glm53
+    command:
+      - --collector.disable-defaults
+      - --collector.cpu
+      - --collector.stat
+      - --collector.loadavg
+      - --collector.meminfo
+      - --collector.vmstat
+      - --collector.pressure
+      - '--collector.vmstat.fields=^(oom_kill|pgmajfault)$$'
+      - --web.disable-exporter-metrics
+    user: "65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: "64m"
+    environment:
+      - GOMAXPROCS=2
+    restart: unless-stopped
+    logging: *logging-conf
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"node-exporter","service":"node-exporter","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}"]}]'
+      nearai.otel.scrape: "true"
+      nearai.otel.job: "node-exporter"
+      nearai.otel.service: "node-exporter"
+      nearai.otel.source: "node-exporter"
+      nearai.otel.container_name: "node-exporter-glm53"
+      nearai.otel.port: "9100"
+      nearai.otel.path: "/metrics"
+      nearai.otel.model: "z-ai/glm-5.3-flash"
+      nearai.otel.deployment: "glm-5.3-flash-vllm-pd4"
+      nearai.otel.env: "${ENV}"
+      nearai.otel.host: "${CVM_HOST}"
+      nearai.otel.host_machine: "${CVM_HOST}"
+      nearai.otel.cvm_name: "${CVM_NAME}"
+      nearai.otel.ip: "${HOST_IP}"
+      nearai.otel.ppcie: "true"
+      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"
+
+  engine-egress-probe:
+    image: curlimages/curl@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17
+    container_name: engine-egress-probe
+    restart: "no"
+    networks:
+      - engine-glm53
+    extra_hosts:
+      - "compose-manager:host-gateway"
+    entrypoint:
+      - sh
+      - -c
+      - |
+        fail=0
+        reached() { echo "engine-egress-probe reached $$1"; fail=1; }
+        if ip -4 route | grep -q '^default'; then echo "engine-egress-probe found a default route"; fail=1; fi
+        subnets=$$(ip -4 route | awk '$$1 ~ "/" {print $$1}')
+        if [ -z "$$subnets" ]; then echo "engine-egress-probe found no network to test"; fail=1; fi
+        hosts=compose-manager
+        for subnet in $$subnets; do
+          base=$${subnet%/*}
+          hosts="$$hosts $${base%.*}.$$(( $${base##*.} + 1 ))"
+        done
+        hits=$$(mktemp)
+        for host in $$hosts; do
+          ( for port in 22 80 8000 8001 8080 8444; do
+              if nc -z -w 2 "$$host" "$$port" 2>/dev/null; then echo "$$host:$$port" >> "$$hits"; fi
+            done ) &
+        done
+        wait
+        while read -r hit; do reached "$$hit"; done < "$$hits"
+        for target in "1.1.1.1 443" "1.1.1.1 53" "169.254.169.254 80"; do
+          if nc -z -w 3 $$target 2>/dev/null; then reached "$$target"; fi
+        done
+        if curl -s -o /dev/null -m 5 https://huggingface.co; then reached https://huggingface.co; fi
+        if nslookup huggingface.co >/dev/null 2>&1; then echo "engine-egress-probe resolved an outside name"; fail=1; fi
+        count=$$(echo "$$subnets" | wc -w)
+        if [ "$$fail" = 0 ]; then echo "engine-egress-probe PASS: no route out of $$count networks"; else echo "engine-egress-probe FAIL"; fi
+        exit "$$fail"
+    logging: *logging-conf
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"engine-egress-probe","service":"engine-egress-probe","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}"]}]'
+
+  otelcol-contrib:
+    image: otel/opentelemetry-collector-contrib@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea
+    container_name: otelcol-contrib
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    user: "0:0"
+    networks:
+      - default
+      - engine-glm53
+    mem_limit: "768m"
+    environment:
+      - MONITORING_INGEST_TOKEN=${MONITORING_INGEST_TOKEN:-}
+      - CVM_NAME=${CVM_NAME:-unknown}
+      - CVM_HOST=${CVM_HOST:-unknown}
+      - DD_HOSTNAME=${DD_HOSTNAME:-unknown}
+      - ENV=${ENV:-unknown}
+      - HOST_IP=${HOST_IP:-unknown}
+    volumes:
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - otelcol_app_storage:/var/lib/otelcol-contrib
+    configs:
+      - source: otelcol_app_config
+        target: /etc/otelcol-contrib/config.yaml
+        mode: 0444
+    restart: unless-stopped
+    logging:
+      driver: "local"
+      options:
+        max-size: "20m"
+        max-file: "3"
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"otelcol-contrib","service":"otelcol-contrib","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"]}]'
+
+networks:
+  default:
+    external: true
+    name: dstack_default
+  engine-glm53:
+    name: engine_glm53
+    internal: true
+
+volumes:
+  otelcol_app_storage:
+  huggingface_cache:
+  glm53_kernel_cache:
+  humming_cache:
+  certs:
+    external: true
+    name: certs
+
+configs:
+  dcgm_counters:
+    content: |
+      DCGM_FI_DEV_SM_CLOCK, gauge, SM clock frequency (in MHz).
+      DCGM_FI_DEV_MEM_CLOCK, gauge, Memory clock frequency (in MHz).
+      DCGM_FI_DEV_GPU_TEMP, gauge, GPU temperature (in C).
+      DCGM_FI_DEV_MEMORY_TEMP, gauge, Memory temperature (in C).
+      DCGM_FI_DEV_POWER_USAGE, gauge, Power draw (in W).
+      DCGM_FI_DEV_TOTAL_ENERGY_CONSUMPTION, counter, Total energy consumption since boot (in mJ).
+      DCGM_FI_DEV_PCIE_REPLAY_COUNTER, counter, Total number of PCIe retries.
+      DCGM_FI_DEV_GPU_UTIL, gauge, GPU utilization (in %).
+      DCGM_FI_DEV_MEM_COPY_UTIL, gauge, Memory utilization (in %).
+      DCGM_FI_DEV_XID_ERRORS, gauge, Value of the last XID error encountered.
+      DCGM_FI_DEV_CLOCKS_EVENT_REASONS, gauge, Bitmask of the active clock event (throttle) reasons.
+      DCGM_FI_DEV_POWER_VIOLATION, counter, Throttling duration due to power constraints (in ns).
+      DCGM_FI_DEV_THERMAL_VIOLATION, counter, Throttling duration due to thermal constraints (in ns).
+      DCGM_FI_DEV_FB_FREE, gauge, Framebuffer memory free (in MiB).
+      DCGM_FI_DEV_FB_USED, gauge, Framebuffer memory used (in MiB).
+      DCGM_FI_DEV_FB_RESERVED, gauge, Framebuffer memory reserved (in MiB).
+      DCGM_FI_DEV_NVLINK_BANDWIDTH_TOTAL, counter, Total number of NVLink bandwidth counters for all lanes.
+      DCGM_FI_DEV_VGPU_LICENSE_STATUS, gauge, vGPU License status
+      DCGM_FI_DEV_UNCORRECTABLE_REMAPPED_ROWS, counter, Number of remapped rows for uncorrectable errors
+      DCGM_FI_DEV_CORRECTABLE_REMAPPED_ROWS, counter, Number of remapped rows for correctable errors
+      DCGM_FI_DEV_ROW_REMAP_FAILURE, gauge, Whether remapping of rows has failed
+      DCGM_FI_DEV_ROW_REMAP_PENDING, gauge, Whether remapping of rows is pending
+      DCGM_FI_DEV_ECC_DBE_VOL_TOTAL, counter, Total number of double-bit volatile ECC errors.
+      DCGM_FI_DEV_CC_MODE, gauge, Confidential compute mode of the GPU
+      DCGM_FI_DEV_NVLINK_REPLAY_ERROR_COUNT_TOTAL, counter, Total number of NVLink retries.
+      DCGM_FI_DEV_NVLINK_RECOVERY_ERROR_COUNT_TOTAL, counter, Total number of NVLink recovery errors.
+      DCGM_FI_DRIVER_VERSION, label, Driver Version
+  otelcol_app_config:
+    content: |
+      receivers:
+        otlp:
+          protocols:
+            grpc:
+              endpoint: 127.0.0.1:4317
+            http:
+              endpoint: 127.0.0.1:4318
+
+        filelog/docker_containers:
+          include: [/var/lib/docker/containers/*/*-json.log]
+          start_at: end
+          storage: file_storage
+          include_file_path: true
+          operators:
+            - type: json_parser
+              parse_from: body
+              parse_to: attributes
+              timestamp:
+                parse_from: attributes.time
+                layout_type: gotime
+                layout: '2006-01-02T15:04:05.999999999Z07:00'
+              on_error: send_quiet
+            - type: move
+              from: attributes.log
+              to: body
+              if: 'attributes.log != nil'
+            - type: move
+              from: attributes.stream
+              to: attributes["log.iostream"]
+              if: 'attributes.stream != nil'
+            - type: remove
+              field: attributes.time
+              if: 'attributes.time != nil'
+            - type: regex_parser
+              parse_from: attributes["log.file.path"]
+              regex: '/var/lib/docker/containers/(?P<container_id>[a-f0-9]{12})[a-f0-9]*/'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'model:(?P<model>[^",\]]+)'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'served_model:(?P<served_model>[^",\]]+)'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'deployment:(?P<deployment>[^",\]]+)'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'ip:(?P<ip>[^",\]]+)'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'port:(?P<port>[^",\]]+)'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'env:(?P<env>[^",\]]+)'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'host:(?P<host>[^",\]]+)'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'instance:(?P<instance>[^",\]]+)'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'gpu_pair:(?P<gpu_pair>[^",\]]+)'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'ppcie:(?P<ppcie>[^",\]]+)'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'config_variant:(?P<config_variant>[^",\]]+)'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'quantization:(?P<quantization>[^",\]]+)'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'eagle:(?P<eagle>[^",\]]+)'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'eagle_prefill_fairness:(?P<eagle_prefill_fairness>[^",\]]+)'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'sglang_revision:(?P<sglang_revision>[^",\]]+)'
+              on_error: send_quiet
+            - type: regex_parser
+              parse_from: attributes["attrs"]["com.datadoghq.ad.logs"]
+              regex: 'engine_image:(?P<engine_image>[^",\]]+)'
+              on_error: send_quiet
+            - type: add
+              field: attributes["service.name"]
+              value: cvm-docker
+
+        prometheus/apps:
+          config:
+            scrape_configs:
+              - job_name: vllm-model-vllm-glm53-prefill0
+                scrape_interval: 15s
+                metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: '.*_created|python_gc_.*|python_info|process_(open_fds|max_fds|virtual_memory_bytes|virtual_memory_max_bytes|start_time_seconds)'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:request_time_per_output_token_seconds.*|vllm:estimated_.*_per_gpu_total|.*lora.*'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:(request_generation_tokens|request_max_num_generation_tokens|request_params_n|request_params_max_tokens|iteration_tokens_total|inter_token_latency_seconds|e2e_request_latency_seconds|request_decode_time_seconds)_bucket'
+                    action: drop
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:time_to_first_token_seconds_bucket);((0\.25|0\.5|1|2\.5|5|10|20)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_queue_time_seconds_bucket);((0\.5|1|2\.5|10|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_time_seconds_bucket);((0\.5|1|2\.5|5|10|20|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_inference_time_seconds_bucket);((1|5|15|60|240)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_kv_computed_tokens_bucket);((100|500|2000|10000|50000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prompt_tokens_bucket);((500|2000|5000|20000|50000|100000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__]
+                    regex: 'vllm:nixl_(xfer_time_seconds|post_time_seconds|bytes_transferred|num_descriptors)_(bucket|sum|count)'
+                    action: drop
+                  - source_labels: [__name__, __tmp_keep]
+                    regex: 'vllm:(time_to_first_token_seconds|request_queue_time_seconds|request_prefill_time_seconds|request_inference_time_seconds|request_prefill_kv_computed_tokens|request_prompt_tokens)_bucket;'
+                    action: drop
+                  - source_labels: [__name__, ip]
+                    regex: 'vllm:num_requests_running;(.+)'
+                    target_label: __tmp_ip
+                    action: replace
+                  - regex: 'ip|__tmp_keep'
+                    action: labeldrop
+                  - source_labels: [__tmp_ip]
+                    regex: '(.+)'
+                    target_label: ip
+                    action: replace
+                  - regex: '__tmp_ip'
+                    action: labeldrop
+                static_configs:
+                  - targets: ['model-vllm-glm53-prefill0:9100']
+                    labels:
+                      service: "vllm"
+                      source: "vllm"
+                      container_name: "model-vllm-glm53-prefill0"
+                      model: "z-ai/glm-5.3-flash"
+                      served_model: "z-ai/glm-5.3-flash"
+                      model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
+                      model_revision: "99f1fa70408c52b007d4fd69e02e5a522422e755"
+                      replica: "r1"
+                      pd_role: "prefill"
+                      gpu: "0,1"
+                      port: "9100"
+                      env: "${ENV}"
+                      host: "${CVM_HOST}"
+                      host_machine: "${CVM_HOST}"
+                      cvm_name: "${CVM_NAME}"
+                      ip: "${HOST_IP}"
+                      ppcie: "true"
+                      deployment: "glm-5.3-flash-vllm-pd4"
+                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"
+              - job_name: vllm-model-vllm-glm53-decode0
+                scrape_interval: 15s
+                metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: '.*_created|python_gc_.*|python_info|process_(open_fds|max_fds|virtual_memory_bytes|virtual_memory_max_bytes|start_time_seconds)'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:request_time_per_output_token_seconds.*|vllm:estimated_.*_per_gpu_total|.*lora.*'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:(request_prompt_tokens|request_max_num_generation_tokens|request_params_n|request_params_max_tokens|iteration_tokens_total|time_to_first_token_seconds|request_prefill_kv_computed_tokens)_bucket'
+                    action: drop
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:inter_token_latency_seconds_bucket);((0\.025|0\.05|0\.1|0\.2|0\.3|0\.5|2\.5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_queue_time_seconds_bucket);((0\.5|1|2\.5|10|40)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_prefill_time_seconds_bucket);((0\.3|0\.5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:e2e_request_latency_seconds_bucket|vllm:request_decode_time_seconds_bucket|vllm:request_inference_time_seconds_bucket);((1|5|15|60|240)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:request_generation_tokens_bucket);((10|50|200|1000|5000|20000)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:nixl_xfer_time_seconds_bucket);((0\.025|0\.05|0\.1|0\.2|0\.5|1)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__, le]
+                    regex: '(vllm:nixl_post_time_seconds_bucket);((0\.01|0\.05|0\.2|0\.5|5)(\.0)?|\+Inf)'
+                    target_label: __tmp_keep
+                    replacement: '1'
+                    action: replace
+                  - source_labels: [__name__]
+                    regex: 'vllm:nixl_(bytes_transferred|num_descriptors)_bucket'
+                    action: drop
+                  - source_labels: [__name__]
+                    regex: 'vllm:simple_kv_offload_.*|vllm:external_prefix_cache_(queries|hits).*'
+                    action: drop
+                  - source_labels: [__name__, __tmp_keep]
+                    regex: 'vllm:(inter_token_latency_seconds|request_queue_time_seconds|request_prefill_time_seconds|e2e_request_latency_seconds|request_decode_time_seconds|request_inference_time_seconds|request_generation_tokens|nixl_xfer_time_seconds|nixl_post_time_seconds)_bucket;'
+                    action: drop
+                  - source_labels: [__name__, ip]
+                    regex: 'vllm:num_requests_running;(.+)'
+                    target_label: __tmp_ip
+                    action: replace
+                  - regex: 'ip|__tmp_keep'
+                    action: labeldrop
+                  - source_labels: [__tmp_ip]
+                    regex: '(.+)'
+                    target_label: ip
+                    action: replace
+                  - regex: '__tmp_ip'
+                    action: labeldrop
+                static_configs:
+                  - targets: ['model-vllm-glm53-decode0:9110']
+                    labels:
+                      service: "vllm"
+                      source: "vllm"
+                      container_name: "model-vllm-glm53-decode0"
+                      model: "z-ai/glm-5.3-flash"
+                      served_model: "z-ai/glm-5.3-flash"
+                      model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
+                      model_revision: "99f1fa70408c52b007d4fd69e02e5a522422e755"
+                      replica: "r1"
+                      pd_role: "decode"
+                      gpu: "2,3"
+                      port: "9110"
+                      env: "${ENV}"
+                      host: "${CVM_HOST}"
+                      host_machine: "${CVM_HOST}"
+                      cvm_name: "${CVM_NAME}"
+                      ip: "${HOST_IP}"
+                      ppcie: "true"
+                      deployment: "glm-5.3-flash-vllm-pd4"
+                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"
+              - job_name: pd-router-pd-router-glm53
+                scrape_interval: 15s
+                metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: 'pd_router_(prefill_inflight|decode_inflight|decode_waiting_first_byte|backends_(up|total)|requests_total|prefill_failures_total|decode_failures_total|decode_first_byte_timeouts_total|client_disconnects_total|decode_requests_total|responses_total|ddirect_rejected_fallback_total|ddirect_fallback_reason_total|reuse_prompt_ids_total|(first_byte_seconds|prefill_leg_seconds|decode_first_byte_seconds|event_loop_lag_seconds)_(bucket|sum|count))|process_cpu_seconds_total'
+                    action: keep
+                  - regex: 'ip'
+                    action: labeldrop
+                static_configs:
+                  - targets: ['pd-router-glm53:9200']
+                    labels:
+                      service: "pd-router"
+                      source: "pd-router"
+                      container_name: "pd-router-glm53"
+                      model: "z-ai/glm-5.3-flash"
+                      served_model: "z-ai/glm-5.3-flash"
+                      replica: "r1"
+                      port: "8000"
+                      env: "${ENV}"
+                      host: "${CVM_HOST}"
+                      host_machine: "${CVM_HOST}"
+                      cvm_name: "${CVM_NAME}"
+                      ip: "${HOST_IP}"
+                      ppcie: "true"
+                      deployment: "glm-5.3-flash-vllm-pd4"
+                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"
+              # A router answers 503 while any engine rank is down, so a missed scrape is expected then.
+              # Only the router's own series are kept; its aggregated engine series are scraped directly.
+              - job_name: dcgm-dcgm-glm53
+                scrape_interval: 30s
+                metrics_path: /metrics
+                metric_relabel_configs:
+                  - regex: 'ip'
+                    action: labeldrop
+                static_configs:
+                  - targets: ['dcgm-glm53:9400']
+                    labels:
+                      service: "dcgm-exporter"
+                      source: "dcgm-exporter"
+                      container_name: "dcgm-glm53"
+                      model: "z-ai/glm-5.3-flash"
+                      port: "9400"
+                      env: "${ENV}"
+                      host: "${CVM_HOST}"
+                      host_machine: "${CVM_HOST}"
+                      cvm_name: "${CVM_NAME}"
+                      ip: "${HOST_IP}"
+                      ppcie: "true"
+                      deployment: "glm-5.3-flash-vllm-pd4"
+                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"
+              - job_name: node-exporter-glm53
+                scrape_interval: 30s
+                metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: 'node_cpu_seconds_total|node_procs_(running|blocked)|node_load1|node_context_switches_total|node_pressure_(cpu_waiting|memory_waiting|memory_stalled|io_waiting|io_stalled)_seconds_total|node_memory_(MemTotal|MemAvailable|Shmem)_bytes|node_vmstat_(oom_kill|pgmajfault)'
+                    action: keep
+                  - source_labels: [__name__, mode]
+                    regex: 'node_cpu_seconds_total;(idle|nice|irq|guest|guest_nice)'
+                    action: drop
+                  - regex: 'ip'
+                    action: labeldrop
+                static_configs:
+                  - targets: ['node-exporter-glm53:9100']
+                    labels:
+                      service: "node-exporter"
+                      source: "node-exporter"
+                      container_name: "node-exporter-glm53"
+                      model: "z-ai/glm-5.3-flash"
+                      port: "9100"
+                      env: "${ENV}"
+                      host: "${CVM_HOST}"
+                      host_machine: "${CVM_HOST}"
+                      cvm_name: "${CVM_NAME}"
+                      ip: "${HOST_IP}"
+                      ppcie: "true"
+                      deployment: "glm-5.3-flash-vllm-pd4"
+                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"
+              - job_name: inference-proxy-proxy-glm53
+                scrape_interval: 15s
+                metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: 'inference_proxy_(input_tokens|request_duration_seconds)(_sum|_count)?'
+                    action: drop
+                  - source_labels: [method]
+                    regex: '(GET|POST|HEAD|OPTIONS|PUT|DELETE|PATCH)'
+                    target_label: __tmp_m
+                    replacement: 'ok'
+                    action: replace
+                  - source_labels: [__name__, __tmp_m]
+                    regex: 'http_requests?_[a-z_]+;'
+                    action: drop
+                  - regex: 'ip|__tmp_m'
+                    action: labeldrop
+                static_configs:
+                  - targets: ['proxy-glm53:8000']
+                    labels:
+                      service: "vllm-proxy"
+                      source: "vllm-proxy"
+                      container_name: "proxy-glm53"
+                      model: "z-ai/glm-5.3-flash"
+                      port: "8000"
+                      env: "${ENV}"
+                      host: "${CVM_HOST}"
+                      host_machine: "${CVM_HOST}"
+                      cvm_name: "${CVM_NAME}"
+                      ip: "${HOST_IP}"
+                      ppcie: "true"
+                      deployment: "glm-5.3-flash-vllm-pd4"
+                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-pd4-tp4p-dp4d-ep4-fi-a2a-bs2432-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r11-reuseids-ddirect-ovf"
+        prometheus/self:
+          config:
+            scrape_configs:
+              - job_name: otelcol-app
+                scrape_interval: 60s
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: 'go_.*|promhttp_.*|.*_created|otelcol_process_runtime_.*'
+                    action: drop
+                static_configs:
+                  - targets: ['localhost:8888']
+
+      processors:
+        metricstransform/proxy_caller:
+          transforms:
+            - include: ^inference_proxy_(completed_requests|input_tokens)(_total)?$$
+              match_type: regexp
+              action: update
+              operations:
+                - action: aggregate_labels
+                  label_set: [auth_path, ingress_route, tenant_context, request_id_origin, mode, service, source, container_name, model, exported_model, port, env, host, host_machine, cvm_name, ppcie, deployment, config_variant]
+                  aggregation_type: sum
+            - include: ^inference_proxy_requests_without_tenant(_total)?$$
+              match_type: regexp
+              action: update
+              operations:
+                - action: aggregate_labels
+                  label_set: [route, ingress_route, service, source, container_name, model, exported_model, port, env, host, host_machine, cvm_name, ppcie, deployment, config_variant]
+                  aggregation_type: sum
+
+        metricstransform/node_cpu:
+          transforms:
+            - include: ^node_cpu_seconds(_total)?$$
+              match_type: regexp
+              action: update
+              operations:
+                - action: aggregate_labels
+                  label_set: [mode]
+                  aggregation_type: sum
+
+        memory_limiter:
+          check_interval: 1s
+          limit_mib: 512
+          spike_limit_mib: 128
+
+        resource:
+          attributes:
+            - key: host.name
+              value: $${env:DD_HOSTNAME}
+              action: upsert
+            - key: cvm.name
+              value: $${env:CVM_NAME}
+              action: upsert
+            - key: host.machine
+              value: $${env:CVM_HOST}
+              action: insert
+            - key: deployment.environment
+              value: $${env:ENV}
+              action: upsert
+            - key: service.namespace
+              value: near-ai
+              action: insert
+
+        transform/docker_metadata:
+          error_mode: ignore
+          log_statements:
+            - context: log
+              statements:
+                - set(attributes["service.name"], attributes["attrs"]["com.docker.compose.service"]) where attributes["attrs"] != nil and attributes["attrs"]["com.docker.compose.service"] != nil
+                - set(attributes["service.name"], ParseJSON(attributes["attrs"]["com.datadoghq.ad.logs"])[0]["service"]) where attributes["attrs"] != nil and attributes["attrs"]["com.datadoghq.ad.logs"] != nil
+                - set(attributes["log.source"], ParseJSON(attributes["attrs"]["com.datadoghq.ad.logs"])[0]["source"]) where attributes["attrs"] != nil and attributes["attrs"]["com.datadoghq.ad.logs"] != nil
+                - set(attributes["service"], attributes["service.name"]) where attributes["attrs"] != nil and attributes["attrs"]["com.datadoghq.ad.logs"] != nil and attributes["service.name"] != nil
+                - set(attributes["source"], attributes["log.source"]) where attributes["attrs"] != nil and attributes["attrs"]["com.datadoghq.ad.logs"] != nil and attributes["log.source"] != nil
+                - set(attributes["container.name"], attributes["attrs"]["com.docker.compose.service"]) where attributes["attrs"] != nil and attributes["attrs"]["com.docker.compose.service"] != nil
+
+        filter/app_logs:
+          error_mode: ignore
+          logs:
+            log_record:
+              - 'attributes["model"] == nil and attributes["deployment"] == nil'
+              - 'attributes["service.name"] == "compose-manager"'
+              - 'attributes["service.name"] == "compose-manager-launcher"'
+              - 'attributes["service.name"] == "otelcol-management"'
+              - 'attributes["service.name"] == "otelcol-contrib"'
+              - 'attributes["service.name"] == "datadog-agent"'
+
+        groupbyattrs/docker_service:
+          keys:
+            - service.name
+            - service
+            - container.name
+            - log.source
+            - source
+            - log.iostream
+            - model
+            - served_model
+            - deployment
+            - env
+            - host
+            - ip
+            - port
+            - instance
+            - gpu_pair
+            - ppcie
+            - config_variant
+            - quantization
+            - eagle
+            - eagle_prefill_fairness
+            - sglang_revision
+            - engine_image
+
+        batch:
+          send_batch_size: 1024
+          send_batch_max_size: 2048
+          timeout: 5s
+
+      exporters:
+        otlphttp/gateway:
+          endpoint: https://telemetry.infra.near.ai
+          headers:
+            Authorization: "Bearer $${env:MONITORING_INGEST_TOKEN}"
+          sending_queue:
+            num_consumers: 1
+            queue_size: 128
+            storage: file_storage
+
+      extensions:
+        file_storage:
+          directory: /var/lib/otelcol-contrib/storage
+          create_directory: true
+
+      service:
+        extensions: [file_storage]
+        pipelines:
+          logs/app:
+            receivers: [filelog/docker_containers]
+            processors: [memory_limiter, resource, transform/docker_metadata, filter/app_logs, groupbyattrs/docker_service, batch]
+            exporters: [otlphttp/gateway]
+          metrics/app:
+            receivers: [prometheus/apps]
+            processors: [memory_limiter, resource, metricstransform/node_cpu, metricstransform/proxy_caller, batch]
+            exporters: [otlphttp/gateway]
+          metrics/otlp:
+            receivers: [otlp]
+            processors: [memory_limiter, resource, batch]
+            exporters: [otlphttp/gateway]
+          metrics/self:
+            receivers: [prometheus/self]
+            processors: [memory_limiter, resource, batch]
+            exporters: [otlphttp/gateway]
+          traces:
+            receivers: [otlp]
+            processors: [memory_limiter, resource, batch]
+            exporters: [otlphttp/gateway]
+        telemetry:
+          metrics:
+            readers:
+              - pull:
+                  exporter:
+                    prometheus:
+                      host: localhost
+                      port: 8888
+                      with_resource_constant_labels:
+                        included: [service.name, service.instance.id, service.version]
+          logs:
+            level: info
+
+  registrar_script:
+    content: |
+      #!/bin/sh
+      PROXY_URL="https://completions.near.ai"
+      TOKEN="$${MODEL_PROXY_TOKEN}"
+      INFERENCE_TOKEN="$${PROXY_TOKEN}"
+
+      if [ -z "$$TOKEN" ] || [ -z "$$INFERENCE_TOKEN" ]; then
+        echo "ERROR: MODEL_PROXY_TOKEN and PROXY_TOKEN are required for model-proxy registration"
+        exit 1
+      fi
+
+      ENDPOINT="$${HOST_IP}:$${HTTP_PORT}"
+      REGISTERED=false
+      FAILURE_COUNT=0
+      MAX_RETRIES=3
+
+      register_endpoint() {
+        echo "Registering endpoint $$1 with routing port $$2"
+        curl -fsS --max-time 10 -X POST "$$PROXY_URL/register/endpoint" \
+          -H "Authorization: Bearer $$TOKEN" \
+          -H "Content-Type: application/json" \
+          -d "{\"endpoint\":\"$$1\",\"routing_port\":$$2}"
+      }
+
+      unregister_endpoint() {
+        echo "Unregistering endpoint $$1"
+        curl -fsS --max-time 10 -X POST "$$PROXY_URL/unregister/endpoint" \
+          -H "Authorization: Bearer $$TOKEN" \
+          -H "Content-Type: application/json" \
+          -d "{\"endpoint\":\"$$1\"}"
+      }
+
+      register_model() {
+        curl -fsS --max-time 10 -X POST "$$PROXY_URL/register/model" \
+          -H "Authorization: Bearer $$TOKEN" \
+          -H "Content-Type: application/json" \
+          -d "{\"model\":\"$$1\",\"domain\":\"$$2\"}"
+      }
+
+      cleanup() {
+        echo "SIGTERM received, unregistering $$ENDPOINT"
+        unregister_endpoint "$$ENDPOINT"
+        REGISTERED=false
+        exit 0
+      }
+      trap cleanup TERM INT
+
+      mark_registered() {
+        if ! register_endpoint "$$ENDPOINT" "$${TLS_PORT}"; then
+          echo "[glm-5.3-flash-vllm-pd4] Endpoint registration failed; retrying on the next loop"
+          return 1
+        fi
+        if ! register_model "z-ai/glm-5.3-flash" "glm-5-3-flash.completions.near.ai"; then
+          echo "[glm-5.3-flash-vllm-pd4] Model registration failed; retrying on the next loop"
+          return 1
+        fi
+        if [ "$$REGISTERED" = false ]; then
+          echo "[glm-5.3-flash-vllm-pd4] Registered z-ai/glm-5.3-flash at $$ENDPOINT"
+        fi
+        REGISTERED=true
+      }
+
+
+      # Probe the host-published nginx port. The inference-proxy health-manages
+      # both internal replicas, so registration represents the pooled endpoint.
+      check_inference() {
+        status=$$(curl -sS --connect-timeout 10 --max-time 45 -o /dev/null -w "%{http_code}" \
+          -X POST "http://$${HOST_IP}:$${HTTP_PORT}/v1/chat/completions" \
+          -H "Authorization: Bearer $$INFERENCE_TOKEN" \
+          -H "Content-Type: application/json" \
+          -d '{"model":"z-ai/glm-5.3-flash","messages":[{"role":"user","content":"hi"}],"max_tokens":1}')
+        curl_status=$$?
+
+        if [ "$$curl_status" -ne 0 ]; then
+          case "$$curl_status" in
+            52|56)
+              echo "[glm-5.3-flash-vllm-pd4] Health probe hit connection-level backpressure (curl $$curl_status); treating as alive but saturated"
+              return 2
+              ;;
+            28)
+              # /v1/models answers from the HTTP layer, so a 2xx means busy, not down.
+              if curl -sf --connect-timeout 5 --max-time 10 \
+                -H "Authorization: Bearer $$INFERENCE_TOKEN" \
+                "http://$${HOST_IP}:$${HTTP_PORT}/v1/models" > /dev/null 2>&1; then
+                echo "[glm-5.3-flash-vllm-pd4] Health probe timed out but /v1/models is live; treating as alive but saturated"
+                return 2
+              fi
+              echo "[glm-5.3-flash-vllm-pd4] Health probe timed out and /v1/models is unreachable"
+              return 1
+              ;;
+          esac
+          echo "[glm-5.3-flash-vllm-pd4] Health probe curl failed with status $$curl_status"
+          return 1
+        fi
+
+        case "$$status" in
+          2*)
+            return 0
+            ;;
+          503)
+            echo "[glm-5.3-flash-vllm-pd4] Backend returned 503; treating as alive but saturated"
+            return 2
+            ;;
+          *)
+            echo "[glm-5.3-flash-vllm-pd4] Backend returned HTTP $$status"
+            return 1
+            ;;
+        esac
+      }
+
+      READY_URL="http://$${HOST_IP}:$${HTTP_PORT}/v1/models"
+      echo "Waiting for model to be ready (probing $$READY_URL)..."
+      ready_attempts=0
+      until curl --connect-timeout 5 --max-time 10 -sf \
+        -H "Authorization: Bearer $$INFERENCE_TOKEN" \
+        "$$READY_URL" > /dev/null 2>&1; do
+        ready_attempts=$$((ready_attempts + 1))
+        if [ "$$ready_attempts" -ge 30 ]; then
+          echo "WARN: model not reachable at $$READY_URL after $$ready_attempts attempts (~20m); entering registration loop anyway"
+          break
+        fi
+        echo "Model not ready yet (attempt $$ready_attempts/30), retrying in 30s..."
+        sleep 30
+      done
+      echo "Model ready, starting registration loop"
+
+      while true; do
+        date +%s > /tmp/registrar_alive
+        check_inference
+        health_status=$$?
+        case "$$health_status" in
+          0)
+            if mark_registered; then
+              FAILURE_COUNT=0
+            else
+              FAILURE_COUNT=$$((FAILURE_COUNT + 1))
+            fi
+            ;;
+          2)
+            echo "[glm-5.3-flash-vllm-pd4] Keeping $$ENDPOINT registered while backend is saturated"
+            if mark_registered; then
+              FAILURE_COUNT=0
+            else
+              FAILURE_COUNT=$$((FAILURE_COUNT + 1))
+            fi
+            ;;
+          *)
+            FAILURE_COUNT=$$((FAILURE_COUNT + 1))
+            echo "[glm-5.3-flash-vllm-pd4] Health check failed ($$FAILURE_COUNT/$$MAX_RETRIES)"
+            if [ "$$REGISTERED" = true ] && [ "$$FAILURE_COUNT" -ge "$$MAX_RETRIES" ]; then
+              echo "[glm-5.3-flash-vllm-pd4] Retry limit reached, unregistering $$ENDPOINT"
+              unregister_endpoint "$$ENDPOINT"
+              REGISTERED=false
+              echo "[glm-5.3-flash-vllm-pd4] Exiting to refresh DNS (container will auto-restart)"
+              exit 1
+            fi
+            ;;
+        esac
+        sleep 60
+      done
+  nginx_conf:
+    content: |
+      map $$request_method $$method_label {
+        GET GET;
+        HEAD HEAD;
+        POST POST;
+        PUT PUT;
+        PATCH PATCH;
+        DELETE DELETE;
+        OPTIONS OPTIONS;
+        default other;
+      }
+
+      log_format json_combined escape=json
+        '{'  '"time":"$$time_iso8601"'
+        ',"request_id":"$$request_id"'
+        ',"method":"$$method_label"'
+        ',"status":$$status'
+        ',"request_length":$$request_length'
+        ',"bytes_sent":$$bytes_sent'
+        ',"request_time":$$request_time'
+        ',"upstream_addr":"$$upstream_addr"'
+        '}';
+
+      access_log off;
+      error_log /dev/null;
+
+      proxy_http_version 1.1;
+      proxy_set_header Host $$host;
+      proxy_set_header X-Real-IP $$remote_addr;
+      proxy_set_header X-Forwarded-For $$proxy_add_x_forwarded_for;
+      proxy_set_header X-Forwarded-Proto $$scheme;
+      proxy_set_header Connection '';
+      proxy_buffering off;
+      proxy_cache off;
+      proxy_read_timeout 3600s;
+      client_max_body_size 100m;
+      client_body_buffer_size 1m;
+
+      # Upstreams resolve per request through the container network's DNS, so a
+      # recreated proxy is reached without an nginx reload.
+      resolver 127.0.0.11 valid=5s ipv6=off;
+
+      server {
+        listen 8000;
+        access_log /var/log/nginx/access.log json_combined;
+        location / {
+          set $$proxy_glm53 http://proxy-glm53:8000;
+          proxy_pass $$proxy_glm53;
+        }
+      }
+
+      server_names_hash_bucket_size 128;
+      ssl_certificate /etc/letsencrypt/live/completions.near.ai/fullchain.pem;
+      ssl_certificate_key /etc/letsencrypt/live/completions.near.ai/privkey.pem;
+      ssl_protocols TLSv1.2 TLSv1.3;
+
+      server {
+        listen 443 ssl http2;
+        access_log /var/log/nginx/access.log json_combined;
+        server_name glm-5-3-flash.completions.near.ai
+                    glm-5-3-flash.completions-stg.near.ai
+                    ~^glm-5-3-flash-i\d+\.completions(-stg)?\.near\.ai$$;
+        keepalive_timeout 1h;
+        keepalive_requests 1000000;
+        location ^~ /metrics { return 404; }
+        location ^~ /v1/metrics { return 404; }
+        location / {
+          set $$proxy_glm53 http://proxy-glm53:8000;
+          proxy_pass $$proxy_glm53;
+        }
+      }
