@@ -125,6 +125,7 @@ workflow's existing signatures stay valid for the images it published.
 | `publish-vllm-v0.34.0-pd-router-r9.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r9.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.34.0-pd-router-r11.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r11.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.1.0-kimi-k31-r3.yaml` | `.github/workflows/publish-vllm-v0.1.0-kimi-k31-r3.yaml@refs/heads/main` | `nearaidev/vllm` | active |
+| `publish-vllm-v0.1.0-kimi-k31-r4.yaml` | `.github/workflows/publish-vllm-v0.1.0-kimi-k31-r4.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-sglang-v0.5.23-secure-r2.yaml` | `.github/workflows/publish-sglang-v0.5.23-secure-r2.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-sglang-v0.5.23-secure-r4.yaml` | `.github/workflows/publish-sglang-v0.5.23-secure-r4.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-sglang-v0.5.23-glm53-r3.yaml` | `.github/workflows/publish-sglang-v0.5.23-glm53-r3.yaml@refs/heads/main` | `nearaidev/sglang` | active |
@@ -184,6 +185,7 @@ can no longer be followed.
 | `8546fff84d0c8acfd3c3f1dbbc8167f68ea51178fd18e2bdb85087abe29d21ea` | `v0.34.0-pd-router-r11` | `vllm-v0.34.0-pd-router-r11` | `73d558808618aca75af3ade235b6b8dbd488b7a0` | upstream vLLM |
 | `2d0f065eff326629b3e8938e36b1b31b1541b8b9b9c0f2ae85da68c12be20f05` | `v0.33.0-request-bounds-r1` | `vllm-v0.33.0-request-bounds-r1` | `c8ad48bbc65da1cc28dae72211356b1a51fac177` | upstream vLLM |
 | `50b1d0987ebaa796a25cd64a4c016486d8ced29368ff750deb982a761d5e1bf8` | `v0.1.0-kimi-k31-r3` | `vllm-v0.1.0-kimi-k31-r3` | `1c7fe99449cbf438082793fae970e77543b8f637` | upstream vLLM |
+| `36ae3079a66ac6fdce2c4a5636c1c4fbf855d731f0f47c9c059737320b7a0435` | `v0.1.0-kimi-k31-r4` | `vllm-v0.1.0-kimi-k31-r4` | `c56af3d60b41770dd2bcba1e5c4981a9668af731` | upstream vLLM |
 | `5eaa0d4637080c10958b6cd8a371ae2ebb749b7a1e19c85bcb1abb89ee2540e4` | - | `vllm-dsv41-lora` | `c87715224cc5712f5f302ac0e486f533c99ce5c5` | upstream vLLM |
 | `9c6ddd4319c4ab00e351d8650459e68b8830e36ffcc029d67fa5e19d0ac3ed17` | `glm53-hicache-w4afp8-v6` | `sglang-glm53-hicache-w4afp8` | `678a6b5ee3e4e7b83340f810c76530958eecc499` | `3eccc307…` |
 | `fa730e6e62b2ae8058114ce540487ade33ab93bc42b1179ae78edc92bd563fc5` | - | `sglang-glm53-hicache-w4afp8` | `29a7db96822caedff38c571dfef8942110702a23` | `3eccc307…` |
@@ -219,9 +221,9 @@ file and the matched value. Counts per rule:
 | `layout.ext`, `layout.size` | 1 each | the adapter weights file in `adapters/` |
 | `pins.digest` | 13 | image references pinned by tag, or defined inline |
 | `pins.raw-key` | 4 | images defined inline in a deployable |
-| `privacy.secret` | 12 | secret variables without a required-value check |
-| `public.domain` | 12 | domain names outside the public allowlist |
-| `public.repo` | 2 | served model ids that start with the organisation name |
+| `privacy.secret` | 13 | secret variables without a required-value check |
+| `public.domain` | 13 | domain names outside the public allowlist |
+| `public.repo` | 3 | served model ids that start with the organisation name |
 | `public.host` | 7 | host names in config values, labels or service names |
 | `stack.engine-backend` | 2 | a proxy backend list set at deploy time |
 | `status.key-set` | 2 | candidates whose services differ from their live files |
