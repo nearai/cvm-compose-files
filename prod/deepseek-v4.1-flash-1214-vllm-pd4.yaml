@@ -62,6 +62,8 @@ services:
         set -e
         echo "Downloading deepseek-ai/DeepSeek-V4.1-Flash-1214..."
         uvx --from 'huggingface_hub[hf_xet]' hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --revision 1589ebaad349c28fa53ee02584ff0b48c1728522
+        echo "Downloading NEAR-AI/DeepSeek-V4.1-Flash-1214-cyber-abliterated-lora-v1..."
+        uvx --from 'huggingface_hub[hf_xet]' hf download NEAR-AI/DeepSeek-V4.1-Flash-1214-cyber-abliterated-lora-v1 --revision ce70d30bed4e7e3c16658fb5451397c3926f1b4a
         echo "Download complete."
     volumes:
       - huggingface_cache:/root/.cache/huggingface
@@ -69,7 +71,7 @@ services:
       - HF_TOKEN=${HUGGING_FACE_HUB_TOKEN}
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"model-downloader","service":"model-downloader","tags":["model:multi","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      com.datadoghq.ad.logs: '[{"source":"model-downloader","service":"model-downloader","tags":["model:multi","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
 
   nginx:
     image: nginx@sha256:9e596d26590907ed433eb53c83c4016038025d4e004b15922786ba85c8957264
@@ -77,10 +79,14 @@ services:
     depends_on:
       proxy-dsv41:
         condition: service_started
+      proxy-dsv41-abliterated:
+        condition: service_started
     command: /bin/sh -c 'certs="/etc/letsencrypt/live/completions.near.ai/fullchain.pem"; last=$$(stat -L -c %Y $$certs 2>/dev/null); while :; do sleep 60; cur=$$(stat -L -c %Y $$certs 2>/dev/null); if [ -n "$$cur" ] && [ "$$cur" != "$$last" ]; then last=$$cur; echo "certs changed, reloading nginx"; nginx -s reload; fi; done & while :; do sleep 6h; nginx -s reload; done & nginx -g "daemon off;"'
     ports:
       - "8000:8000"
       - "8001:8001"
+      - "8002:8002"
+      - "8003:8003"
     volumes:
       - certs:/etc/letsencrypt:ro
     configs:
@@ -90,7 +96,7 @@ services:
     restart: unless-stopped
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"nginx","service":"nginx","tags":["model:multi","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      com.datadoghq.ad.logs: '[{"source":"nginx","service":"nginx","tags":["model:multi","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
 
   model-proxy-registrar:
     image: curlimages/curl@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17
@@ -106,6 +112,7 @@ services:
     environment:
       - HOST_IP=${HOST_IP}
       - TLS_PORT_DSV41=${TLS_PORT_DSV41:-8001}
+      - TLS_PORT_DSV41_ABLITERATED=${TLS_PORT_DSV41_ABLITERATED:-8003}
       - MODEL_PROXY_TOKEN=${MODEL_PROXY_TOKEN}
       - PROXY_TOKEN=${PROXY_TOKEN}
     configs:
@@ -114,7 +121,7 @@ services:
         mode: 0755
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"model-proxy-registrar","service":"model-proxy-registrar","tags":["model:multi","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      com.datadoghq.ad.logs: '[{"source":"model-proxy-registrar","service":"model-proxy-registrar","tags":["model:multi","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
 
   proxy-dsv41:
     <<: *vllm-proxy-common
@@ -150,7 +157,7 @@ services:
       - VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}
       - VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","port:8000","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","port:8000","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "inference-proxy"
       nearai.otel.service: "vllm-proxy"
@@ -166,8 +173,61 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+      nearai.otel.config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
 
+
+  proxy-dsv41-abliterated:
+    <<: *vllm-proxy-common
+    container_name: proxy-dsv41-abliterated
+    networks:
+      - default
+      - engine-dsv41-pd
+    depends_on:
+      engine-egress-probe:
+        condition: service_completed_successfully
+      pd-router-dsv41:
+        condition: service_started
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - CLOUD_API_URL=https://cloud-api.near.ai
+      - CLOUD_API_USAGE_TOKEN=${CLOUD_API_USAGE_TOKEN}
+      - COMPOSE_MANAGER_URL=http://compose-manager:8080
+      - LOG_FORMAT=json
+      - MODEL_NAME=deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated
+      - VLLM_PROXY_STRICT_REQUEST_MODEL=1
+      - VLLM_PROXY_PRIORITY_LOWER_FIRST=1
+      - VLLM_PROXY_ALLOWED_ORG_IDS=${DSV41_ABLITERATED_ALLOWED_ORG_IDS:-__no_organizations__}
+      - OHTTP_ENABLED=true
+      - TOKEN=${PROXY_TOKEN}${PROXY_TOKEN_NEXT:+,${PROXY_TOKEN_NEXT}}
+      - VLLM_BACKEND_URLS=http://pd-router-dsv41:9200
+      - VLLM_BACKEND_CONVERSATION_AFFINITY=1
+      - VLLM_BACKEND_AFFINITY_MAX_IMBALANCE=64
+      - VLLM_PROXY_MAX_REQUEST_SIZE=104857600
+      - VLLM_PROXY_POOL_IDLE_TIMEOUT_SECS=3
+      - TLS_CERT_PATH=/etc/letsencrypt/live/completions.near.ai/fullchain.pem
+      - USE_NV_ATTESTATION_SDK=true
+      - WEB_CONTEXT_SEARCH_URL=https://api.search.brave.com/res/v1/llm/context
+      - WEB_CONTEXT_SEARCH_API_KEY=${WEB_CONTEXT_SEARCH_API_KEY}
+      - VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}
+      - VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated","port:8002","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      nearai.otel.scrape: "true"
+      nearai.otel.job: "inference-proxy"
+      nearai.otel.service: "vllm-proxy"
+      nearai.otel.source: "vllm-proxy"
+      nearai.otel.container_name: "proxy-dsv41-abliterated"
+      nearai.otel.port: "8000"
+      nearai.otel.path: "/metrics"
+      nearai.otel.model: "deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated"
+      nearai.otel.deployment: "deepseek-v4.1-flash-1214-vllm-pd4"
+      nearai.otel.env: "${ENV}"
+      nearai.otel.host: "${CVM_HOST}"
+      nearai.otel.host_machine: "${CVM_HOST}"
+      nearai.otel.cvm_name: "${CVM_NAME}"
+      nearai.otel.ip: "${HOST_IP}"
+      nearai.otel.ppcie: "true"
+      nearai.otel.config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
 
   # Network namespace of all eight engines: they reach each other on loopback (ports differ per role),
   # and the router, the proxies and the collector reach them by name on one internal network.
@@ -223,6 +283,10 @@ services:
       - VLLM_LAB_FAST_LAUNCH=1
       - DS41F_DSPARK_L0_BROADCAST=1
       - DS41F_MEGA_MHC_AUX=1
+      - VLLM_NEAR_LORA_DECODER_REPLAY=1
+      - DS41F_MEGAMOE_WOB_LORA=1
+      - DS41F_MEGA_ATTN_WOB_LORA=1
+      - DS41F_R1_LORA_FUSE=1
       - VLLM_NEAR_ENGRAM_CPU_GATHER=1
       - VLLM_NEAR_ENGRAM_FAST_GATHER=1
       - VLLM_NEAR_ENGRAM_PRESTAGE=1
@@ -291,6 +355,8 @@ services:
       --tool-call-parser deepseek_v41
       --enable-auto-tool-choice
       --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
+      --enable-lora --max-loras 2 --max-cpu-loras 2 --max-lora-rank 1 --lora-target-modules wo_b
+      --lora-modules '{"name":"deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated","path":"/root/.cache/huggingface/hub/models--NEAR-AI--DeepSeek-V4.1-Flash-1214-cyber-abliterated-lora-v1/snapshots/ce70d30bed4e7e3c16658fb5451397c3926f1b4a","base_model_name":"deepseek-ai/DeepSeek-V4.1-Flash-1214"}'
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
       --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","max_prefill_cudagraph_capture_tokens":2048}'
       --prefill-schedule-interval 1
@@ -299,7 +365,7 @@ services:
       --host 0.0.0.0
       --port 9100
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:prefill","dp_rank:0","gpu:0","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:prefill","dp_rank:0","gpu:0","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -315,7 +381,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+      nearai.otel.config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
 
   model-vllm-dsv41-p1:
     <<: *dsv41-engine-common
@@ -347,6 +413,10 @@ services:
       - VLLM_LAB_FAST_LAUNCH=1
       - DS41F_DSPARK_L0_BROADCAST=1
       - DS41F_MEGA_MHC_AUX=1
+      - VLLM_NEAR_LORA_DECODER_REPLAY=1
+      - DS41F_MEGAMOE_WOB_LORA=1
+      - DS41F_MEGA_ATTN_WOB_LORA=1
+      - DS41F_R1_LORA_FUSE=1
       - VLLM_NEAR_ENGRAM_CPU_GATHER=1
       - VLLM_NEAR_ENGRAM_FAST_GATHER=1
       - VLLM_NEAR_ENGRAM_PRESTAGE=1
@@ -415,6 +485,8 @@ services:
       --tool-call-parser deepseek_v41
       --enable-auto-tool-choice
       --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
+      --enable-lora --max-loras 2 --max-cpu-loras 2 --max-lora-rank 1 --lora-target-modules wo_b
+      --lora-modules '{"name":"deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated","path":"/root/.cache/huggingface/hub/models--NEAR-AI--DeepSeek-V4.1-Flash-1214-cyber-abliterated-lora-v1/snapshots/ce70d30bed4e7e3c16658fb5451397c3926f1b4a","base_model_name":"deepseek-ai/DeepSeek-V4.1-Flash-1214"}'
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
       --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","max_prefill_cudagraph_capture_tokens":2048}'
       --prefill-schedule-interval 1
@@ -423,7 +495,7 @@ services:
       --host 0.0.0.0
       --port 9101
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:prefill","dp_rank:1","gpu:1","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:prefill","dp_rank:1","gpu:1","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -439,7 +511,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+      nearai.otel.config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
 
   model-vllm-dsv41-p2:
     <<: *dsv41-engine-common
@@ -470,6 +542,10 @@ services:
       - VLLM_LAB_FAST_LAUNCH=1
       - DS41F_DSPARK_L0_BROADCAST=1
       - DS41F_MEGA_MHC_AUX=1
+      - VLLM_NEAR_LORA_DECODER_REPLAY=1
+      - DS41F_MEGAMOE_WOB_LORA=1
+      - DS41F_MEGA_ATTN_WOB_LORA=1
+      - DS41F_R1_LORA_FUSE=1
       - VLLM_NEAR_ENGRAM_CPU_GATHER=1
       - VLLM_NEAR_ENGRAM_FAST_GATHER=1
       - VLLM_NEAR_ENGRAM_PRESTAGE=1
@@ -538,6 +614,8 @@ services:
       --tool-call-parser deepseek_v41
       --enable-auto-tool-choice
       --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
+      --enable-lora --max-loras 2 --max-cpu-loras 2 --max-lora-rank 1 --lora-target-modules wo_b
+      --lora-modules '{"name":"deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated","path":"/root/.cache/huggingface/hub/models--NEAR-AI--DeepSeek-V4.1-Flash-1214-cyber-abliterated-lora-v1/snapshots/ce70d30bed4e7e3c16658fb5451397c3926f1b4a","base_model_name":"deepseek-ai/DeepSeek-V4.1-Flash-1214"}'
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
       --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","max_prefill_cudagraph_capture_tokens":2048}'
       --prefill-schedule-interval 1
@@ -546,7 +624,7 @@ services:
       --host 0.0.0.0
       --port 9102
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:prefill","dp_rank:2","gpu:2","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:prefill","dp_rank:2","gpu:2","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -562,7 +640,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+      nearai.otel.config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
 
   model-vllm-dsv41-p3:
     <<: *dsv41-engine-common
@@ -593,6 +671,10 @@ services:
       - VLLM_LAB_FAST_LAUNCH=1
       - DS41F_DSPARK_L0_BROADCAST=1
       - DS41F_MEGA_MHC_AUX=1
+      - VLLM_NEAR_LORA_DECODER_REPLAY=1
+      - DS41F_MEGAMOE_WOB_LORA=1
+      - DS41F_MEGA_ATTN_WOB_LORA=1
+      - DS41F_R1_LORA_FUSE=1
       - VLLM_NEAR_ENGRAM_CPU_GATHER=1
       - VLLM_NEAR_ENGRAM_FAST_GATHER=1
       - VLLM_NEAR_ENGRAM_PRESTAGE=1
@@ -661,6 +743,8 @@ services:
       --tool-call-parser deepseek_v41
       --enable-auto-tool-choice
       --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
+      --enable-lora --max-loras 2 --max-cpu-loras 2 --max-lora-rank 1 --lora-target-modules wo_b
+      --lora-modules '{"name":"deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated","path":"/root/.cache/huggingface/hub/models--NEAR-AI--DeepSeek-V4.1-Flash-1214-cyber-abliterated-lora-v1/snapshots/ce70d30bed4e7e3c16658fb5451397c3926f1b4a","base_model_name":"deepseek-ai/DeepSeek-V4.1-Flash-1214"}'
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
       --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","max_prefill_cudagraph_capture_tokens":2048}'
       --prefill-schedule-interval 1
@@ -669,7 +753,7 @@ services:
       --host 0.0.0.0
       --port 9103
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:prefill","dp_rank:3","gpu:3","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:prefill","dp_rank:3","gpu:3","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -685,7 +769,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+      nearai.otel.config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
 
   model-vllm-dsv41-d0:
     <<: *dsv41-engine-common
@@ -717,6 +801,10 @@ services:
       - VLLM_LAB_FAST_LAUNCH=1
       - DS41F_DSPARK_L0_BROADCAST=1
       - DS41F_MEGA_MHC_AUX=1
+      - VLLM_NEAR_LORA_DECODER_REPLAY=1
+      - DS41F_MEGAMOE_WOB_LORA=1
+      - DS41F_MEGA_ATTN_WOB_LORA=1
+      - DS41F_R1_LORA_FUSE=1
       - VLLM_NEAR_ENGRAM_CPU_GATHER=1
       - VLLM_NEAR_ENGRAM_FAST_GATHER=1
       - VLLM_NEAR_ENGRAM_PRESTAGE=1
@@ -789,6 +877,8 @@ services:
       --enable-auto-tool-choice
       --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
       --additional-config '{"dspark_fused_markov":true}'
+      --enable-lora --max-loras 2 --max-cpu-loras 2 --max-lora-rank 1 --lora-target-modules wo_b
+      --lora-modules '{"name":"deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated","path":"/root/.cache/huggingface/hub/models--NEAR-AI--DeepSeek-V4.1-Flash-1214-cyber-abliterated-lora-v1/snapshots/ce70d30bed4e7e3c16658fb5451397c3926f1b4a","base_model_name":"deepseek-ai/DeepSeek-V4.1-Flash-1214"}'
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
       --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","max_prefill_cudagraph_capture_tokens":256}'
       --prefill-schedule-interval 4
@@ -797,7 +887,7 @@ services:
       --host 0.0.0.0
       --port 9104
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:decode","dp_rank:0","gpu:4","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:decode","dp_rank:0","gpu:4","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -813,7 +903,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+      nearai.otel.config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
 
   model-vllm-dsv41-d1:
     <<: *dsv41-engine-common
@@ -845,6 +935,10 @@ services:
       - VLLM_LAB_FAST_LAUNCH=1
       - DS41F_DSPARK_L0_BROADCAST=1
       - DS41F_MEGA_MHC_AUX=1
+      - VLLM_NEAR_LORA_DECODER_REPLAY=1
+      - DS41F_MEGAMOE_WOB_LORA=1
+      - DS41F_MEGA_ATTN_WOB_LORA=1
+      - DS41F_R1_LORA_FUSE=1
       - VLLM_NEAR_ENGRAM_CPU_GATHER=1
       - VLLM_NEAR_ENGRAM_FAST_GATHER=1
       - VLLM_NEAR_ENGRAM_PRESTAGE=1
@@ -917,6 +1011,8 @@ services:
       --enable-auto-tool-choice
       --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
       --additional-config '{"dspark_fused_markov":true}'
+      --enable-lora --max-loras 2 --max-cpu-loras 2 --max-lora-rank 1 --lora-target-modules wo_b
+      --lora-modules '{"name":"deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated","path":"/root/.cache/huggingface/hub/models--NEAR-AI--DeepSeek-V4.1-Flash-1214-cyber-abliterated-lora-v1/snapshots/ce70d30bed4e7e3c16658fb5451397c3926f1b4a","base_model_name":"deepseek-ai/DeepSeek-V4.1-Flash-1214"}'
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
       --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","max_prefill_cudagraph_capture_tokens":256}'
       --prefill-schedule-interval 4
@@ -925,7 +1021,7 @@ services:
       --host 0.0.0.0
       --port 9105
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:decode","dp_rank:1","gpu:5","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:decode","dp_rank:1","gpu:5","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -941,7 +1037,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+      nearai.otel.config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
 
   model-vllm-dsv41-d2:
     <<: *dsv41-engine-common
@@ -973,6 +1069,10 @@ services:
       - VLLM_LAB_FAST_LAUNCH=1
       - DS41F_DSPARK_L0_BROADCAST=1
       - DS41F_MEGA_MHC_AUX=1
+      - VLLM_NEAR_LORA_DECODER_REPLAY=1
+      - DS41F_MEGAMOE_WOB_LORA=1
+      - DS41F_MEGA_ATTN_WOB_LORA=1
+      - DS41F_R1_LORA_FUSE=1
       - VLLM_NEAR_ENGRAM_CPU_GATHER=1
       - VLLM_NEAR_ENGRAM_FAST_GATHER=1
       - VLLM_NEAR_ENGRAM_PRESTAGE=1
@@ -1045,6 +1145,8 @@ services:
       --enable-auto-tool-choice
       --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
       --additional-config '{"dspark_fused_markov":true}'
+      --enable-lora --max-loras 2 --max-cpu-loras 2 --max-lora-rank 1 --lora-target-modules wo_b
+      --lora-modules '{"name":"deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated","path":"/root/.cache/huggingface/hub/models--NEAR-AI--DeepSeek-V4.1-Flash-1214-cyber-abliterated-lora-v1/snapshots/ce70d30bed4e7e3c16658fb5451397c3926f1b4a","base_model_name":"deepseek-ai/DeepSeek-V4.1-Flash-1214"}'
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
       --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","max_prefill_cudagraph_capture_tokens":256}'
       --prefill-schedule-interval 4
@@ -1053,7 +1155,7 @@ services:
       --host 0.0.0.0
       --port 9106
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:decode","dp_rank:2","gpu:6","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:decode","dp_rank:2","gpu:6","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -1069,7 +1171,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+      nearai.otel.config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
 
   model-vllm-dsv41-d3:
     <<: *dsv41-engine-common
@@ -1101,6 +1203,10 @@ services:
       - VLLM_LAB_FAST_LAUNCH=1
       - DS41F_DSPARK_L0_BROADCAST=1
       - DS41F_MEGA_MHC_AUX=1
+      - VLLM_NEAR_LORA_DECODER_REPLAY=1
+      - DS41F_MEGAMOE_WOB_LORA=1
+      - DS41F_MEGA_ATTN_WOB_LORA=1
+      - DS41F_R1_LORA_FUSE=1
       - VLLM_NEAR_ENGRAM_CPU_GATHER=1
       - VLLM_NEAR_ENGRAM_FAST_GATHER=1
       - VLLM_NEAR_ENGRAM_PRESTAGE=1
@@ -1173,6 +1279,8 @@ services:
       --enable-auto-tool-choice
       --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":false}'
       --additional-config '{"dspark_fused_markov":true}'
+      --enable-lora --max-loras 2 --max-cpu-loras 2 --max-lora-rank 1 --lora-target-modules wo_b
+      --lora-modules '{"name":"deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated","path":"/root/.cache/huggingface/hub/models--NEAR-AI--DeepSeek-V4.1-Flash-1214-cyber-abliterated-lora-v1/snapshots/ce70d30bed4e7e3c16658fb5451397c3926f1b4a","base_model_name":"deepseek-ai/DeepSeek-V4.1-Flash-1214"}'
       --engram-config '{"cpu_offload":true,"dp_shared_memory":true}'
       --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","max_prefill_cudagraph_capture_tokens":256}'
       --prefill-schedule-interval 4
@@ -1181,7 +1289,7 @@ services:
       --host 0.0.0.0
       --port 9107
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:decode","dp_rank:3","gpu:7","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","replica:r1","pd_role:decode","dp_rank:3","gpu:7","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -1197,7 +1305,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+      nearai.otel.config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
 
   pd-router-dsv41:
     image: docker.io/nearaidev/vllm@sha256:2021af68fad4accd24b3d64d404eda7eb73b24eac2f82e20fe7f26903d296dde
@@ -1253,7 +1361,7 @@ services:
     restart: unless-stopped
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "pd-router"
       nearai.otel.service: "pd-router"
@@ -1269,7 +1377,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+      nearai.otel.config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
 
   dcgm-dsv41:
     image: nvcr.io/nvidia/k8s/dcgm-exporter@sha256:ed594cf53fe6942e84b07b0740cdcbb249fa4b39cb21feeebf93881ae51f0b5e
@@ -1292,7 +1400,7 @@ services:
     restart: unless-stopped
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"dcgm-exporter","service":"dcgm-exporter","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      com.datadoghq.ad.logs: '[{"source":"dcgm-exporter","service":"dcgm-exporter","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1214","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "dcgm"
       nearai.otel.service: "dcgm-exporter"
@@ -1308,7 +1416,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+      nearai.otel.config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
 
   node-exporter-dsv41:
     image: prom/node-exporter@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe
@@ -1349,7 +1457,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+      nearai.otel.config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
 
   engine-egress-probe:
     image: curlimages/curl@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17
@@ -1423,7 +1531,7 @@ services:
         max-size: "20m"
         max-file: "3"
     labels:
-      com.datadoghq.ad.logs: '[{"source":"otelcol-contrib","service":"otelcol-contrib","tags":["model:multi","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
+      com.datadoghq.ad.logs: '[{"source":"otelcol-contrib","service":"otelcol-contrib","tags":["model:multi","deployment:deepseek-v4.1-flash-1214-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"]}]'
 
 networks:
   default:
@@ -1651,7 +1759,7 @@ configs:
                       container_name: "model-vllm-dsv41-p0"
                       model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
                       served_model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-                      model_revision: "1bae0e1088993b9b82de08f59de5be5a34e42170"
+                      model_revision: "1589ebaad349c28fa53ee02584ff0b48c1728522"
                       replica: "r1"
                       pd_role: "prefill"
                       dp_rank: "0"
@@ -1664,7 +1772,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1214-vllm-pd4"
-                      config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+                      config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
               - job_name: vllm-model-vllm-dsv41-p1
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -1734,7 +1842,7 @@ configs:
                       container_name: "model-vllm-dsv41-p1"
                       model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
                       served_model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-                      model_revision: "1bae0e1088993b9b82de08f59de5be5a34e42170"
+                      model_revision: "1589ebaad349c28fa53ee02584ff0b48c1728522"
                       replica: "r1"
                       pd_role: "prefill"
                       dp_rank: "1"
@@ -1747,7 +1855,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1214-vllm-pd4"
-                      config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+                      config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
               - job_name: vllm-model-vllm-dsv41-p2
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -1817,7 +1925,7 @@ configs:
                       container_name: "model-vllm-dsv41-p2"
                       model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
                       served_model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-                      model_revision: "1bae0e1088993b9b82de08f59de5be5a34e42170"
+                      model_revision: "1589ebaad349c28fa53ee02584ff0b48c1728522"
                       replica: "r1"
                       pd_role: "prefill"
                       dp_rank: "2"
@@ -1830,7 +1938,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1214-vllm-pd4"
-                      config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+                      config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
               - job_name: vllm-model-vllm-dsv41-p3
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -1900,7 +2008,7 @@ configs:
                       container_name: "model-vllm-dsv41-p3"
                       model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
                       served_model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-                      model_revision: "1bae0e1088993b9b82de08f59de5be5a34e42170"
+                      model_revision: "1589ebaad349c28fa53ee02584ff0b48c1728522"
                       replica: "r1"
                       pd_role: "prefill"
                       dp_rank: "3"
@@ -1913,7 +2021,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1214-vllm-pd4"
-                      config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+                      config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
               - job_name: vllm-model-vllm-dsv41-d0
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -1988,7 +2096,7 @@ configs:
                       container_name: "model-vllm-dsv41-d0"
                       model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
                       served_model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-                      model_revision: "1bae0e1088993b9b82de08f59de5be5a34e42170"
+                      model_revision: "1589ebaad349c28fa53ee02584ff0b48c1728522"
                       replica: "r1"
                       pd_role: "decode"
                       dp_rank: "0"
@@ -2001,7 +2109,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1214-vllm-pd4"
-                      config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+                      config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
               - job_name: vllm-model-vllm-dsv41-d1
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -2076,7 +2184,7 @@ configs:
                       container_name: "model-vllm-dsv41-d1"
                       model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
                       served_model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-                      model_revision: "1bae0e1088993b9b82de08f59de5be5a34e42170"
+                      model_revision: "1589ebaad349c28fa53ee02584ff0b48c1728522"
                       replica: "r1"
                       pd_role: "decode"
                       dp_rank: "1"
@@ -2089,7 +2197,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1214-vllm-pd4"
-                      config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+                      config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
               - job_name: vllm-model-vllm-dsv41-d2
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -2164,7 +2272,7 @@ configs:
                       container_name: "model-vllm-dsv41-d2"
                       model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
                       served_model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-                      model_revision: "1bae0e1088993b9b82de08f59de5be5a34e42170"
+                      model_revision: "1589ebaad349c28fa53ee02584ff0b48c1728522"
                       replica: "r1"
                       pd_role: "decode"
                       dp_rank: "2"
@@ -2177,7 +2285,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1214-vllm-pd4"
-                      config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+                      config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
               - job_name: vllm-model-vllm-dsv41-d3
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -2252,7 +2360,7 @@ configs:
                       container_name: "model-vllm-dsv41-d3"
                       model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
                       served_model: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-                      model_revision: "1bae0e1088993b9b82de08f59de5be5a34e42170"
+                      model_revision: "1589ebaad349c28fa53ee02584ff0b48c1728522"
                       replica: "r1"
                       pd_role: "decode"
                       dp_rank: "3"
@@ -2265,7 +2373,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1214-vllm-pd4"
-                      config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+                      config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
               - job_name: dcgm-dcgm-dsv41
                 scrape_interval: 30s
                 metrics_path: /metrics
@@ -2287,7 +2395,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1214-vllm-pd4"
-                      config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+                      config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
               - job_name: node-exporter-dsv41
                 scrape_interval: 30s
                 metrics_path: /metrics
@@ -2315,7 +2423,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1214-vllm-pd4"
-                      config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+                      config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
               - job_name: inference-proxy-proxy-dsv41
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -2348,7 +2456,41 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1214-vllm-pd4"
-                      config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+                      config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+
+              - job_name: inference-proxy-proxy-dsv41-abliterated
+                scrape_interval: 15s
+                metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: 'inference_proxy_(input_tokens|request_duration_seconds)(_sum|_count)?'
+                    action: drop
+                  - source_labels: [method]
+                    regex: '(GET|POST|HEAD|OPTIONS|PUT|DELETE|PATCH)'
+                    target_label: __tmp_m
+                    replacement: 'ok'
+                    action: replace
+                  - source_labels: [__name__, __tmp_m]
+                    regex: 'http_requests?_[a-z_]+;'
+                    action: drop
+                  - regex: 'ip|__tmp_m'
+                    action: labeldrop
+                static_configs:
+                  - targets: ['proxy-dsv41-abliterated:8000']
+                    labels:
+                      service: "vllm-proxy"
+                      source: "vllm-proxy"
+                      container_name: "proxy-dsv41-abliterated"
+                      model: "deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated"
+                      port: "8002"
+                      env: "${ENV}"
+                      host: "${CVM_HOST}"
+                      host_machine: "${CVM_HOST}"
+                      cvm_name: "${CVM_NAME}"
+                      ip: "${HOST_IP}"
+                      ppcie: "true"
+                      deployment: "deepseek-v4.1-flash-1214-vllm-pd4"
+                      config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
 
               - job_name: pd-router-pd-router-dsv41
                 scrape_interval: 15s
@@ -2375,7 +2517,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1214-vllm-pd4"
-                      config_variant: "vllm0340-b200-r3-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
+                      config_variant: "vllm0340-b200-r3-lora2r1-dspark5-4p4d-dep4-nixl-router-r12-cc-engram-v52-megamoe-markov-fastlaunch"
 
         prometheus/self:
           config:
@@ -2558,7 +2700,7 @@ configs:
 
       MAX_RETRIES=3
 
-      PORTS="8000"
+      PORTS="8000 8002"
 
       for port in $$PORTS; do
         eval "REG_$$port=false"
@@ -2568,6 +2710,7 @@ configs:
       routing_port_for() {
         case $$1 in
           8000) echo "$${TLS_PORT_DSV41}" ;;
+          8002) echo "$${TLS_PORT_DSV41_ABLITERATED}" ;;
           *) return 1 ;;
         esac
       }
@@ -2575,6 +2718,7 @@ configs:
       model_for() {
         case $$1 in
           8000) echo "deepseek-ai/DeepSeek-V4.1-Flash-1214" ;;
+          8002) echo "deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated" ;;
           *) return 1 ;;
         esac
       }
@@ -2582,6 +2726,7 @@ configs:
       domain_for() {
         case $$1 in
           8000) echo "deepseek-v4-1-flash.completions.near.ai" ;;
+          8002) echo "deepseek-v4-1-flash-abliterated.completions.near.ai" ;;
           *) return 1 ;;
         esac
       }
@@ -2696,6 +2841,7 @@ configs:
         done
 
         register_model "deepseek-ai/DeepSeek-V4.1-Flash-1214" "deepseek-v4-1-flash.completions.near.ai"
+        register_model "deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated" "deepseek-v4-1-flash-abliterated.completions.near.ai"
         date +%s > /tmp/registrar_alive
         sleep 60
       done
@@ -2754,6 +2900,16 @@ configs:
       }
 
 
+      server {
+        listen 8002;
+        access_log /var/log/nginx/access.log json_combined;
+        location = /v1/models { default_type application/json; add_header x-nearai-verbatim-request 1 always; return 200 '{"object":"list","data":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated","object":"model","owned_by":"vllm","max_model_len":1048576}]}'; }
+        location / {
+          set $$proxy_dsv41_abliterated http://proxy-dsv41-abliterated:8000;
+          proxy_pass $$proxy_dsv41_abliterated;
+        }
+      }
+
       server_names_hash_bucket_size 128;
       ssl_certificate /etc/letsencrypt/live/completions.near.ai/fullchain.pem;
       ssl_certificate_key /etc/letsencrypt/live/completions.near.ai/privkey.pem;
@@ -2776,3 +2932,19 @@ configs:
         }
       }
 
+      server {
+        listen 8003 ssl http2;
+        access_log /var/log/nginx/access.log json_combined;
+        server_name deepseek-v4-1-flash-abliterated.completions.near.ai
+                    deepseek-v4-1-flash-abliterated.completions-stg.near.ai
+                    ~^deepseek-v4-1-flash-abliterated-i\d+\.completions(-stg)?\.near\.ai$$;
+        keepalive_timeout 1h;
+        keepalive_requests 1000000;
+        location ^~ /metrics { return 404; }
+        location ^~ /v1/metrics { return 404; }
+        location = /v1/models { default_type application/json; add_header x-nearai-verbatim-request 1 always; return 200 '{"object":"list","data":[{"id":"deepseek-ai/DeepSeek-V4.1-Flash-1214-abliterated","object":"model","owned_by":"vllm","max_model_len":1048576}]}'; }
+        location / {
+          set $$proxy_dsv41_abliterated http://proxy-dsv41-abliterated:8000;
+          proxy_pass $$proxy_dsv41_abliterated;
+        }
+      }
