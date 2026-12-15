@@ -91,6 +91,7 @@ x-qwen3-6-common: &qwen3-6-common
       --mamba-radix-cache-strategy extra_buffer
       --disable-prefill-cuda-graph
       --mm-feature-transport cpu
+      --limit-mm-data-per-request '{"image": 64, "video": 0, "audio": 0}'
       --mem-fraction-static 0.85
       --max-running-requests 128
       --context-length 262144
@@ -238,7 +239,7 @@ x-sg-glm53-flash-common: &sg-glm53-flash-common
       --enable-cache-report
       --log-requests-level 0
       --disable-fast-image-processor
-      --limit-mm-data-per-request '{"image": 64}'
+      --limit-mm-data-per-request '{"image": 64, "video": 0, "audio": 0}'
       --enable-hierarchical-cache
       --hicache-write-policy write_through_selective
       --hicache-io-backend direct
@@ -324,7 +325,7 @@ x-sg-glm53-flash-tp2: &sg-glm53-flash-tp2
       --enable-cache-report
       --log-requests-level 0
       --disable-fast-image-processor
-      --limit-mm-data-per-request '{"image": 64}'
+      --limit-mm-data-per-request '{"image": 64, "video": 0, "audio": 0}'
       --max-mamba-cache-size 380
       --mamba-ssm-dtype bfloat16
       --disable-overlap-schedule
@@ -910,7 +911,7 @@ services:
               device_ids: ["1"]
               capabilities: [gpu]
     labels:
-      com.datadoghq.ad.logs: '[{"source":"sglang","service":"sglang","tags":["model:Qwen/Qwen3.6-35B-A3B-FP8","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8008","instance:1"]}]'
+      com.datadoghq.ad.logs: '[{"source":"sglang","service":"sglang","tags":["model:Qwen/Qwen3.6-35B-A3B-FP8","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8008","instance:1","config_variant:qwen36-tp1-offline-secure-r2-img64-vid0-aud0"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "sglang"
       nearai.otel.service: "sglang"
@@ -923,7 +924,7 @@ services:
       nearai.otel.model_path: "Qwen/Qwen3.6-35B-A3B-FP8"
       nearai.otel.engine_image: "2321e3c217f0"
       nearai.otel.instance: "1"
-      nearai.otel.config_variant: "qwen36-tp1-offline-secure-r2"
+      nearai.otel.config_variant: "qwen36-tp1-offline-secure-r2-img64-vid0-aud0"
       nearai.otel.deployment: "pack-small-models"
       nearai.otel.env: "${ENV}"
       nearai.otel.host: "${CVM_HOST}"
@@ -1013,6 +1014,7 @@ services:
       --mem-fraction-static 0.65
       --attention-backend fa3
       --mm-attention-backend fa3
+      --limit-mm-data-per-request '{"image": 64, "video": 0, "audio": 0}'
       --chunked-prefill-size 4096
       --max-prefill-tokens 4096
       --max-mamba-cache-size 96
@@ -1056,7 +1058,7 @@ services:
               device_ids: ["2"]
               capabilities: [gpu]
     labels:
-      com.datadoghq.ad.logs: '[{"source":"sglang","service":"sglang","tags":["model:Qwen/Qwen3.8-27B-FP8","served_model:Qwen/Qwen3.8-27B","model_revision:017b9c7af6b5689d5dd426a76e0bc077eb5ca20a","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8000","instance:0","gpu_pair:2","config_variant:qwen38-coloc-fa3-m96-prio-mf65-v0523-secure-r2","quantization:fp8","lora:abliterated-r1","sglang_revision:0.5.23-near-secure","engine_image:2321e3c217f0"]}]'
+      com.datadoghq.ad.logs: '[{"source":"sglang","service":"sglang","tags":["model:Qwen/Qwen3.8-27B-FP8","served_model:Qwen/Qwen3.8-27B","model_revision:017b9c7af6b5689d5dd426a76e0bc077eb5ca20a","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8000","instance:0","gpu_pair:2","config_variant:qwen38-coloc-fa3-m96-prio-mf65-v0523-secure-r2-img64-vid0-aud0","quantization:fp8","lora:abliterated-r1","sglang_revision:0.5.23-near-secure","engine_image:2321e3c217f0"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "sglang"
       nearai.otel.service: "sglang"
@@ -1076,7 +1078,7 @@ services:
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.instance: "0"
       nearai.otel.gpu_pair: "2"
-      nearai.otel.config_variant: "qwen38-coloc-fa3-m96-prio-mf65-v0523-secure-r2"
+      nearai.otel.config_variant: "qwen38-coloc-fa3-m96-prio-mf65-v0523-secure-r2-img64-vid0-aud0"
       nearai.otel.quantization: "fp8"
       nearai.otel.chunk_size: "4096"
       nearai.otel.max_prefill_tokens: "4096"
@@ -1418,13 +1420,13 @@ services:
       --no-disable-hybrid-kv-cache-manager
       --enable-prefix-caching
       --prefix-match-unit 64
-      --limit-mm-per-prompt '{"image": 4}'
+      --limit-mm-per-prompt '{"image": 4, "video": 0}'
       --kv-transfer-config '{"kv_connector":"MultiConnector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_connector_extra_config":{"kv_lease_duration":30,"enable_prog_thread":false}},{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":429496729600,"lazy_offload":false}}]}}'
       --no-enable-log-requests
       --host 0.0.0.0
       --port 9100
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:prefill","gpu:4,5","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-pgraph1024"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:prefill","gpu:4,5","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-pgraph1024-img4-vid0"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -1442,7 +1444,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-pgraph1024"
+      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-pgraph1024-img4-vid0"
 
   model-vllm-glm53-a-decode0:
     <<: *glm53-engine-common
@@ -1537,13 +1539,13 @@ services:
       --no-disable-hybrid-kv-cache-manager
       --enable-prefix-caching
       --prefix-match-unit 64
-      --limit-mm-per-prompt '{"image": 4}'
+      --limit-mm-per-prompt '{"image": 4, "video": 0}'
       --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"kv_lease_duration":30,"enable_prog_thread":false}}'
       --no-enable-log-requests
       --host 0.0.0.0
       --port 9110
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:decode","gpu:6,7","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:decode","gpu:6,7","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-img4-vid0"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -1561,7 +1563,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-img4-vid0"
 
   pd-router-glm53-a:
     # One router per prefill/decode pair.
@@ -1619,7 +1621,7 @@ services:
     restart: unless-stopped
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:z-ai/glm-5.3-flash","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"]}]'
+      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:z-ai/glm-5.3-flash","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-img4-vid0"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "pd-router"
       nearai.otel.service: "pd-router"
@@ -1635,7 +1637,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-img4-vid0"
 
 
   # Kept only for the switch to the P/D set; removed in a follow-up.
@@ -1655,7 +1657,7 @@ services:
               device_ids: ["4","5"]
               capabilities: [gpu]
     labels:
-      com.datadoghq.ad.logs: '[{"source":"sglang","service":"sglang","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","precision:int4-weights-fp8-activations-fp8-kv","deployment:pack-small-models","config_variant:w4afp8-qsplit-hicacheoff-mamba380-fp8kv-memopt086-mr64-c8192-admission-reserve-v10-pdi2-h200-tp2-ep2-eagle-fixed-4-1-5-strict-budget8192-obs-v1-v0523-glm53-r3-offline","request_logging:disabled","engine_image:0ca61f6ab34f","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8009","instance:1"]}]'
+      com.datadoghq.ad.logs: '[{"source":"sglang","service":"sglang","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","precision:int4-weights-fp8-activations-fp8-kv","deployment:pack-small-models","config_variant:w4afp8-qsplit-hicacheoff-mamba380-fp8kv-memopt086-mr64-c8192-admission-reserve-v10-pdi2-h200-tp2-ep2-eagle-fixed-4-1-5-strict-budget8192-obs-v1-v0523-glm53-r3-offline-img64-vid0-aud0","request_logging:disabled","engine_image:0ca61f6ab34f","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8009","instance:1"]}]'
       nearai.otel.scrape: "false"
       nearai.otel.job: "sglang"
       nearai.otel.service: "sglang"
@@ -1667,7 +1669,7 @@ services:
       nearai.otel.model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
       nearai.otel.served_model: "z-ai/glm-5.3-flash"
       nearai.otel.deployment: "pack-small-models"
-      nearai.otel.config_variant: "w4afp8-qsplit-hicacheoff-mamba380-fp8kv-memopt086-mr64-c8192-admission-reserve-v10-pdi2-h200-tp2-ep2-eagle-fixed-4-1-5-strict-budget8192-obs-v1-v0523-glm53-r3-offline"
+      nearai.otel.config_variant: "w4afp8-qsplit-hicacheoff-mamba380-fp8kv-memopt086-mr64-c8192-admission-reserve-v10-pdi2-h200-tp2-ep2-eagle-fixed-4-1-5-strict-budget8192-obs-v1-v0523-glm53-r3-offline-img64-vid0-aud0"
       nearai.otel.thinking_budget_policy: "default8192-public-to-native"
       nearai.otel.request_logging: "disabled"
       nearai.otel.engine_image: "0ca61f6ab34f"
@@ -1728,7 +1730,7 @@ services:
               device_ids: ["6","7"]
               capabilities: [gpu]
     labels:
-      com.datadoghq.ad.logs: '[{"source":"sglang","service":"sglang","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","precision:int4-weights-fp8-activations-fp8-kv","deployment:pack-small-models","config_variant:w4afp8-qsplit-hicacheoff-mamba380-fp8kv-memopt086-mr64-c8192-admission-reserve-v10-pdi2-h200-tp2-ep2-eagle-fixed-4-1-5-strict-budget8192-obs-v1-v0523-glm53-r3-offline","request_logging:disabled","engine_image:0ca61f6ab34f","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8009","instance:2"]}]'
+      com.datadoghq.ad.logs: '[{"source":"sglang","service":"sglang","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","precision:int4-weights-fp8-activations-fp8-kv","deployment:pack-small-models","config_variant:w4afp8-qsplit-hicacheoff-mamba380-fp8kv-memopt086-mr64-c8192-admission-reserve-v10-pdi2-h200-tp2-ep2-eagle-fixed-4-1-5-strict-budget8192-obs-v1-v0523-glm53-r3-offline-img64-vid0-aud0","request_logging:disabled","engine_image:0ca61f6ab34f","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8009","instance:2"]}]'
       nearai.otel.scrape: "false"
       nearai.otel.job: "sglang"
       nearai.otel.service: "sglang"
@@ -1740,7 +1742,7 @@ services:
       nearai.otel.model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
       nearai.otel.served_model: "z-ai/glm-5.3-flash"
       nearai.otel.deployment: "pack-small-models"
-      nearai.otel.config_variant: "w4afp8-qsplit-hicacheoff-mamba380-fp8kv-memopt086-mr64-c8192-admission-reserve-v10-pdi2-h200-tp2-ep2-eagle-fixed-4-1-5-strict-budget8192-obs-v1-v0523-glm53-r3-offline"
+      nearai.otel.config_variant: "w4afp8-qsplit-hicacheoff-mamba380-fp8kv-memopt086-mr64-c8192-admission-reserve-v10-pdi2-h200-tp2-ep2-eagle-fixed-4-1-5-strict-budget8192-obs-v1-v0523-glm53-r3-offline-img64-vid0-aud0"
       nearai.otel.thinking_budget_policy: "default8192-public-to-native"
       nearai.otel.request_logging: "disabled"
       nearai.otel.engine_image: "0ca61f6ab34f"
@@ -1947,6 +1949,7 @@ services:
         Qwen/Qwen3-VL-30B-A3B-Instruct-FP8
         --revision d9748a51ae66354c4dad665aab2c71f26cf2c8cd
         --served-model-name Qwen/Qwen3-VL-30B-A3B-Instruct
+        --limit-mm-per-prompt '{"video": 0}'
         --enable-prefix-caching
         --tensor-parallel-size 1
         --gpu-memory-utilization 0.35
@@ -1968,7 +1971,7 @@ services:
               device_ids: ["3"]
               capabilities: [gpu]
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:Qwen/Qwen3-VL-30B-A3B-Instruct","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8003"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:Qwen/Qwen3-VL-30B-A3B-Instruct","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8003","config_variant:qwen3vl-kv16g-v1runner-offline-request-bounds-vid0"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -1981,7 +1984,7 @@ services:
       nearai.otel.model_path: "Qwen/Qwen3-VL-30B-A3B-Instruct-FP8"
       nearai.otel.engine_image: "2d0f065eff32"
       nearai.otel.instance: "1"
-      nearai.otel.config_variant: "qwen3vl-kv16g-v1runner-offline-request-bounds"
+      nearai.otel.config_variant: "qwen3vl-kv16g-v1runner-offline-request-bounds-vid0"
       nearai.otel.deployment: "pack-small-models"
       nearai.otel.env: "${ENV}"
       nearai.otel.host: "${CVM_HOST}"
@@ -2894,6 +2897,7 @@ configs:
                       ip: "${HOST_IP}"
                       port: "8008"
                       instance: "1"
+                      config_variant: "qwen36-tp1-offline-secure-r2-img64-vid0-aud0"
               - job_name: vllm-model-vllm-glm53-a-prefill0
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -2918,7 +2922,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "pack-small-models"
-                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-pgraph1024"
+                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-pgraph1024-img4-vid0"
               - job_name: vllm-model-vllm-glm53-a-decode0
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -2943,7 +2947,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "pack-small-models"
-                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-img4-vid0"
               # A router answers 503 while any of its engines is down, so a missed scrape is expected then.
               # Only the router's own series are kept; its aggregated engine series are scraped directly.
               - job_name: pd-router-pd-router-glm53-a
@@ -2970,7 +2974,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "pack-small-models"
-                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf"
+                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r8-ddirect-ovf-img4-vid0"
               - job_name: ghost-aggregator-glm53-ghost-aggregator
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -3024,6 +3028,7 @@ configs:
                       cvm_name: "${CVM_NAME}"
                       ip: "${HOST_IP}"
                       port: "8003"
+                      config_variant: "qwen3vl-kv16g-v1runner-offline-request-bounds-vid0"
               - job_name: vllm-model-vllm-qwen3-embedding-0.6b-tp1
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -3203,7 +3208,7 @@ configs:
                       instance: "0"
                       gpu_pair: "2"
                       model_revision: "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a"
-                      config_variant: "qwen38-coloc-fa3-m96-prio-mf65-v0523-secure-r2"
+                      config_variant: "qwen38-coloc-fa3-m96-prio-mf65-v0523-secure-r2-img64-vid0-aud0"
                       quantization: "fp8"
                       chunk_size: "4096"
                       max_prefill_tokens: "4096"
