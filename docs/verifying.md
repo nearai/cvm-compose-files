@@ -128,6 +128,7 @@ workflow's existing signatures stay valid for the images it published.
 | `publish-sglang-v0.5.23-secure-r2.yaml` | `.github/workflows/publish-sglang-v0.5.23-secure-r2.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-sglang-v0.5.23-secure-r4.yaml` | `.github/workflows/publish-sglang-v0.5.23-secure-r4.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-sglang-v0.5.23-glm53-r3.yaml` | `.github/workflows/publish-sglang-v0.5.23-glm53-r3.yaml@refs/heads/main` | `nearaidev/sglang` | active |
+| `publish-sglang-v0.5.23-glm53-r5.yaml` | `.github/workflows/publish-sglang-v0.5.23-glm53-r5.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-glm53-v0523.yaml` | `.github/workflows/publish-glm53-v0523.yaml@refs/heads/main` | `nearaidev/sglang` | retired |
 | `publish-sglang-v0523-secure.yaml` | `.github/workflows/publish-sglang-v0523-secure.yaml@refs/heads/main` | `nearaidev/sglang` | retired |
 | `publish-glm53-admission-reserve.yaml` | `.github/workflows/publish-glm53-admission-reserve.yaml@refs/heads/main` | `nearaidev/sglang` | retired |
@@ -159,6 +160,7 @@ can no longer be followed.
 | `2321e3c217f0757fe285187d28553183f051b8d1ceccb0deb6a7459c43ed3a45` | `v0.5.23-secure-r2` | `sglang-v0.5.23-secure-r2` | `9fd36fd3900655f0bbf411e6f3f08b4c2d037ab0` | upstream SGLang |
 | `e529441ed98530e41f0cd036473b3fc647fe6346d15a9d347472a1e19ff1fdb5` | `v0.5.23-secure-r4` | `sglang-v0.5.23-secure-r4` | `e793e6d9b8e385917da46dfd3b24295c7360d8d3` | upstream SGLang |
 | `0ca61f6ab34faafa41c220ff5eb64c7026b3ada16a87147a0d75680f91a14b50` | `v0.5.23-glm53-r3` | `sglang-v0.5.23-glm53-r3` | `38385ce62043915646e2d32dc70f314522e056d9` | upstream SGLang |
+| `1fd6a3f923253998019e25d6363396ee892436c8547575c33cb70b6876ae6b1e` | `v0.5.23-glm53-r5` | `sglang-v0.5.23-glm53-r5` | `d1c81f542f1a997450e412b6c5ee611eed0004c4` | upstream SGLang |
 | `a744ada2a362e2548a88527432da1662aa027012226d9e0ed4fce9cda1e6f0bd` | `dsv41-lora-v0.33.0-near-v1` | `vllm-dsv41-v033` | `7469ed1c47d216ceee4a5329515e6fa0901d90df` | upstream vLLM |
 | `2fe2385152c450c971ff1ac9262298d9f3ed1a09decd4c65b048a6465c1796ea` | `v0.33.0-dsv41-r3` | `vllm-v0.33.0-dsv41-r3` | `494e2854a811ae563c29058c811250b7cc756f8a` | upstream vLLM |
 | `0e1f95eddd2247bf1c8ab024876319c2f80aead5d0e4a28dfffc9563e370a253` | `v0.34.0-dsv41-r1` | `vllm-v0.34.0-dsv41-r1` | `cbe1dd569bd7ba31c569bd72b5c0142e2b9cbfcd` | upstream vLLM |
