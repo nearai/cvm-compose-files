@@ -125,10 +125,13 @@ workflow's existing signatures stay valid for the images it published.
 | `publish-vllm-v0.34.0-pd-router-r9.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r9.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.34.0-pd-router-r11.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r11.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.1.0-kimi-k31-r3.yaml` | `.github/workflows/publish-vllm-v0.1.0-kimi-k31-r3.yaml@refs/heads/main` | `nearaidev/vllm` | active |
+| `publish-vllm-v0.1.0-kimi-k31-r4.yaml` | `.github/workflows/publish-vllm-v0.1.0-kimi-k31-r4.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.34.0-pd-router-r12.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r12.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.34.0-dsv41-b200-r3.yaml` | `.github/workflows/publish-vllm-v0.34.0-dsv41-b200-r3.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-sglang-v0.5.23-secure-r2.yaml` | `.github/workflows/publish-sglang-v0.5.23-secure-r2.yaml@refs/heads/main` | `nearaidev/sglang` | active |
+| `publish-sglang-v0.5.23-secure-r4.yaml` | `.github/workflows/publish-sglang-v0.5.23-secure-r4.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-sglang-v0.5.23-glm53-r3.yaml` | `.github/workflows/publish-sglang-v0.5.23-glm53-r3.yaml@refs/heads/main` | `nearaidev/sglang` | active |
+| `publish-sglang-v0.5.23-glm53-r5.yaml` | `.github/workflows/publish-sglang-v0.5.23-glm53-r5.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-glm53-v0523.yaml` | `.github/workflows/publish-glm53-v0523.yaml@refs/heads/main` | `nearaidev/sglang` | retired |
 | `publish-sglang-v0523-secure.yaml` | `.github/workflows/publish-sglang-v0523-secure.yaml@refs/heads/main` | `nearaidev/sglang` | retired |
 | `publish-glm53-admission-reserve.yaml` | `.github/workflows/publish-glm53-admission-reserve.yaml@refs/heads/main` | `nearaidev/sglang` | retired |
@@ -158,7 +161,9 @@ can no longer be followed.
 | `050b1adf961c8621264d14696d24645f70d1a675509ad400a72ccfb1a3fddcb2` | `glm53-v0523-near-v1` | `sglang-glm53-v0523` | `2cf337c2c5fc3fa78570a5ae0e3dd432abaefde8` | upstream SGLang |
 | `6de632a5e9422be4b6e84e32cf475679c0f29c4bb6d58984d873ff9f7ba92a65` | `sglang-v0523-secure-near-v1` | `sglang-v0523-secure` | `a07dea8faf1523d85f20e328031977b7964be3e4` | upstream SGLang |
 | `2321e3c217f0757fe285187d28553183f051b8d1ceccb0deb6a7459c43ed3a45` | `v0.5.23-secure-r2` | `sglang-v0.5.23-secure-r2` | `9fd36fd3900655f0bbf411e6f3f08b4c2d037ab0` | upstream SGLang |
+| `e529441ed98530e41f0cd036473b3fc647fe6346d15a9d347472a1e19ff1fdb5` | `v0.5.23-secure-r4` | `sglang-v0.5.23-secure-r4` | `e793e6d9b8e385917da46dfd3b24295c7360d8d3` | upstream SGLang |
 | `0ca61f6ab34faafa41c220ff5eb64c7026b3ada16a87147a0d75680f91a14b50` | `v0.5.23-glm53-r3` | `sglang-v0.5.23-glm53-r3` | `38385ce62043915646e2d32dc70f314522e056d9` | upstream SGLang |
+| `1fd6a3f923253998019e25d6363396ee892436c8547575c33cb70b6876ae6b1e` | `v0.5.23-glm53-r5` | `sglang-v0.5.23-glm53-r5` | `d1c81f542f1a997450e412b6c5ee611eed0004c4` | upstream SGLang |
 | `a744ada2a362e2548a88527432da1662aa027012226d9e0ed4fce9cda1e6f0bd` | `dsv41-lora-v0.33.0-near-v1` | `vllm-dsv41-v033` | `7469ed1c47d216ceee4a5329515e6fa0901d90df` | upstream vLLM |
 | `2fe2385152c450c971ff1ac9262298d9f3ed1a09decd4c65b048a6465c1796ea` | `v0.33.0-dsv41-r3` | `vllm-v0.33.0-dsv41-r3` | `494e2854a811ae563c29058c811250b7cc756f8a` | upstream vLLM |
 | `0e1f95eddd2247bf1c8ab024876319c2f80aead5d0e4a28dfffc9563e370a253` | `v0.34.0-dsv41-r1` | `vllm-v0.34.0-dsv41-r1` | `cbe1dd569bd7ba31c569bd72b5c0142e2b9cbfcd` | upstream vLLM |
@@ -184,6 +189,7 @@ can no longer be followed.
 | `8cc6db5267e309021be32e1f5e985fd8099b87aaa1ff27ba866a1a934ce8f528` | `v0.34.0-dsv41-b200-r3` | `vllm-v0.34.0-dsv41-b200-r3` | `78d025cb8c2e2c66ead165b532e28047f12c9738` | upstream vLLM |
 | `2d0f065eff326629b3e8938e36b1b31b1541b8b9b9c0f2ae85da68c12be20f05` | `v0.33.0-request-bounds-r1` | `vllm-v0.33.0-request-bounds-r1` | `c8ad48bbc65da1cc28dae72211356b1a51fac177` | upstream vLLM |
 | `50b1d0987ebaa796a25cd64a4c016486d8ced29368ff750deb982a761d5e1bf8` | `v0.1.0-kimi-k31-r3` | `vllm-v0.1.0-kimi-k31-r3` | `1c7fe99449cbf438082793fae970e77543b8f637` | upstream vLLM |
+| `36ae3079a66ac6fdce2c4a5636c1c4fbf855d731f0f47c9c059737320b7a0435` | `v0.1.0-kimi-k31-r4` | `vllm-v0.1.0-kimi-k31-r4` | `c56af3d60b41770dd2bcba1e5c4981a9668af731` | upstream vLLM |
 | `5eaa0d4637080c10958b6cd8a371ae2ebb749b7a1e19c85bcb1abb89ee2540e4` | - | `vllm-dsv41-lora` | `c87715224cc5712f5f302ac0e486f533c99ce5c5` | upstream vLLM |
 | `9c6ddd4319c4ab00e351d8650459e68b8830e36ffcc029d67fa5e19d0ac3ed17` | `glm53-hicache-w4afp8-v6` | `sglang-glm53-hicache-w4afp8` | `678a6b5ee3e4e7b83340f810c76530958eecc499` | `3eccc307…` |
 | `fa730e6e62b2ae8058114ce540487ade33ab93bc42b1179ae78edc92bd563fc5` | - | `sglang-glm53-hicache-w4afp8` | `29a7db96822caedff38c571dfef8942110702a23` | `3eccc307…` |
@@ -219,9 +225,9 @@ file and the matched value. Counts per rule:
 | `layout.ext`, `layout.size` | 1 each | the adapter weights file in `adapters/` |
 | `pins.digest` | 13 | image references pinned by tag, or defined inline |
 | `pins.raw-key` | 4 | images defined inline in a deployable |
-| `privacy.secret` | 13 | secret variables without a required-value check |
-| `public.domain` | 13 | domain names outside the public allowlist |
-| `public.repo` | 2 | served model ids that start with the organisation name |
+| `privacy.secret` | 14 | secret variables without a required-value check |
+| `public.domain` | 14 | domain names outside the public allowlist |
+| `public.repo` | 3 | served model ids that start with the organisation name |
 | `public.host` | 7 | host names in config values, labels or service names |
 | `stack.engine-backend` | 2 | a proxy backend list set at deploy time |
 | `status.key-set` | 2 | candidates whose services differ from their live files |
