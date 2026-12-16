@@ -124,12 +124,12 @@ workflow's existing signatures stay valid for the images it published.
 | `publish-vllm-v0.34.0-pd-router-r8.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r8.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.34.0-pd-router-r9.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r9.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.34.0-pd-router-r11.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r11.yaml@refs/heads/main` | `nearaidev/vllm` | active |
-| `publish-vllm-v0.1.0-kimi-k31-r3.yaml` | `.github/workflows/publish-vllm-v0.1.0-kimi-k31-r3.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.1.0-kimi-k31-r4.yaml` | `.github/workflows/publish-vllm-v0.1.0-kimi-k31-r4.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-sglang-v0.5.23-secure-r2.yaml` | `.github/workflows/publish-sglang-v0.5.23-secure-r2.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-sglang-v0.5.23-secure-r4.yaml` | `.github/workflows/publish-sglang-v0.5.23-secure-r4.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-sglang-v0.5.23-glm53-r3.yaml` | `.github/workflows/publish-sglang-v0.5.23-glm53-r3.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-sglang-v0.5.23-glm53-r5.yaml` | `.github/workflows/publish-sglang-v0.5.23-glm53-r5.yaml@refs/heads/main` | `nearaidev/sglang` | active |
+| `publish-vllm-v0.1.0-kimi-k31-r3.yaml` | `.github/workflows/publish-vllm-v0.1.0-kimi-k31-r3.yaml@refs/heads/main` | `nearaidev/vllm` | retired |
 | `publish-glm53-v0523.yaml` | `.github/workflows/publish-glm53-v0523.yaml@refs/heads/main` | `nearaidev/sglang` | retired |
 | `publish-sglang-v0523-secure.yaml` | `.github/workflows/publish-sglang-v0523-secure.yaml@refs/heads/main` | `nearaidev/sglang` | retired |
 | `publish-glm53-admission-reserve.yaml` | `.github/workflows/publish-glm53-admission-reserve.yaml@refs/heads/main` | `nearaidev/sglang` | retired |
