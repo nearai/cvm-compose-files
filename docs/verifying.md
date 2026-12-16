@@ -127,6 +127,8 @@ workflow's existing signatures stay valid for the images it published.
 | `publish-vllm-v0.34.0-pd-router-r14.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r14.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.1.0-kimi-k31-r3.yaml` | `.github/workflows/publish-vllm-v0.1.0-kimi-k31-r3.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.1.0-kimi-k31-r4.yaml` | `.github/workflows/publish-vllm-v0.1.0-kimi-k31-r4.yaml@refs/heads/main` | `nearaidev/vllm` | active |
+| `publish-vllm-v0.34.0-pd-router-r12.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r12.yaml@refs/heads/main` | `nearaidev/vllm` | active |
+| `publish-vllm-v0.34.0-dsv41-b200-r3.yaml` | `.github/workflows/publish-vllm-v0.34.0-dsv41-b200-r3.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-sglang-v0.5.23-secure-r2.yaml` | `.github/workflows/publish-sglang-v0.5.23-secure-r2.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-sglang-v0.5.23-secure-r4.yaml` | `.github/workflows/publish-sglang-v0.5.23-secure-r4.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-sglang-v0.5.23-glm53-r3.yaml` | `.github/workflows/publish-sglang-v0.5.23-glm53-r3.yaml@refs/heads/main` | `nearaidev/sglang` | active |
@@ -184,6 +186,8 @@ can no longer be followed.
 | `f8e5480cd41f1ef4806ef232dbf49c777e422d12eb1eacd57b27ee20c3e7e9e8` | `v0.34.0-pd-router-r8` | `vllm-v0.34.0-pd-router-r8` | `484ef073cff04bac01773ab20eb4641dd049b5b6` | upstream vLLM |
 | `278f4e3269d9e4004e6fd60c929d6caa5a14e603f5b4c9a92c2e7e64c19c4d0e` | `v0.34.0-pd-router-r9` | `vllm-v0.34.0-pd-router-r9` | `645448e52b7229383f28cb241646c5f76168888d` | upstream vLLM |
 | `8546fff84d0c8acfd3c3f1dbbc8167f68ea51178fd18e2bdb85087abe29d21ea` | `v0.34.0-pd-router-r11` | `vllm-v0.34.0-pd-router-r11` | `73d558808618aca75af3ade235b6b8dbd488b7a0` | upstream vLLM |
+| `2021af68fad4accd24b3d64d404eda7eb73b24eac2f82e20fe7f26903d296dde` | `v0.34.0-pd-router-r12` | `vllm-v0.34.0-pd-router-r12` | `3fde2db85b881ac669ee6f4a9cceb01d045d5e5b` | upstream vLLM |
+| `8cc6db5267e309021be32e1f5e985fd8099b87aaa1ff27ba866a1a934ce8f528` | `v0.34.0-dsv41-b200-r3` | `vllm-v0.34.0-dsv41-b200-r3` | `78d025cb8c2e2c66ead165b532e28047f12c9738` | upstream vLLM |
 | `31b7132522d413e3d5f338511193ca0543613e3ce2a8ba1bb2898c854e117722` | `v0.34.0-pd-router-r14` | `vllm-v0.34.0-pd-router-r14` | `9a291c8c8de45d93c9d8c4de7a63edea32ed9367` | upstream vLLM |
 | `2d0f065eff326629b3e8938e36b1b31b1541b8b9b9c0f2ae85da68c12be20f05` | `v0.33.0-request-bounds-r1` | `vllm-v0.33.0-request-bounds-r1` | `c8ad48bbc65da1cc28dae72211356b1a51fac177` | upstream vLLM |
 | `50b1d0987ebaa796a25cd64a4c016486d8ced29368ff750deb982a761d5e1bf8` | `v0.1.0-kimi-k31-r3` | `vllm-v0.1.0-kimi-k31-r3` | `1c7fe99449cbf438082793fae970e77543b8f637` | upstream vLLM |
