@@ -794,8 +794,12 @@ configs:
       case "$$MODE" in
         disabled)
           echo "MODEL_PROXY_REGISTRATION=disabled: not registering with any model-proxy"
-          trap 'stop_nap; exit 0' TERM INT
-          while true; do date +%s > /tmp/registrar_alive; nap 60; done
+          trap 'stop_nap' TERM INT
+          while [ "$$STOPPING" -eq 0 ]; do
+            date +%s > /tmp/registrar_alive
+            nap 60
+          done
+          exit 0
           ;;
         staging)
           PROXY_URL="https://completions-stg.near.ai"
@@ -911,7 +915,7 @@ configs:
         done
         exit 0
       }
-      trap cleanup TERM INT
+      trap 'stop_nap' TERM INT
 
       check_engine_health() {
         eng_status=$$(curl -s --connect-timeout 5 --max-time 10 -o /dev/null -w "%{http_code}" \
@@ -941,6 +945,7 @@ configs:
         curl_status=$$?
 
         if [ "$$curl_status" -ne 0 ]; then
+          [ "$$STOPPING" -ne 0 ] && return 1
           if [ "$$allow_saturated" = true ]; then
             case "$$curl_status" in
               52|56)
@@ -958,6 +963,7 @@ configs:
         case "$$status" in
           2*) return 0 ;;
           503)
+            [ "$$STOPPING" -ne 0 ] && return 1
             if [ "$$allow_saturated" = true ] && check_engine_health; then
               echo "Backend returned 503 while engine /health is 200; treating as saturated"
               return 2
@@ -998,15 +1004,16 @@ configs:
         allow_saturated=$$2
         check_chat "$${HOST_IP}:$$port" "$$(model_for $$port)" "$$allow_saturated"
         chat_rc=$$?
-        if [ "$$chat_rc" -eq 1 ]; then
+        if [ "$$chat_rc" -eq 1 ] || [ "$$STOPPING" -ne 0 ]; then
           return 1
         fi
         check_tls_route "$$(routing_port_for $$port)" "$$(domain_for $$port)" || return 1
         return "$$chat_rc"
       }
 
-      while true; do
+      while [ "$$STOPPING" -eq 0 ]; do
         for port in $$PORTS; do
+          [ "$$STOPPING" -ne 0 ] && break
           date +%s > /tmp/registrar_alive
           endpoint="$${HOST_IP}:$$port"
           eval "was_reg=\$$REG_$$port"
@@ -1014,6 +1021,7 @@ configs:
           eval "sats=\$$SAT_COUNT_$$port"
           check_port $$port "$$was_reg"
           probe_rc=$$?
+          [ "$$STOPPING" -ne 0 ] && break
           if [ "$$probe_rc" -eq 2 ]; then
             sats=$$((sats + 1))
             eval "SAT_COUNT_$$port=$$sats"
@@ -1047,10 +1055,12 @@ configs:
           fi
         done
 
+        [ "$$STOPPING" -ne 0 ] && break
         register_model "moonshotai/kimi-k3.1-pro" "$$DOMAIN"
         date +%s > /tmp/registrar_alive
         nap 60
       done
+      cleanup
 
   nginx_conf:
     content: |
