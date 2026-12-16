@@ -1,4 +1,4 @@
-# nearai/kimi-k3.1-pro | vLLM | dep8 | dstack 0.6 on AMD SEV-SNP
+# moonshotai/kimi-k3.1-pro | vLLM | dep8 | dstack 0.6 on AMD SEV-SNP
 # Weights are downloaded from Hugging Face at pinned revisions into huggingface_cache.
 x-logging-conf: &logging-conf
   driver: "json-file"
@@ -51,7 +51,7 @@ services:
       - HF_TOKEN=${HUGGING_FACE_HUB_TOKEN}
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"model-downloader","service":"model-downloader","tags":["model:multi","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r1"]}]'
+      com.datadoghq.ad.logs: '[{"source":"model-downloader","service":"model-downloader","tags":["model:multi","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r2"]}]'
 
   certbot-init:
     image: certbot/dns-cloudflare@sha256:742dbd2e61c8709b930712c38958386c3cb3928e09eeb1f1e490600c127e2edb
@@ -69,10 +69,13 @@ services:
           --dns-cloudflare-propagation-seconds 30 \
           --email "$$CERTBOT_EMAIL" \
           --agree-tos --no-eff-email --non-interactive \
+          --keep-until-expiring --expand \
           --key-type ecdsa --elliptic-curve secp256r1 \
           --cert-name completions.near.ai \
           -d "*.completions.near.ai" \
-          -d "completions.near.ai"
+          -d "completions.near.ai" \
+          -d "*.completions-stg.near.ai" \
+          -d "completions-stg.near.ai"
     environment:
       - CLOUDFLARE_API_TOKEN=${CLOUDFLARE_API_TOKEN:?required}
       - CERTBOT_EMAIL=${CERTBOT_EMAIL:?required}
@@ -83,7 +86,7 @@ services:
     restart: on-failure
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"certbot-init","service":"certbot-init","tags":["model:multi","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r1"]}]'
+      com.datadoghq.ad.logs: '[{"source":"certbot-init","service":"certbot-init","tags":["model:multi","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r2"]}]'
 
   certbot-renew:
     image: certbot/dns-cloudflare@sha256:742dbd2e61c8709b930712c38958386c3cb3928e09eeb1f1e490600c127e2edb
@@ -112,7 +115,7 @@ services:
     restart: unless-stopped
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"certbot-renew","service":"certbot-renew","tags":["model:multi","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r1"]}]'
+      com.datadoghq.ad.logs: '[{"source":"certbot-renew","service":"certbot-renew","tags":["model:multi","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r2"]}]'
 
   nginx:
     image: nginx@sha256:9e596d26590907ed433eb53c83c4016038025d4e004b15922786ba85c8957264
@@ -135,7 +138,7 @@ services:
     restart: unless-stopped
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"nginx","service":"nginx","tags":["model:multi","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r1"]}]'
+      com.datadoghq.ad.logs: '[{"source":"nginx","service":"nginx","tags":["model:multi","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r2"]}]'
 
   model-proxy-registrar:
     image: curlimages/curl@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17
@@ -152,6 +155,7 @@ services:
       - HOST_IP=${HOST_IP}
       - PORT_KIMI=${PORT_KIMI:-8000}
       - TLS_PORT_KIMI=${TLS_PORT_KIMI:-8001}
+      - MODEL_PROXY_REGISTRATION=${MODEL_PROXY_REGISTRATION:-disabled}
       - MODEL_PROXY_TOKEN=${MODEL_PROXY_TOKEN}
       - PROXY_TOKEN=${PROXY_TOKEN}
     configs:
@@ -160,7 +164,7 @@ services:
         mode: 0755
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"model-proxy-registrar","service":"model-proxy-registrar","tags":["model:multi","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r1"]}]'
+      com.datadoghq.ad.logs: '[{"source":"model-proxy-registrar","service":"model-proxy-registrar","tags":["model:multi","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r2"]}]'
 
   proxy-kimi:
     <<: *vllm-proxy-common
@@ -170,7 +174,7 @@ services:
       - CLOUD_API_URL=https://cloud-api.near.ai
       - CLOUD_API_USAGE_TOKEN=${CLOUD_API_USAGE_TOKEN}
       - LOG_FORMAT=json
-      - MODEL_NAME=nearai/kimi-k3.1-pro
+      - MODEL_NAME=moonshotai/kimi-k3.1-pro
       - VLLM_PROXY_STRICT_REQUEST_MODEL=1
       - VLLM_PROXY_PRIORITY_LOWER_FIRST=1
       - VLLM_PROXY_ALLOWED_ORG_IDS=__no_organizations__
@@ -187,7 +191,7 @@ services:
       - VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}
       - VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:nearai/kimi-k3.1-pro","port:8000","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r1"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:moonshotai/kimi-k3.1-pro","port:8000","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r2"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "inference-proxy"
       nearai.otel.service: "vllm-proxy"
@@ -195,14 +199,14 @@ services:
       nearai.otel.container_name: "proxy-kimi"
       nearai.otel.port: "8000"
       nearai.otel.path: "/metrics"
-      nearai.otel.model: "nearai/kimi-k3.1-pro"
+      nearai.otel.model: "moonshotai/kimi-k3.1-pro"
       nearai.otel.deployment: "kimi-k3.1-pro-vllm-dep8"
       nearai.otel.env: "${ENV}"
       nearai.otel.host: "${CVM_HOST}"
       nearai.otel.host_machine: "${CVM_HOST}"
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
-      nearai.otel.config_variant: "r1"
+      nearai.otel.config_variant: "r2"
 
   model-vllm-kimi-k3.1-pro-dep8:
     <<: *nvidia
@@ -312,7 +316,7 @@ services:
     command:
       - /root/.cache/huggingface/hub/models--nota-ai--Kimi-K3.1-Pro-Global-Pruned-30/snapshots/28cf33ff26f17041e46e58f894461ff8d0f47911
       - --served-model-name
-      - nearai/kimi-k3.1-pro
+      - moonshotai/kimi-k3.1-pro
       - --host
       - 0.0.0.0
       - --port
@@ -362,13 +366,13 @@ services:
       - --speculative-config
       - '{"model":"/root/.cache/huggingface/hub/models--Inferact--Kimi-K3.1-Pro-DSpark/snapshots/50f5a10c9385fb9a225c534dda8f7a1f5ae87110","num_speculative_tokens":7,"method":"dspark","draft_sample_method":"probabilistic","rejection_sample_method":"block","enable_adaptive_verification":true}'
     labels:
-      served_model: nearai/kimi-k3.1-pro
+      served_model: moonshotai/kimi-k3.1-pro
       model_path: nota-ai/Kimi-K3.1-Pro-Global-Pruned-30
       deployment: kimi-k3.1-pro-vllm-dep8
       engine_image: nearaidev/vllm
       instance: ${INSTANCE_LABEL:-default}
-      config_variant: r1
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:nearai/kimi-k3.1-pro","port:8000","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r1"]}]'
+      config_variant: r2
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:moonshotai/kimi-k3.1-pro","port:8000","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r2"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -376,14 +380,14 @@ services:
       nearai.otel.container_name: "model-vllm-kimi-k3.1-pro-dep8"
       nearai.otel.port: "8000"
       nearai.otel.path: "/metrics"
-      nearai.otel.model: "nearai/kimi-k3.1-pro"
+      nearai.otel.model: "moonshotai/kimi-k3.1-pro"
       nearai.otel.deployment: "kimi-k3.1-pro-vllm-dep8"
       nearai.otel.env: "${ENV}"
       nearai.otel.host: "${CVM_HOST}"
       nearai.otel.host_machine: "${CVM_HOST}"
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
-      nearai.otel.config_variant: "r1"
+      nearai.otel.config_variant: "r2"
     deploy:
       resources:
         reservations:
@@ -410,7 +414,7 @@ services:
     restart: unless-stopped
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"dcgm-exporter","service":"dcgm-exporter","tags":["model:nearai/kimi-k3.1-pro","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r1"]}]'
+      com.datadoghq.ad.logs: '[{"source":"dcgm-exporter","service":"dcgm-exporter","tags":["model:moonshotai/kimi-k3.1-pro","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r2"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "dcgm"
       nearai.otel.service: "dcgm-exporter"
@@ -418,14 +422,14 @@ services:
       nearai.otel.container_name: "dcgm-kimi"
       nearai.otel.port: "9400"
       nearai.otel.path: "/metrics"
-      nearai.otel.model: "nearai/kimi-k3.1-pro"
+      nearai.otel.model: "moonshotai/kimi-k3.1-pro"
       nearai.otel.deployment: "kimi-k3.1-pro-vllm-dep8"
       nearai.otel.env: "${ENV}"
       nearai.otel.host: "${CVM_HOST}"
       nearai.otel.host_machine: "${CVM_HOST}"
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
-      nearai.otel.config_variant: "r1"
+      nearai.otel.config_variant: "r2"
 
   otelcol-contrib:
     image: otel/opentelemetry-collector-contrib@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea
@@ -454,7 +458,7 @@ services:
         max-size: "20m"
         max-file: "3"
     labels:
-      com.datadoghq.ad.logs: '[{"source":"otelcol-contrib","service":"otelcol-contrib","tags":["model:multi","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r1"]}]'
+      com.datadoghq.ad.logs: '[{"source":"otelcol-contrib","service":"otelcol-contrib","tags":["model:multi","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","config_variant:r2"]}]'
 
 configs:
   otelcol_app_config:
@@ -576,7 +580,7 @@ configs:
                       service: "vllm"
                       source: "vllm"
                       container_name: "model-vllm-kimi-k3.1-pro-dep8"
-                      model: "nearai/kimi-k3.1-pro"
+                      model: "moonshotai/kimi-k3.1-pro"
                       port: "8000"
                       env: "${ENV}"
                       host: "${CVM_HOST}"
@@ -593,7 +597,7 @@ configs:
                       service: "vllm-proxy"
                       source: "vllm-proxy"
                       container_name: "proxy-kimi"
-                      model: "nearai/kimi-k3.1-pro"
+                      model: "moonshotai/kimi-k3.1-pro"
                       port: "8000"
                       env: "${ENV}"
                       host: "${CVM_HOST}"
@@ -610,7 +614,7 @@ configs:
                       service: "dcgm-exporter"
                       source: "dcgm-exporter"
                       container_name: "dcgm-kimi"
-                      model: "nearai/kimi-k3.1-pro"
+                      model: "moonshotai/kimi-k3.1-pro"
                       port: "9400"
                       env: "${ENV}"
                       host: "${CVM_HOST}"
@@ -758,9 +762,58 @@ configs:
   registrar_script:
     content: |
       #!/bin/sh
-      PROXY_URL="https://completions.near.ai"
+      MODE="$${MODEL_PROXY_REGISTRATION:-disabled}"
       TOKEN="$${MODEL_PROXY_TOKEN}"
       INFERENCE_TOKEN="$${PROXY_TOKEN}"
+
+      # sleep in the background and wait on it so TERM interrupts wait immediately.
+      NAP_PID=""
+      STOPPING=0
+      stop_nap() {
+        STOPPING=1
+        if [ -n "$$NAP_PID" ]; then
+          kill "$$NAP_PID" 2>/dev/null || true
+          wait "$$NAP_PID" 2>/dev/null || true
+          NAP_PID=""
+        fi
+      }
+      nap() {
+        if [ "$$STOPPING" -ne 0 ]; then
+          return 0
+        fi
+        sleep "$$1" &
+        NAP_PID=$$!
+        if [ "$$STOPPING" -ne 0 ]; then
+          stop_nap
+          return 0
+        fi
+        wait "$$NAP_PID" 2>/dev/null || true
+        NAP_PID=""
+      }
+
+      case "$$MODE" in
+        disabled)
+          echo "MODEL_PROXY_REGISTRATION=disabled: not registering with any model-proxy"
+          trap 'stop_nap' TERM INT
+          while [ "$$STOPPING" -eq 0 ]; do
+            date +%s > /tmp/registrar_alive
+            nap 60
+          done
+          exit 0
+          ;;
+        staging)
+          PROXY_URL="https://completions-stg.near.ai"
+          DOMAIN="kimi-k3-1-pro.completions-stg.near.ai"
+          ;;
+        production)
+          PROXY_URL="https://completions.near.ai"
+          DOMAIN="kimi-k3-1-pro.completions.near.ai"
+          ;;
+        *)
+          echo "ERROR: MODEL_PROXY_REGISTRATION must be disabled, staging or production (got '$$MODE')"
+          exit 1
+          ;;
+      esac
 
       if [ -z "$$TOKEN" ] || [ -z "$$INFERENCE_TOKEN" ]; then
         echo "ERROR: MODEL_PROXY_TOKEN and PROXY_TOKEN are required for model-proxy registration"
@@ -787,14 +840,14 @@ configs:
 
       model_for() {
         case $$1 in
-          "$${PORT_KIMI}") echo "nearai/kimi-k3.1-pro" ;;
+          "$${PORT_KIMI}") echo "moonshotai/kimi-k3.1-pro" ;;
           *) return 1 ;;
         esac
       }
 
       domain_for() {
         case $$1 in
-          "$${PORT_KIMI}") echo "kimi-k3-1-pro.completions.near.ai" ;;
+          "$${PORT_KIMI}") echo "$$DOMAIN" ;;
           *) return 1 ;;
         esac
       }
@@ -855,13 +908,14 @@ configs:
       }
 
       cleanup() {
+        stop_nap
         echo "SIGTERM received, unregistering managed endpoints"
         for port in $$PORTS; do
           unregister_endpoint "$${HOST_IP}:$$port" || true
         done
         exit 0
       }
-      trap cleanup TERM INT
+      trap 'stop_nap' TERM INT
 
       check_engine_health() {
         eng_status=$$(curl -s --connect-timeout 5 --max-time 10 -o /dev/null -w "%{http_code}" \
@@ -891,6 +945,7 @@ configs:
         curl_status=$$?
 
         if [ "$$curl_status" -ne 0 ]; then
+          [ "$$STOPPING" -ne 0 ] && return 1
           if [ "$$allow_saturated" = true ]; then
             case "$$curl_status" in
               52|56)
@@ -908,6 +963,7 @@ configs:
         case "$$status" in
           2*) return 0 ;;
           503)
+            [ "$$STOPPING" -ne 0 ] && return 1
             if [ "$$allow_saturated" = true ] && check_engine_health; then
               echo "Backend returned 503 while engine /health is 200; treating as saturated"
               return 2
@@ -948,15 +1004,16 @@ configs:
         allow_saturated=$$2
         check_chat "$${HOST_IP}:$$port" "$$(model_for $$port)" "$$allow_saturated"
         chat_rc=$$?
-        if [ "$$chat_rc" -eq 1 ]; then
+        if [ "$$chat_rc" -eq 1 ] || [ "$$STOPPING" -ne 0 ]; then
           return 1
         fi
         check_tls_route "$$(routing_port_for $$port)" "$$(domain_for $$port)" || return 1
         return "$$chat_rc"
       }
 
-      while true; do
+      while [ "$$STOPPING" -eq 0 ]; do
         for port in $$PORTS; do
+          [ "$$STOPPING" -ne 0 ] && break
           date +%s > /tmp/registrar_alive
           endpoint="$${HOST_IP}:$$port"
           eval "was_reg=\$$REG_$$port"
@@ -964,6 +1021,7 @@ configs:
           eval "sats=\$$SAT_COUNT_$$port"
           check_port $$port "$$was_reg"
           probe_rc=$$?
+          [ "$$STOPPING" -ne 0 ] && break
           if [ "$$probe_rc" -eq 2 ]; then
             sats=$$((sats + 1))
             eval "SAT_COUNT_$$port=$$sats"
@@ -997,10 +1055,12 @@ configs:
           fi
         done
 
-        register_model "nearai/kimi-k3.1-pro" "kimi-k3-1-pro.completions.near.ai"
+        [ "$$STOPPING" -ne 0 ] && break
+        register_model "moonshotai/kimi-k3.1-pro" "$$DOMAIN"
         date +%s > /tmp/registrar_alive
-        sleep 60
+        nap 60
       done
+      cleanup
 
   nginx_conf:
     content: |
@@ -1044,7 +1104,9 @@ configs:
       server {
         listen 8000;
         access_log /var/log/nginx/access.log json_combined;
-        location = /v1/models { default_type application/json; return 200 '{"object":"list","data":[{"id":"nearai/kimi-k3.1-pro","object":"model","owned_by":"vllm","max_model_len":327680}]}'; }
+        location ^~ /metrics { return 404; }
+        location ^~ /v1/metrics { return 404; }
+        location = /v1/models { default_type application/json; return 200 '{"object":"list","data":[{"id":"moonshotai/kimi-k3.1-pro","object":"model","owned_by":"vllm","max_model_len":327680}]}'; }
         location / { proxy_pass http://proxy-kimi:8000; }
       }
 
@@ -1057,12 +1119,13 @@ configs:
         listen 8001 ssl http2;
         access_log /var/log/nginx/access.log json_combined;
         server_name kimi-k3-1-pro.completions.near.ai
-                    ~^kimi-k3-1-pro-i\d+\.completions\.near\.ai$$;
+                    kimi-k3-1-pro.completions-stg.near.ai
+                    ~^kimi-k3-1-pro-i\d+\.completions(-stg)?\.near\.ai$$;
         keepalive_timeout 1h;
         keepalive_requests 1000000;
         location ^~ /metrics { return 404; }
         location ^~ /v1/metrics { return 404; }
-        location = /v1/models { default_type application/json; return 200 '{"object":"list","data":[{"id":"nearai/kimi-k3.1-pro","object":"model","owned_by":"vllm","max_model_len":327680}]}'; }
+        location = /v1/models { default_type application/json; return 200 '{"object":"list","data":[{"id":"moonshotai/kimi-k3.1-pro","object":"model","owned_by":"vllm","max_model_len":327680}]}'; }
         location / { proxy_pass http://proxy-kimi:8000; }
       }
 
