@@ -1,0 +1,136 @@
+diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
+index 3672505..00b56ad 100644
+--- a/python/sglang/srt/entrypoints/http_server.py
++++ b/python/sglang/srt/entrypoints/http_server.py
+@@ -2012,7 +2012,31 @@ async def openai_v1_audio_transcriptions(
+             status_code=400,
+         )
+ 
+-    max_upload_bytes = get_mm().audio_transcription_max_file_size_mb * 1024 * 1024
++    serving = raw_request.app.state.openai_serving_transcription
++    mm_cfg = get_mm()
++    if getattr(serving, "_supports_transcription", True) is False:
++        return ORJSONResponse(
++            content={
++                "error": {
++                    "message": "This model does not support audio transcription."
++                }
++            },
++            status_code=400,
++        )
++    mm_limits = getattr(mm_cfg, "limit_mm_data_per_request", None)
++    if isinstance(mm_limits, dict):
++        audio_limit = mm_limits.get("audio")
++        if audio_limit is not None and audio_limit <= 0:
++            return ORJSONResponse(
++                content={
++                    "error": {
++                        "message": f"Audio count 1 exceeds limit {audio_limit} per request."
++                    }
++                },
++                status_code=400,
++            )
++
++    max_upload_bytes = mm_cfg.audio_transcription_max_file_size_mb * 1024 * 1024
+     if max_upload_bytes > 0:
+         # The declared size is checked before any buffering; the chunked read enforces
+         # the cap when the declared size is missing or wrong.
+diff --git a/python/sglang/srt/entrypoints/openai/serving_transcription.py b/python/sglang/srt/entrypoints/openai/serving_transcription.py
+index 7d07c07..cd71cac 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_transcription.py
++++ b/python/sglang/srt/entrypoints/openai/serving_transcription.py
+@@ -46,6 +46,9 @@ from sglang.srt.entrypoints.openai.protocol import (
+ from sglang.srt.entrypoints.openai.realtime import (
+     handle_realtime_transcription,
+ )
++from sglang.srt.entrypoints.openai.realtime.handler import (
++    _reject_before_session,
++)
+ from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
+ from sglang.srt.entrypoints.openai.streaming_asr import (
+     StreamingASRState,
+@@ -54,8 +57,11 @@ from sglang.srt.entrypoints.openai.streaming_asr import (
+     split_audio_chunks,
+ )
+ from sglang.srt.entrypoints.openai.transcription_adapters import resolve_adapter
++from sglang.srt.entrypoints.openai.transcription_adapters.base import (
++    has_registered_adapter,
++)
+ from sglang.srt.managers.io_struct import GenerateReqInput
+-from sglang.srt.runtime_context import get_serving
++from sglang.srt.runtime_context import get_mm, get_serving
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.managers.tokenizer_manager import TokenizerManager
+@@ -69,9 +75,9 @@ class OpenAIServingTranscription(OpenAIServingBase):
+     def __init__(self, tokenizer_manager: TokenizerManager):
+         super().__init__(tokenizer_manager)
+         model_config = tokenizer_manager.model_config
+-        self._adapter = resolve_adapter(
+-            getattr(model_config.hf_config, "architectures", [])
+-        )
++        architectures = getattr(model_config.hf_config, "architectures", [])
++        self._supports_transcription = has_registered_adapter(architectures)
++        self._adapter = resolve_adapter(architectures)
+         # Cap concurrent /v1/realtime sessions. The Semaphore is bound to the
+         # event loop on first acquire (uvicorn's loop in normal serving).
+         self._session_semaphore = asyncio.Semaphore(
+@@ -81,6 +87,16 @@ class OpenAIServingTranscription(OpenAIServingBase):
+     def _request_id_prefix(self) -> str:
+         return "trsc-"
+ 
++    def _check_transcription_enabled(self) -> Optional[str]:
++        if not self._supports_transcription:
++            return "This model does not support audio transcription."
++        limits = getattr(get_mm(), "limit_mm_data_per_request", None)
++        if isinstance(limits, dict):
++            audio_limit = limits.get("audio")
++            if audio_limit is not None and audio_limit <= 0:
++                return f"Audio count 1 exceeds limit {audio_limit} per request."
++        return None
++
+     def _validate_request(self, request: TranscriptionRequest) -> Optional[str]:
+         """Validate transcription request."""
+         # Validation is done in the route handler for form data
+@@ -145,6 +161,10 @@ class OpenAIServingTranscription(OpenAIServingBase):
+         ORJSONResponse,
+     ]:
+         """Main entry point for transcription requests."""
++        disabled_reason = self._check_transcription_enabled()
++        if disabled_reason is not None:
++            return self.create_error_response(disabled_reason)
++
+         # Calculate audio duration for usage reporting. Run in a thread:
+         # the fallback path decodes the full file and would block the
+         # event loop on long inputs.
+@@ -800,6 +820,10 @@ class OpenAIServingTranscription(OpenAIServingBase):
+         yield "data: [DONE]\n\n"
+ 
+     async def handle_websocket(self, websocket: WebSocket) -> None:
++        disabled_reason = self._check_transcription_enabled()
++        if disabled_reason is not None:
++            await _reject_before_session(websocket, "not_supported", disabled_reason)
++            return
+         await handle_realtime_transcription(
+             websocket,
+             tokenizer_manager=self.tokenizer_manager,
+diff --git a/python/sglang/srt/entrypoints/openai/transcription_adapters/base.py b/python/sglang/srt/entrypoints/openai/transcription_adapters/base.py
+index 32c8fbf..15034c1 100644
+--- a/python/sglang/srt/entrypoints/openai/transcription_adapters/base.py
++++ b/python/sglang/srt/entrypoints/openai/transcription_adapters/base.py
+@@ -183,6 +183,15 @@ def register_transcription_adapter(
+     return decorator
+ 
+ 
++def has_registered_adapter(architectures: List[str]) -> bool:
++    """Return whether any architecture matches a registered transcription adapter."""
++    for arch in architectures or []:
++        for key in _ADAPTER_REGISTRY:
++            if key in arch:
++                return True
++    return False
++
++
+ def resolve_adapter(architectures: List[str]) -> TranscriptionAdapter:
+     """Pick the right adapter by matching architecture names against the registry."""
+     for arch in architectures or []:
