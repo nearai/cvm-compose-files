@@ -1,0 +1,88 @@
+Register Glm5NextMultiModalProcessor and Glm4vDummyInputsBuilder when
+running the Python frontend (VLLM_USE_RUST_FRONTEND=0), keeping
+Glm5NextProfilingProcessor for the Rust frontend.
+
+diff --git a/vllm/models/glm5next/common/model.py b/vllm/models/glm5next/common/model.py
+index ee9396b..1254ad8 100644
+--- a/vllm/models/glm5next/common/model.py
++++ b/vllm/models/glm5next/common/model.py
+@@ -9,6 +9,7 @@ import torch
+ from torch import nn
+ from transformers import Glm5NextTextConfig
+ 
++from vllm import envs
+ from vllm._aiter_ops import rocm_aiter_ops
+ from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+ from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
+@@ -70,6 +71,7 @@ from vllm.model_executor.model_loader.weight_utils import (
+ )
+ from vllm.model_executor.models.deepseek_v2 import _get_moe_router_dtype
+ from vllm.model_executor.models.glm4_1v import (
++    Glm4vDummyInputsBuilder,
+     Glm4vForConditionalGeneration,
+ )
+ from vllm.model_executor.models.interfaces import (
+@@ -107,6 +109,7 @@ from ..nvidia.specialized_decode.runtime import specialized_decode_config
+ from .attention import Glm5NextMLAAttention
+ from .kda import Glm5NextLinearAttention
+ from .multimodal import (
++    Glm5NextMultiModalProcessor,
+     Glm5NextProcessingInfo,
+     Glm5NextProfilingInputsBuilder,
+     Glm5NextProfilingProcessor,
+@@ -1362,9 +1365,13 @@ class Glm5NextForCausalLM(
+ 
+ 
+ @MULTIMODAL_REGISTRY.register_processor(
+-    Glm5NextProfilingProcessor,
++    Glm5NextProfilingProcessor
++    if envs.VLLM_USE_RUST_FRONTEND
++    else Glm5NextMultiModalProcessor,
+     info=Glm5NextProcessingInfo,
+-    dummy_inputs=Glm5NextProfilingInputsBuilder,
++    dummy_inputs=Glm5NextProfilingInputsBuilder
++    if envs.VLLM_USE_RUST_FRONTEND
++    else Glm4vDummyInputsBuilder,
+ )
+ class Glm5NextForConditionalGeneration(
+     Glm4vForConditionalGeneration,
+diff --git a/vllm/models/glm5next/common/multimodal.py b/vllm/models/glm5next/common/multimodal.py
+index 1df6940..5712272 100644
+--- a/vllm/models/glm5next/common/multimodal.py
++++ b/vllm/models/glm5next/common/multimodal.py
+@@ -34,6 +34,7 @@ from vllm.model_executor.layers.linear import (
+ from vllm.model_executor.layers.quantization import QuantizationConfig
+ from vllm.model_executor.layers.rotary_embedding import get_rope
+ from vllm.model_executor.models.glm4_1v import (
++    Glm4vMultiModalProcessor,
+     Glm4vProcessingInfo,
+ )
+ from vllm.model_executor.models.qwen2_vl import _create_qwen2vl_field_factory
+@@ -47,7 +48,7 @@ from vllm.model_executor.models.vision import (
+ )
+ from vllm.multimodal.cache import BaseMultiModalProcessorCache
+ from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
+-from vllm.multimodal.parse import ImageSize
++from vllm.multimodal.parse import ImageSize, MultiModalDataItems
+ from vllm.multimodal.processing import (
+     BaseDummyInputsBuilder,
+     BaseMultiModalProcessor,
+@@ -882,3 +883,18 @@ class Glm5NextProfilingProcessor(BaseMultiModalProcessor[Glm5NextProcessingInfo]
+             mm_hashes=hashes,
+             mm_placeholders=placeholders,
+         )
++
++
++class Glm5NextMultiModalProcessor(Glm4vMultiModalProcessor):
++    """`Glm5NextProcessor` extracts image/video features only and passes
++    the prompt text through unchanged, so prompt expansion is owned by the
++    inherited GLM-4V prompt-update machinery."""
++
++    def _hf_processor_applies_updates(
++        self,
++        prompt_text: str,
++        mm_items: MultiModalDataItems,
++        hf_processor_mm_kwargs: Mapping[str, object],
++        tokenization_kwargs: Mapping[str, object],
++    ) -> bool:
++        return False

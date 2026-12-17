@@ -12,8 +12,8 @@ a patch comes from.
 Four patches from the v0.34.0 series (`docker/vllm-v0.34.0-dsv41-r16`) are upstream in v0.35.0 and have no
 file here: stop/bad-words bounds (#54721), NIXL agent thread sync (#59877), Mamba mid-block state caching
 (#67717), and NIXL Mamba checkpoint backoff (#67064, opt-in via `kv_connector_extra_config`). The remaining
-patches plus two v0.35.0 additions (`09-stop-token-ids-set-refresh` and `15-mm-caller-uuid-opt-in`) are
-numbered `01-34` without gaps.
+patches plus three v0.35.0 additions (`09-stop-token-ids-set-refresh`, `15-mm-caller-uuid-opt-in`, and
+`35-glm5next-python-mm-processor`) are numbered `01-35` without gaps.
 
 | patch | what it does | origin |
 |---|---|---|
@@ -51,6 +51,7 @@ numbered `01-34` without gaps.
 | 32-cpu-offload-host-alloc | with `VLLM_NEAR_CPU_OFFLOAD_HOSTALLOC=1`, the host pool of `SimpleCPUOffloadConnector` is one `cudaHostAlloc` allocation carved into per-layer views instead of an mmap pinned in chunks; freed with `cudaFreeHost` at worker shutdown; off by default | NEAR |
 | 33-admission-host-tier-hits | patch 25's uncached estimate subtracts the host-tier prefix hit of the CPU offload connector as well as the GPU hit, read with a side-effect-free probe; see "Patch 25" below | NEAR |
 | 34-metadata-diagnostics | a record at WARNING or above, or with exception info, from a logger created by `vllm.logger.init_logger` has a message with only an event name and an exception class; the engine-error report adds up to three counts; model-execution and `run_engine_core` failures raise `RuntimeError` with a fixed message; multiprocess-executor workers send no exception text with a failure; see "Patch 34" below | NEAR |
+| 35-glm5next-python-mm-processor | registers `Glm5NextMultiModalProcessor` (`Glm4vMultiModalProcessor` subclass) and `Glm4vDummyInputsBuilder` for `Glm5NextForConditionalGeneration` when running the Python frontend (`VLLM_USE_RUST_FRONTEND=0`), keeping `Glm5NextProfilingProcessor` for `VLLM_USE_RUST_FRONTEND=1` | NEAR (from v0.34.0) |
 
 Defaults this image sets, which differ from stock v0.35.0: 07 runs path sanitization in linear time; 08 takes
 cached-token counts from the engine; 09 keeps `stop_token_ids_set` synchronized when extra EOS ids are added;
@@ -59,7 +60,8 @@ cached-token counts from the engine; 09 keeps `stop_token_ids_set` synchronized 
 ignores `HTTP_PROXY`/`HTTPS_PROXY`; 14 keeps no cookies; 15 hashes multimodal inputs by content unless
 `VLLM_TRUST_CALLER_MM_UUID=1`; 16 turns confidential-compute mode on only from `VLLM_CONFIDENTIAL_COMPUTE=1`;
 34 reduces warning and error records from loggers created by `vllm.logger.init_logger` to an event name and an
-exception class, and replaces model-execution, `run_engine_core` and worker failure text with fixed messages.
+exception class, and replaces model-execution, `run_engine_core` and worker failure text with fixed messages;
+35 registers the Python multimodal processor on `Glm5NextForConditionalGeneration` when `VLLM_USE_RUST_FRONTEND=0`.
 xgrammar's native log lines hold only the time, source location and level (see "xgrammar native module").
 
 `VLLM_CONFIDENTIAL_COMPUTE_KEEP_UVA=1` (patch 16) affects only the runner buffers.
