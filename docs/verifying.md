@@ -131,6 +131,7 @@ workflow's existing signatures stay valid for the images it published.
 | `publish-vllm-v0.34.0-dsv41-b200-r3.yaml` | `.github/workflows/publish-vllm-v0.34.0-dsv41-b200-r3.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-sglang-v0.5.23-secure-r2.yaml` | `.github/workflows/publish-sglang-v0.5.23-secure-r2.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-sglang-v0.5.23-secure-r4.yaml` | `.github/workflows/publish-sglang-v0.5.23-secure-r4.yaml@refs/heads/main` | `nearaidev/sglang` | active |
+| `publish-sglang-v0.5.23-secure-r5.yaml` | `.github/workflows/publish-sglang-v0.5.23-secure-r5.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-sglang-v0.5.23-glm53-r3.yaml` | `.github/workflows/publish-sglang-v0.5.23-glm53-r3.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-sglang-v0.5.23-glm53-r5.yaml` | `.github/workflows/publish-sglang-v0.5.23-glm53-r5.yaml@refs/heads/main` | `nearaidev/sglang` | active |
 | `publish-glm53-v0523.yaml` | `.github/workflows/publish-glm53-v0523.yaml@refs/heads/main` | `nearaidev/sglang` | retired |
@@ -163,6 +164,7 @@ can no longer be followed.
 | `6de632a5e9422be4b6e84e32cf475679c0f29c4bb6d58984d873ff9f7ba92a65` | `sglang-v0523-secure-near-v1` | `sglang-v0523-secure` | `a07dea8faf1523d85f20e328031977b7964be3e4` | upstream SGLang |
 | `2321e3c217f0757fe285187d28553183f051b8d1ceccb0deb6a7459c43ed3a45` | `v0.5.23-secure-r2` | `sglang-v0.5.23-secure-r2` | `9fd36fd3900655f0bbf411e6f3f08b4c2d037ab0` | upstream SGLang |
 | `e529441ed98530e41f0cd036473b3fc647fe6346d15a9d347472a1e19ff1fdb5` | `v0.5.23-secure-r4` | `sglang-v0.5.23-secure-r4` | `e793e6d9b8e385917da46dfd3b24295c7360d8d3` | upstream SGLang |
+| `108786883c74227b4ef03bda5964937851d4c60d357156214c0a21cd6a05bec5` | `v0.5.23-secure-r5` | `sglang-v0.5.23-secure-r5` | `b94e986a2caed6f68faf7a9601fc961d25cabd72` | upstream SGLang |
 | `0ca61f6ab34faafa41c220ff5eb64c7026b3ada16a87147a0d75680f91a14b50` | `v0.5.23-glm53-r3` | `sglang-v0.5.23-glm53-r3` | `38385ce62043915646e2d32dc70f314522e056d9` | upstream SGLang |
 | `1fd6a3f923253998019e25d6363396ee892436c8547575c33cb70b6876ae6b1e` | `v0.5.23-glm53-r5` | `sglang-v0.5.23-glm53-r5` | `d1c81f542f1a997450e412b6c5ee611eed0004c4` | upstream SGLang |
 | `a744ada2a362e2548a88527432da1662aa027012226d9e0ed4fce9cda1e6f0bd` | `dsv41-lora-v0.33.0-near-v1` | `vllm-dsv41-v033` | `7469ed1c47d216ceee4a5329515e6fa0901d90df` | upstream vLLM |
