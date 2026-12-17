@@ -1,0 +1,213 @@
+diff --git a/python/sglang/multimodal_gen/runtime/entrypoints/utils.py b/python/sglang/multimodal_gen/runtime/entrypoints/utils.py
+index e8f8903..d5657f1 100644
+--- a/python/sglang/multimodal_gen/runtime/entrypoints/utils.py
++++ b/python/sglang/multimodal_gen/runtime/entrypoints/utils.py
+@@ -25,7 +25,6 @@ from dataclasses import dataclass, field
+ from typing import Any, Callable, List, Optional, Sequence, Union
+ 
+ import imageio
+-import imageio_ffmpeg
+ import numpy as np
+ import torch
+ from PIL import Image
+@@ -301,6 +300,8 @@ def _pick_audio_sample_rate(
+ 
+ 
+ def _resolve_ffmpeg_exe() -> str:
++    import imageio_ffmpeg
++
+     # keep the pinned encoder binary: x264 upgrades change lossy video pixels
+     return imageio_ffmpeg.get_ffmpeg_exe()
+ 
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/input_validation.py b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/input_validation.py
+index 00470c5..d86b511 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/input_validation.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/input_validation.py
+@@ -440,7 +440,7 @@ class InputValidationStage(PipelineStage):
+             if isinstance(batch.image_path, list):
+                 batch.condition_image = []
+                 for path in batch.image_path:
+-                    if path.endswith(".mp4"):
++                    if path.lower().endswith(".mp4"):
+                         image = load_video(path, max_frames=1)[0]
+                     else:
+                         image = self.load_condition_image(path)
+@@ -454,7 +454,7 @@ class InputValidationStage(PipelineStage):
+                     condition_image_height,
+                 )
+             else:
+-                if batch.image_path.endswith(".mp4"):
++                if batch.image_path.lower().endswith(".mp4"):
+                     image = load_video(batch.image_path, max_frames=1)[0]
+                 else:
+                     image = self.load_condition_image(batch.image_path)
+diff --git a/python/sglang/multimodal_gen/runtime/utils/vision.py b/python/sglang/multimodal_gen/runtime/utils/vision.py
+index d830838..f13af5c 100644
+--- a/python/sglang/multimodal_gen/runtime/utils/vision.py
++++ b/python/sglang/multimodal_gen/runtime/utils/vision.py
+@@ -22,7 +22,10 @@ from sglang.multimodal_gen.runtime.utils.url_guard import (
+     open_public_url,
+ )
+ from sglang.srt.utils.common import get_image_bytes as srt_get_image_bytes
+-from sglang.srt.utils.common import local_media_allowed
++from sglang.srt.utils.common import (
++    check_video_inputs_allowed,
++    local_media_allowed,
++)
+ 
+ 
+ def _under(path: str, root: str) -> bool:
+@@ -263,6 +266,7 @@ def load_video(
+         `List[PIL.Image.Image]`:
+             The video as a list of PIL images.
+     """
++    check_video_inputs_allowed()
+     if max_frames is not None and max_frames <= 0:
+         raise ValueError(f"max_frames must be positive, got {max_frames}.")
+     is_url = video.startswith("http://") or video.startswith("https://")
+@@ -310,6 +314,7 @@ def load_video(
+ def _read_video_frames(
+     video: str, max_frames: int | None = None
+ ) -> list[PIL.Image.Image]:
++    check_video_inputs_allowed()
+     pil_images = []
+     if video.endswith(".gif"):
+         gif = PIL.Image.open(video)
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 68c937b..1ecc993 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -1172,6 +1172,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         should_run_mm_processor = self.mm_processor is not None and (
+             contains_mm_input or is_mossvl
+         )
++        if contains_mm_input and not should_run_mm_processor:
++            self._validate_mm_limits(obj)
+ 
+         if should_run_mm_processor:
+             if obj.image_data is not None and not isinstance(obj.image_data, list):
+@@ -1488,21 +1490,32 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+     def _validate_mm_limits(
+         self, obj: Union[GenerateReqInput, EmbeddingReqInput]
+     ) -> None:
+-        if not get_mm().limit_mm_data_per_request:
+-            return
+-
+-        for modality, limit in get_mm().limit_mm_data_per_request.items():
+-            data = getattr(obj, f"{modality}_data", None)
+-            if data:
+-                count = (
+-                    sum(item is not None for item in data)
+-                    if isinstance(data, list)
+-                    else 1
+-                )
+-                if count > limit:
+-                    raise ValueError(
+-                        f"{modality.capitalize()} count {count} exceeds limit {limit} per request."
++        limits = get_mm().limit_mm_data_per_request
++        if limits:
++            for modality, limit in limits.items():
++                data = getattr(obj, f"{modality}_data", None)
++                if data:
++                    count = (
++                        sum(item is not None for item in data)
++                        if isinstance(data, list)
++                        else 1
+                     )
++                    if count > limit:
++                        raise ValueError(
++                            f"{modality.capitalize()} count {count} exceeds limit {limit} per request."
++                        )
++
++        video_data = getattr(obj, "video_data", None)
++        if video_data is not None:
++            has_video = (
++                any(item is not None for item in video_data)
++                if isinstance(video_data, list)
++                else True
++            )
++            if has_video:
++                from sglang.srt.utils.common import check_video_inputs_allowed
++
++                check_video_inputs_allowed()
+ 
+     def _validate_for_matryoshka_dim(self, obj: EmbeddingReqInput) -> None:
+         """Validate the request for Matryoshka dim if it has the field set."""
+diff --git a/python/sglang/srt/multimodal/audio_from_video.py b/python/sglang/srt/multimodal/audio_from_video.py
+index df32c95..248f227 100644
+--- a/python/sglang/srt/multimodal/audio_from_video.py
++++ b/python/sglang/srt/multimodal/audio_from_video.py
+@@ -63,6 +63,9 @@ def decode_audio_container(
+     mono: bool,
+ ) -> np.ndarray:
+     """Strictly decode the first audio stream from a supported container."""
++    from sglang.srt.utils.common import check_video_inputs_allowed
++
++    check_video_inputs_allowed()
+     if not isinstance(target_sr, int) or target_sr <= 0:
+         raise ValueError(_INVALID_AUDIO_CONTAINER_MESSAGE)
+     if isinstance(source, bytes) and not source:
+@@ -137,6 +140,9 @@ def extract_audio_from_video_bytes(
+     target_sr: int = 16000,
+ ) -> np.ndarray | None:
+     """Extract optional mono audio for callers that accept silent videos."""
++    from sglang.srt.utils.common import check_video_inputs_allowed
++
++    check_video_inputs_allowed()
+     try:
+         return decode_audio_container(
+             video_bytes,
+diff --git a/python/sglang/srt/multimodal/processors/dots_note_omni_video_core/preprocess.py b/python/sglang/srt/multimodal/processors/dots_note_omni_video_core/preprocess.py
+index 6f289d6..4d465e1 100644
+--- a/python/sglang/srt/multimodal/processors/dots_note_omni_video_core/preprocess.py
++++ b/python/sglang/srt/multimodal/processors/dots_note_omni_video_core/preprocess.py
+@@ -88,6 +88,9 @@ def conversation_tokens(conversations, tokenizer=None):
+ 
+ 
+ def _make_video_decoder(video_bytes):
++    from sglang.srt.utils.common import check_video_inputs_allowed
++
++    check_video_inputs_allowed()
+     try:
+         return VideoDecoder(
+             video_bytes,
+diff --git a/python/sglang/srt/multimodal/processors/moss_vl.py b/python/sglang/srt/multimodal/processors/moss_vl.py
+index 3f862f3..1df2bc1 100644
+--- a/python/sglang/srt/multimodal/processors/moss_vl.py
++++ b/python/sglang/srt/multimodal/processors/moss_vl.py
+@@ -425,6 +425,9 @@ class MossVLImageProcessor(SGLangBaseProcessor):
+             raise
+ 
+     def _normalize_video_string(self, value: str) -> Tuple[str, Optional[str]]:
++        from sglang.srt.utils.common import check_video_inputs_allowed
++
++        check_video_inputs_allowed()
+         if value.startswith("file://"):
+             return self._resolve_file_url(value), None
+ 
+diff --git a/python/sglang/srt/utils/common.py b/python/sglang/srt/utils/common.py
+index 310223f..a35cc9c 100644
+--- a/python/sglang/srt/utils/common.py
++++ b/python/sglang/srt/utils/common.py
+@@ -2282,6 +2282,7 @@ def _normalize_video_input(
+     URLs and base64 are returned as bytes (no temp files needed since both
+     torchcodec and VideoDecoderWrapper accept bytes natively).
+     """
++    check_video_inputs_allowed()
+     if isinstance(video_file, bytes):
+         return video_file
+     elif isinstance(video_file, str):
+diff --git a/python/sglang/utils.py b/python/sglang/utils.py
+index 3128903..9acf397 100644
+--- a/python/sglang/utils.py
++++ b/python/sglang/utils.py
+@@ -272,6 +272,9 @@ def encode_frame(frame):
+ 
+ 
+ def encode_video_base64(video_path: str, num_frames: int = 16):
++    from sglang.srt.utils.common import check_video_inputs_allowed
++
++    check_video_inputs_allowed()
+     import cv2  # pip install opencv-python-headless
+ 
+     cap = cv2.VideoCapture(video_path)
