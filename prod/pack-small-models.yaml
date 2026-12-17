@@ -26,7 +26,7 @@ x-vllm-common: &vllm-common
   logging: *logging-conf
 
 x-vllm-proxy-common: &vllm-proxy-common
-  image: nearaidev/vllm-proxy-rs@sha256:b1b4ae8e4eb67965b7e29bf96dc5c62feb4838f92d62b8e219eaa4553ec0943b
+  image: nearaidev/vllm-proxy-rs@sha256:976f147a195ea17e7632a894767fae18201b5cf0732da5a3a3d89887adf01a7c
   user: root
   privileged: true
   <<: *nvidia
@@ -76,7 +76,9 @@ x-sglang-env:
 x-qwen3-6-common: &qwen3-6-common
   <<: *nvidia
   init: true
-  image: docker.io/nearaidev/sglang@sha256:e529441ed98530e41f0cd036473b3fc647fe6346d15a9d347472a1e19ff1fdb5
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  image: docker.io/nearaidev/sglang@sha256:108786883c74227b4ef03bda5964937851d4c60d357156214c0a21cd6a05bec5
   command: >
       sglang serve
       --model-path Qwen/Qwen3.6-35B-A3B-FP8
@@ -120,9 +122,11 @@ x-qwen3-6-common: &qwen3-6-common
 x-qwen3-8-27b-dedicated: &qwen3-8-27b-dedicated
   <<: *nvidia
   init: true
+  cap_drop: [ALL]
   cap_add:
     - SYS_NICE
-  image: docker.io/nearaidev/sglang@sha256:e529441ed98530e41f0cd036473b3fc647fe6346d15a9d347472a1e19ff1fdb5
+  security_opt: ["no-new-privileges:true"]
+  image: docker.io/nearaidev/sglang@sha256:108786883c74227b4ef03bda5964937851d4c60d357156214c0a21cd6a05bec5
   command: >
       sglang serve
       --trust-remote-code
@@ -842,6 +846,7 @@ services:
       - WEB_CONTEXT_SEARCH_API_KEY=${WEB_CONTEXT_SEARCH_API_KEY}
       - VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}
       - VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}
+      - VLLM_PROXY_DISABLED_ROUTES=/v1/embeddings,/v1/rerank,/v1/score,/v1/privacy/classify,/v1/images/generations,/v1/images/edits,/v1/audio/transcriptions
     labels:
       com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:Qwen/Qwen3.6-35B-A3B-FP8","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8008"]}]'
       nearai.otel.scrape: "true"
@@ -877,7 +882,7 @@ services:
               device_ids: ["1"]
               capabilities: [gpu]
     labels:
-      com.datadoghq.ad.logs: '[{"source":"sglang","service":"sglang","tags":["model:Qwen/Qwen3.6-35B-A3B-FP8","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8008","instance:1","config_variant:qwen36-tp1-offline-secure-r4-img64-vid0-aud0"]}]'
+      com.datadoghq.ad.logs: '[{"source":"sglang","service":"sglang","tags":["model:Qwen/Qwen3.6-35B-A3B-FP8","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8008","instance:1","config_variant:qwen36-tp1-offline-secure-r5-img64-vid0-aud0"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "sglang"
       nearai.otel.service: "sglang"
@@ -888,9 +893,9 @@ services:
       nearai.otel.model: "Qwen/Qwen3.6-35B-A3B-FP8"
       nearai.otel.served_model: "Qwen/Qwen3.6-35B-A3B-FP8"
       nearai.otel.model_path: "Qwen/Qwen3.6-35B-A3B-FP8"
-      nearai.otel.engine_image: "e529441ed985"
+      nearai.otel.engine_image: "108786883c74"
       nearai.otel.instance: "1"
-      nearai.otel.config_variant: "qwen36-tp1-offline-secure-r4-img64-vid0-aud0"
+      nearai.otel.config_variant: "qwen36-tp1-offline-secure-r5-img64-vid0-aud0"
       nearai.otel.deployment: "pack-small-models"
       nearai.otel.env: "${ENV}"
       nearai.otel.host: "${CVM_HOST}"
@@ -916,7 +921,7 @@ services:
 
   proxy-qwen38-27b:
     <<: *vllm-proxy-common
-    image: nearaidev/vllm-proxy-rs@sha256:b1b4ae8e4eb67965b7e29bf96dc5c62feb4838f92d62b8e219eaa4553ec0943b
+    image: nearaidev/vllm-proxy-rs@sha256:976f147a195ea17e7632a894767fae18201b5cf0732da5a3a3d89887adf01a7c
     container_name: proxy-qwen38-27b
     networks:
       - default
@@ -944,6 +949,7 @@ services:
       - WEB_CONTEXT_SEARCH_API_KEY=${WEB_CONTEXT_SEARCH_API_KEY}
       - VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}
       - VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}
+      - VLLM_PROXY_DISABLED_ROUTES=/v1/embeddings,/v1/rerank,/v1/score,/v1/privacy/classify,/v1/images/generations,/v1/images/edits,/v1/audio/transcriptions
     labels:
       com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:Qwen/Qwen3.8-27B","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8000","gpu_pair:2","config_variant:qwen38-coloc-only"]}]'
       nearai.otel.scrape: "true"
@@ -1024,7 +1030,7 @@ services:
               device_ids: ["2"]
               capabilities: [gpu]
     labels:
-      com.datadoghq.ad.logs: '[{"source":"sglang","service":"sglang","tags":["model:Qwen/Qwen3.8-27B-FP8","served_model:Qwen/Qwen3.8-27B","model_revision:017b9c7af6b5689d5dd426a76e0bc077eb5ca20a","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8000","instance:0","gpu_pair:2","config_variant:qwen38-coloc-fa3-m96-prio-mf65-v0523-secure-r4-img64-vid0-aud0","quantization:fp8","lora:abliterated-r1","sglang_revision:0.5.23-near-secure","engine_image:e529441ed985"]}]'
+      com.datadoghq.ad.logs: '[{"source":"sglang","service":"sglang","tags":["model:Qwen/Qwen3.8-27B-FP8","served_model:Qwen/Qwen3.8-27B","model_revision:017b9c7af6b5689d5dd426a76e0bc077eb5ca20a","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8000","instance:0","gpu_pair:2","config_variant:qwen38-coloc-fa3-m96-prio-mf65-v0523-secure-r5-img64-vid0-aud0","quantization:fp8","lora:abliterated-r1","sglang_revision:0.5.23-near-secure","engine_image:108786883c74"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "sglang"
       nearai.otel.service: "sglang"
@@ -1044,7 +1050,7 @@ services:
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.instance: "0"
       nearai.otel.gpu_pair: "2"
-      nearai.otel.config_variant: "qwen38-coloc-fa3-m96-prio-mf65-v0523-secure-r4-img64-vid0-aud0"
+      nearai.otel.config_variant: "qwen38-coloc-fa3-m96-prio-mf65-v0523-secure-r5-img64-vid0-aud0"
       nearai.otel.quantization: "fp8"
       nearai.otel.chunk_size: "4096"
       nearai.otel.max_prefill_tokens: "4096"
@@ -1054,7 +1060,7 @@ services:
       nearai.otel.max_running_requests: "32"
       nearai.otel.max_queued_requests: "64"
       nearai.otel.sglang_revision: "0.5.23-near-secure"
-      nearai.otel.engine_image: "e529441ed985"
+      nearai.otel.engine_image: "108786883c74"
 
   nginx-qwen38:
     image: nginx@sha256:9e596d26590907ed433eb53c83c4016038025d4e004b15922786ba85c8957264
@@ -1138,7 +1144,7 @@ services:
 
   proxy-qwen38-27b-abliterated:
     <<: *vllm-proxy-common
-    image: nearaidev/vllm-proxy-rs@sha256:b1b4ae8e4eb67965b7e29bf96dc5c62feb4838f92d62b8e219eaa4553ec0943b
+    image: nearaidev/vllm-proxy-rs@sha256:976f147a195ea17e7632a894767fae18201b5cf0732da5a3a3d89887adf01a7c
     container_name: proxy-qwen38-27b-abliterated
     networks:
       - default
@@ -1168,6 +1174,7 @@ services:
       - WEB_CONTEXT_SEARCH_API_KEY=${WEB_CONTEXT_SEARCH_API_KEY}
       - VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}
       - VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}
+      - VLLM_PROXY_DISABLED_ROUTES=/v1/embeddings,/v1/rerank,/v1/score,/v1/privacy/classify,/v1/images/generations,/v1/images/edits,/v1/audio/transcriptions
     labels:
       com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:Qwen/Qwen3.8-27B-abliterated","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8000","gpu_pair:2","config_variant:qwen38-lora","lora:abliterated-r1"]}]'
       nearai.otel.scrape: "true"
@@ -1215,7 +1222,7 @@ services:
 
   proxy-glm53:
     <<: *vllm-proxy-common
-    image: nearaidev/vllm-proxy-rs@sha256:b1b4ae8e4eb67965b7e29bf96dc5c62feb4838f92d62b8e219eaa4553ec0943b
+    image: nearaidev/vllm-proxy-rs@sha256:976f147a195ea17e7632a894767fae18201b5cf0732da5a3a3d89887adf01a7c
     container_name: proxy-glm53
     networks:
       - default
@@ -1249,6 +1256,7 @@ services:
       - WEB_CONTEXT_SEARCH_API_KEY=${WEB_CONTEXT_SEARCH_API_KEY}
       - VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}
       - VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}
+      - VLLM_PROXY_DISABLED_ROUTES=/v1/embeddings,/v1/rerank,/v1/score,/v1/privacy/classify,/v1/images/generations,/v1/images/edits,/v1/audio/transcriptions
       - REPLICA_STATE_REDIS_URL=${REPLICA_STATE_REDIS_URL:-}
       - REPLICA_STATE_REDIS_CA_CERT=${REPLICA_STATE_REDIS_CA_CERT:-}
       - REPLICA_STATE_HOST_ID=${CVM_HOST:-}
@@ -1796,6 +1804,7 @@ services:
       - WEB_CONTEXT_SEARCH_API_KEY=${WEB_CONTEXT_SEARCH_API_KEY}
       - VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}
       - VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}
+      - VLLM_PROXY_DISABLED_ROUTES=/v1/embeddings,/v1/rerank,/v1/score,/v1/privacy/classify,/v1/images/generations,/v1/images/edits,/v1/audio/transcriptions
     labels:
       com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:Qwen/Qwen3-VL-30B-A3B-Instruct","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8003"]}]'
       nearai.otel.scrape: "true"
@@ -1910,6 +1919,7 @@ services:
       - WEB_CONTEXT_SEARCH_API_KEY=${WEB_CONTEXT_SEARCH_API_KEY}
       - VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}
       - VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}
+      - VLLM_PROXY_DISABLED_ROUTES=/v1/chat/completions,/v1/completions,/v1/rerank,/v1/score,/v1/privacy/classify,/v1/images/generations,/v1/images/edits,/v1/audio/transcriptions
     labels:
       com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:Qwen/Qwen3-Embedding-0.6B","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8004"]}]'
       nearai.otel.scrape: "true"
@@ -2015,6 +2025,7 @@ services:
       - WEB_CONTEXT_SEARCH_API_KEY=${WEB_CONTEXT_SEARCH_API_KEY}
       - VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}
       - VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}
+      - VLLM_PROXY_DISABLED_ROUTES=/v1/chat/completions,/v1/completions,/v1/embeddings,/v1/privacy/classify,/v1/images/generations,/v1/images/edits,/v1/audio/transcriptions
     labels:
       com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:Qwen/Qwen3-Reranker-0.6B","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8005"]}]'
       nearai.otel.scrape: "true"
@@ -2122,6 +2133,7 @@ services:
       - WEB_CONTEXT_SEARCH_API_KEY=${WEB_CONTEXT_SEARCH_API_KEY}
       - VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}
       - VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}
+      - VLLM_PROXY_DISABLED_ROUTES=/v1/chat/completions,/v1/completions,/v1/tokenize,/v1/embeddings,/v1/rerank,/v1/score,/v1/privacy/classify,/v1/images/generations,/v1/images/edits
     labels:
       com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:openai/whisper-large-v3","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8006"]}]'
       nearai.otel.scrape: "true"
@@ -2141,11 +2153,12 @@ services:
 
   model-vllm-whisper-large-v3-tp1:
     <<: *vllm-common
-    image: vllm-with-audio-v0330-langfix
+    image: vllm-with-audio-v0330-rb-r1
     build:
       context: .
       dockerfile_inline: |
-        FROM vllm/vllm-openai@sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e
+        # Base is vllm-v0.33.0-request-bounds-r1, which includes the request-bounds patches and Whisper language fallback.
+        FROM docker.io/nearaidev/vllm@sha256:2d0f065eff326629b3e8938e36b1b31b1541b8b9b9c0f2ae85da68c12be20f05
         # vLLM v0.33.0 decodes audio with av, scipy, soundfile and soxr (its `audio` extra; mistral_common is
         # already in the image). None of them is in the image. openai-whisper, librosa and torchaudio are not
         # imported by v0.33. `pip install vllm[audio]` would also downgrade the image's nvidia-nccl-cu13
@@ -2159,12 +2172,6 @@ services:
             && python3 -m pip install --no-cache-dir --no-deps --require-hashes -r /tmp/audio-requirements.txt \
             && rm /tmp/audio-requirements.txt \
             && python3 -c 'import av, scipy.signal, soundfile, soxr'
-        # whisper-large-v3 can detect a language vLLM does not list (e.g. <|yue|>); fall back to English instead of HTTP 500.
-        RUN python3 -c 'import pathlib; p = pathlib.Path("/usr/local/lib/python3.12/dist-packages/vllm/model_executor/models/whisper.py"); s = p.read_text(); i = " " * 8; \
-              old = i + "# Whisper language tokens have the form <|xx|>\n" + i + "assert decoded.startswith(\"<|\") and decoded.endswith(\"|>\")\n" + i + "lang_code = decoded[2:-2]\n" + i + "assert lang_code in cls.supported_languages\n" + i + "return lang_code\n"; \
-              new = i + "# Whisper language tokens have the form <|xx|>; fall back to English instead of failing the request.\n" + i + "lang_code = decoded[2:-2] if decoded.startswith(\"<|\") and decoded.endswith(\"|>\") else \"\"\n" + i + "return lang_code if lang_code in cls.supported_languages else \"en\"\n"; \
-              assert s.count(old) == 1, "whisper.py: language-detection block not found exactly once"; p.write_text(s.replace(old, new))' \
-            && grep -qxF '        return lang_code if lang_code in cls.supported_languages else "en"' /usr/local/lib/python3.12/dist-packages/vllm/model_executor/models/whisper.py
     container_name: model-vllm-whisper-large-v3-tp1
     networks:
       - engine-whisper
@@ -2202,9 +2209,9 @@ services:
       nearai.otel.model: "openai/whisper-large-v3"
       nearai.otel.served_model: "openai/whisper-large-v3"
       nearai.otel.model_path: "openai/whisper-large-v3"
-      nearai.otel.engine_image: "vllm-with-audio-v0330-langfix"
+      nearai.otel.engine_image: "vllm-with-audio-v0330-rb-r1"
       nearai.otel.instance: "1"
-      nearai.otel.config_variant: "whisper-kv24g-v1runner-offline"
+      nearai.otel.config_variant: "whisper-kv24g-v1runner-offline-rb-r1"
       nearai.otel.deployment: "pack-small-models"
       nearai.otel.env: "${ENV}"
       nearai.otel.host: "${CVM_HOST}"
@@ -2249,6 +2256,7 @@ services:
       - WEB_CONTEXT_SEARCH_API_KEY=${WEB_CONTEXT_SEARCH_API_KEY}
       - VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}
       - VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}
+      - VLLM_PROXY_DISABLED_ROUTES=/v1/chat/completions,/v1/completions,/v1/tokenize,/v1/embeddings,/v1/rerank,/v1/score,/v1/images/generations,/v1/images/edits,/v1/audio/transcriptions
     labels:
       com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:openai/privacy-filter","deployment:pack-small-models","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8007"]}]'
       nearai.otel.scrape: "true"
@@ -2773,7 +2781,7 @@ configs:
                       ip: "${HOST_IP}"
                       port: "8008"
                       instance: "1"
-                      config_variant: "qwen36-tp1-offline-secure-r4-img64-vid0-aud0"
+                      config_variant: "qwen36-tp1-offline-secure-r5-img64-vid0-aud0"
               - job_name: vllm-model-vllm-glm53-a-prefill0
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -3066,7 +3074,7 @@ configs:
                       instance: "0"
                       gpu_pair: "2"
                       model_revision: "017b9c7af6b5689d5dd426a76e0bc077eb5ca20a"
-                      config_variant: "qwen38-coloc-fa3-m96-prio-mf65-v0523-secure-r4-img64-vid0-aud0"
+                      config_variant: "qwen38-coloc-fa3-m96-prio-mf65-v0523-secure-r5-img64-vid0-aud0"
                       quantization: "fp8"
                       chunk_size: "4096"
                       max_prefill_tokens: "4096"
@@ -3076,7 +3084,7 @@ configs:
                       max_running_requests: "32"
                       max_queued_requests: "64"
                       sglang_revision: "0.5.23-near-secure"
-                      engine_image: "e529441ed985"
+                      engine_image: "108786883c74"
               - job_name: inference-proxy-proxy-qwen38-27b
                 scrape_interval: 15s
                 metrics_path: /metrics
