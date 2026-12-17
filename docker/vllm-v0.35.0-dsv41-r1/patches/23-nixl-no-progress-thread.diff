@@ -1,0 +1,53 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
+index 8a0f6ca..41f932b 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_worker.py
+@@ -903,14 +903,33 @@ class NixlBaseConnectorWorker:
+         num_threads = vllm_config.kv_transfer_config.get_from_extra_config(
+             "num_threads", self._DEFAULT_NUM_THREADS
+         )
++        # When false, the UCX progress thread is off and the engine drives UCX
++        # progress from its own step calls.
++        enable_prog_thread = vllm_config.kv_transfer_config.get_from_extra_config(
++            "enable_prog_thread", True
++        )
++        if not isinstance(enable_prog_thread, bool):
++            raise ValueError(
++                "kv_connector_extra_config enable_prog_thread must be a boolean, "
++                f"got {enable_prog_thread!r}"
++            )
++        logger.info("NIXL UCX progress thread enabled: %s", enable_prog_thread)
+         if nixl_agent_config is None:
+             config = None
+         else:
+             # Enable telemetry by default for NIXL 0.7.1 and above.
+             config = (
+-                nixl_agent_config(backends=self.nixl_backends, capture_telemetry=True)
++                nixl_agent_config(
++                    backends=self.nixl_backends,
++                    capture_telemetry=True,
++                    enable_prog_thread=enable_prog_thread,
++                )
+                 if len(non_ucx_backends) > 0
+-                else nixl_agent_config(num_threads=num_threads, capture_telemetry=True)
++                else nixl_agent_config(
++                    num_threads=num_threads,
++                    capture_telemetry=True,
++                    enable_prog_thread=enable_prog_thread,
++                )
+             )
+ 
+         # Extra UCX backend init params, e.g. {"ucx_error_handling_mode": "none"}.
+@@ -922,7 +941,11 @@ class NixlBaseConnectorWorker:
+             bool(ucx_backend_params) and "UCX" in self.nixl_backends
+         )
+         if sleep_mode or explicit_backends:
+-            config = nixl_agent_config(backends=[], capture_telemetry=True)
++            config = nixl_agent_config(
++                backends=[],
++                capture_telemetry=True,
++                enable_prog_thread=enable_prog_thread,
++            )
+         if config is not None and nixl_thread_sync_t is not None:
+             # Handshake threads load remote agents while others post, and NIXL
+             # only locks the agent given a sync mode. RW keeps posting concurrent.

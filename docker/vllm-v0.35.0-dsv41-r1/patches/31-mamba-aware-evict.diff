@@ -1,0 +1,287 @@
+diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
+index 2ef8d98..191f919 100644
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -11,6 +11,7 @@ from vllm.v1.core.kv_cache_utils import (
+     KVCacheBlock,
+     partial_hash_hits_enabled,
+ )
++from vllm.v1.core.near_mamba_evict import mamba_aware_evict_modes
+ from vllm.v1.core.single_type_kv_cache_manager import (
+     CrossAttentionManager,
+     FullAttentionManager,
+@@ -131,6 +132,27 @@ class KVCacheCoordinator(ABC):
+             )
+             for i, kv_cache_group in enumerate(self.kv_cache_config.kv_cache_groups)
+         )
++        # NEAR (VLLM_NEAR_MAMBA_AWARE_EVICT, upstream #61282). Order in which a
++        # finished request's groups return their blocks to the pool: a Mamba/KDA
++        # group's reusable state is a single block, and evicting it voids the
++        # hybrid hit for every attention block of that prefix, so attention
++        # groups go first (evicted first) and Mamba groups last. With the flag
++        # off this is the config order (stock behaviour).
++        self._free_order = self.single_type_managers
++        self._pop_order = self.single_type_managers
++        if enable_caching and mamba_aware_evict_modes()[0]:
++            for manager in self.single_type_managers:
++                if isinstance(manager, MambaManager) and manager.prefix_caching:
++                    manager.hold_boundary_state = True
++            self._free_order = tuple(
++                sorted(
++                    self.single_type_managers,
++                    key=lambda manager: isinstance(manager, MambaManager),
++                )
++            )
++            # ``pop_blocks_for_free`` lists groups in reverse ``_free_order``,
++            # so the caller's reversed free matches ``free``.
++            self._pop_order = tuple(reversed(self._free_order))
+         self.group_block_sizes = tuple(
+             manager.block_size for manager in self.single_type_managers
+         )
+@@ -369,7 +391,7 @@ class KVCacheCoordinator(ABC):
+             request: The request.
+ 
+         """
+-        for manager in self.single_type_managers:
++        for manager in self._free_order:
+             manager.cache_blocks_on_free(request)
+             manager.free(request.request_id)
+ 
+@@ -388,7 +410,8 @@ class KVCacheCoordinator(ABC):
+ 
+         """
+         blocks: list[KVCacheBlock] = []
+-        for manager in self.single_type_managers:
++        # Config order with the NEAR flag off (stock); see ``_pop_order``.
++        for manager in self._pop_order:
+             manager.cache_blocks_on_free(request)
+             blocks.extend(manager.pop_blocks_for_free(request.request_id))
+         return blocks
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+index d5ad43b..08c0dcf 100644
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -187,6 +187,15 @@ class KVCacheManager:
+                     manager.shared_prefix_checkpoint = True
+         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
+         self.block_pool = self.coordinator.block_pool
++        num_held_groups = sum(
++            getattr(manager, "hold_boundary_state", False)
++            for manager in self.coordinator.single_type_managers
++        )
++        if num_held_groups:
++            logger.info(
++                "NEAR mamba-aware eviction: boundary-state hold on %d group(s)",
++                num_held_groups,
++            )
+         # Called when an allocation is short; returns True only if it can now proceed.
+         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
+         self.retained_hit_group_ids = tuple(
+diff --git a/vllm/v1/core/near_mamba_evict.py b/vllm/v1/core/near_mamba_evict.py
+new file mode 100644
+index 0000000..8a78d91
+--- /dev/null
++++ b/vllm/v1/core/near_mamba_evict.py
+@@ -0,0 +1,38 @@
++# SPDX-License-Identifier: Apache-2.0
++"""NEAR: hybrid Mamba/KDA-aware prefix-cache eviction.
++
++``VLLM_NEAR_MAMBA_AWARE_EVICT`` (read when the KV cache coordinator is built):
++
++- unset, ``0``, ``false``, ``no``, ``off``: stock behaviour (default).
++- ``1``, ``true``, ``yes``, ``on``, ``all``: boundary-state hold and free order
++  (superseded-state deprioritization is built into v0.35.0).
++- ``hold``: boundary-state hold and free order (upstream #61282).
++- ``lru``: accepted for config compatibility; v0.35.0 deprioritizes superseded
++  Mamba tip states natively.
++
++Any other value stops the engine at startup.
++"""
++
++import os
++
++ENV_NAME = "VLLM_NEAR_MAMBA_AWARE_EVICT"
++
++_OFF = ("", "0", "false", "no", "off")
++_ALL = ("1", "true", "yes", "on", "all")
++
++
++def mamba_aware_evict_modes() -> tuple[bool, bool]:
++    """Return ``(hold_boundary_state, demote_superseded_states)``."""
++    raw = os.environ.get(ENV_NAME, "").strip().lower()
++    if raw in _OFF:
++        return False, False
++    if raw in _ALL:
++        return True, True
++    if raw == "hold":
++        return True, False
++    if raw == "lru":
++        return False, True
++    raise ValueError(
++        f"{ENV_NAME} must be one of 0, 1, hold or lru (got a value of "
++        f"length {len(raw)})"
++    )
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 53d6095..906aabe 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -1993,6 +1993,13 @@ class MambaManager(SingleTypeKVCacheManager):
+             self.enable_caching and self.retention_interval is not None
+         )
+         self.cached_blocks_this_step: set[BlockHashWithGroupId] = set()
++        # NEAR (VLLM_NEAR_MAMBA_AWARE_EVICT, upstream #61282): hold each
++        # running request's prompt-boundary state until the request is freed.
++        # Set by the coordinator; prefix caching only.
++        self.hold_boundary_state = False
++        # Request ID -> the block holding its reusable prompt-boundary state,
++        # referenced on its behalf (see ``_retain_boundary_block``).
++        self._boundary_blocks: dict[str, KVCacheBlock] = {}
+         if self.prefix_caching:
+             # Mapping from request ID to the index of the block
+             # allocated in the previous step
+@@ -2046,6 +2053,23 @@ class MambaManager(SingleTypeKVCacheManager):
+             self._req_hit[request_id] = get_block_hash(
+                 new_computed_blocks[-1].block_hash
+             )
++        if not self.hold_boundary_state or not new_computed_blocks:
++            return
++        # NEAR (#61282): a resumed or sibling request takes over a cached
++        # state it never registers itself (a sub-block hit is even CoW-copied
++        # out of the table). Hold the hit state like an own registration;
++        # registering the request's own boundary later replaces the hold.
++        # External computed tokens can skip the whole local hit, in which case
++        # the hit block was neither adopted nor touched.
++        hit_block = new_computed_blocks[-1]
++        req_blocks = self.req_to_blocks[request_id]
++        if (
++            req_blocks
++            and req_blocks[-1] is hit_block
++            and not hit_block.is_null
++            and hit_block.block_hash is not None
++        ):
++            self._retain_boundary_block(request_id, hit_block)
+ 
+     @classmethod
+     def find_longest_cache_hit(
+@@ -2491,6 +2515,12 @@ class MambaManager(SingleTypeKVCacheManager):
+                         self.block_pool.move_block_hashes(source_block, cow_block)
+                         self._pending_cow_copies.append((source_block, cow_block))
+                         source_block.ref_cnt += 1
++                        if self._boundary_blocks.get(request_id) is source_block:
++                            # NEAR (#61282): the boundary state moves to
++                            # cow_block with its hash; move the hold as well.
++                            source_block.ref_cnt -= 1
++                            cow_block.ref_cnt += 1
++                            self._boundary_blocks[request_id] = cow_block
+                         producer_tail = self._producer_partial_tail_reqs.pop(
+                             request_id, None
+                         )
+@@ -2570,6 +2600,19 @@ class MambaManager(SingleTypeKVCacheManager):
+                 for entry in self._pending_boundary_state_offloads
+                 if entry[0] != request_id
+             ]
++            boundary_block = self._boundary_blocks.pop(request_id, None)
++            if boundary_block is not None:
++                blocks = super().pop_blocks_for_free(request_id)
++                if any(block is boundary_block for block in blocks):
++                    # NEAR (#61282): still in the table, whose own entry frees
++                    # it; drop the hold, it cannot be the last reference.
++                    boundary_block.ref_cnt -= 1
++                    return blocks
++                # Retired from the table, so the hold is the request's only
++                # reference. Callers free in reverse order: list it first so
++                # the single reusable state is the last of the request's
++                # blocks to reach the free queue.
++                return [boundary_block, *blocks]
+         return super().pop_blocks_for_free(request_id)
+ 
+     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
+@@ -2638,6 +2681,12 @@ class MambaManager(SingleTypeKVCacheManager):
+                             block.block_hash_num_tokens,
+                         )
+                     )
++                    if (
++                        self.hold_boundary_state
++                        and block.block_hash_num_tokens
++                        == self._prompt_boundary(request)
++                    ):
++                        self._retain_boundary_block(request.request_id, block)
+ 
+     def _decode_resume_block_idx(
+         self, request_id: str, processed_tokens: int, num_prompt_tokens: int
+@@ -2755,6 +2804,38 @@ class MambaManager(SingleTypeKVCacheManager):
+     def new_step_starts(self) -> None:
+         self.cached_blocks_this_step.clear()
+ 
++    def _prompt_boundary(self, request: Request) -> int:
++        """The prompt position a later turn can resume this request from: the
++        boundary ``reachable_block_mask`` retains and a prefill checkpoint is
++        keyed at."""
++        return get_reusable_prefix_length(
++            request.num_prompt_tokens,
++            num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
++            alignment_tokens=self.cache_hit_alignment_tokens,
++        )
++
++    def _retain_boundary_block(self, request_id: str, block: KVCacheBlock) -> None:
++        """NEAR (upstream #61282): hold the request's prompt-boundary state
++        until the request is freed.
++
++        Prefix-caching Mamba frees every state below the running one as decode
++        advances and releases a CoW copy once the copy has run, so the one block
++        a later turn can resume from reaches the free queue a step into decode,
++        while the request's attention blocks stay referenced until it finishes.
++        Under allocation pressure the state is recycled first and the next
++        turn's hybrid hit, the minimum over groups, collapses to zero. Take a
++        reference on the request's behalf; ``pop_blocks_for_free`` releases it
++        after the request's other blocks.
++        """
++        assert not block.is_null and block.ref_cnt > 0
++        held = self._boundary_blocks.get(request_id)
++        if held is block:
++            return
++        if held is not None:
++            self.block_pool.free_blocks([held])
++        block.ref_cnt += 1
++        self._boundary_blocks[request_id] = block
++
+     def _cache_stable_prefix_checkpoint(
+         self, request: Request, chunk_range: tuple[int, int]
+     ) -> BlockHashWithGroupId | None:
+@@ -2866,6 +2947,12 @@ class MambaManager(SingleTypeKVCacheManager):
+             )
+             if partial_hash is not None:
+                 self._record_tip(request.request_id, checkpoint_block)
++            if (
++                self.hold_boundary_state
++                and partial_hash is not None
++                and is_prompt_checkpoint
++            ):
++                self._retain_boundary_block(request.request_id, checkpoint_block)
+             return partial_hash
+         if num_tokens <= 0 or num_tokens % hash_block_size != 0:
+             return None
+@@ -2907,6 +2994,12 @@ class MambaManager(SingleTypeKVCacheManager):
+         )
+         if partial_hash is not None:
+             self._record_tip(request.request_id, source_block)
++        if (
++            self.hold_boundary_state
++            and partial_hash is not None
++            and num_tokens == self._prompt_boundary(request)
++        ):
++            self._retain_boundary_block(request.request_id, source_block)
+         if partial_hash is not None and num_tokens % self.block_size:
+             self._partial_hit_reqs[request.request_id] = (block_idx, source_block)
+             self.num_cached_block[request.request_id] = block_idx
+@@ -2964,6 +3057,10 @@ class MambaManager(SingleTypeKVCacheManager):
+                 block,
+                 checkpoint_position,
+             )
++            if self.hold_boundary_state:
++                # NEAR (#61282): checkpoint_position is the prompt boundary
++                # (checked above); the next CoW moves this hold to the copy.
++                self._retain_boundary_block(request.request_id, block)
+         return partial_hash
+ 
+     def _record_mid_block_states(
