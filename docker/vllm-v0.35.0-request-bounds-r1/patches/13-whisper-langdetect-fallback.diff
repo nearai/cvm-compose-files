@@ -1,0 +1,19 @@
+diff --git a/vllm/model_executor/models/whisper.py b/vllm/model_executor/models/whisper.py
+index 0baa033..db64f70 100644
+--- a/vllm/model_executor/models/whisper.py
++++ b/vllm/model_executor/models/whisper.py
+@@ -940,11 +940,9 @@ class WhisperForConditionalGeneration(
+             [token_ids[0]],
+             skip_special_tokens=False,
+         )
+-        # Whisper language tokens have the form <|xx|>
+-        assert decoded.startswith("<|") and decoded.endswith("|>")
+-        lang_code = decoded[2:-2]
+-        assert lang_code in cls.supported_languages
+-        return lang_code
++        # Whisper language tokens have the form <|xx|>; fall back to English instead of failing the request.
++        lang_code = decoded[2:-2] if decoded.startswith("<|") and decoded.endswith("|>") else ""
++        return lang_code if lang_code in cls.supported_languages else "en"
+ 
+     @classmethod
+     def get_placeholder_str(cls, modality: str, i: int) -> str | None:

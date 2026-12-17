@@ -1,0 +1,234 @@
+diff --git a/vllm/entrypoints/anthropic/protocol.py b/vllm/entrypoints/anthropic/protocol.py
+index d0797fa..a0a9d1c 100644
+--- a/vllm/entrypoints/anthropic/protocol.py
++++ b/vllm/entrypoints/anthropic/protocol.py
+@@ -14,6 +14,8 @@ from vllm.entrypoints.generate.base.protocol import (
+     resolve_return_mm_kwargs_alias,
+ )
+ 
++_INT64_MAX = 2**63 - 1
++
+ 
+ class AnthropicError(BaseModel):
+     """Error structure for Anthropic API."""
+@@ -283,7 +285,7 @@ class AnthropicMessagesRequest(BaseModel):
+     temperature: float | None = None
+     tool_choice: AnthropicToolChoice | None = None
+     tools: list[AnthropicTool] | None = None
+-    top_k: int | None = None
++    top_k: int | None = Field(None, ge=-1, le=_INT64_MAX)
+     top_p: float | None = None
+ 
+     # vLLM-specific fields that are not in Anthropic spec
+diff --git a/vllm/entrypoints/openai/chat_completion/protocol.py b/vllm/entrypoints/openai/chat_completion/protocol.py
+index fcd0201..35f2154 100644
+--- a/vllm/entrypoints/openai/chat_completion/protocol.py
++++ b/vllm/entrypoints/openai/chat_completion/protocol.py
+@@ -311,7 +311,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
+ 
+     # --8<-- [start:chat-completion-sampling-params]
+     use_beam_search: bool = False
+-    top_k: int | None = None
++    top_k: int | None = Field(None, ge=-1, le=_INT64_MAX)
+     min_p: float | None = None
+     repetition_penalty: float | None = None
+     watermarking: bool | None = None
+@@ -578,7 +578,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
+         "can detect such behavior and terminate early, saving time and tokens.",
+     )
+ 
+-    stream_interval: Annotated[int, Field(ge=1)] | None = Field(
++    stream_interval: Annotated[int, Field(ge=1, le=_INT64_MAX)] | None = Field(
+         default=None,
+         description=(
+             "Number of tokens to batch into each streamed chunk. Raises the "
+@@ -1217,7 +1217,7 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
+     # vLLM extensions
+     best_of: int | None = None
+     use_beam_search: bool = False
+-    top_k: int | None = None
++    top_k: int | None = Field(None, ge=-1, le=_INT64_MAX)
+     min_p: float | None = None
+     repetition_penalty: float | None = None
+     watermarking: bool | None = None
+diff --git a/vllm/entrypoints/openai/completion/protocol.py b/vllm/entrypoints/openai/completion/protocol.py
+index bd39c77..016697b 100644
+--- a/vllm/entrypoints/openai/completion/protocol.py
++++ b/vllm/entrypoints/openai/completion/protocol.py
+@@ -79,7 +79,7 @@ class CompletionRequest(OpenAIBaseModel):
+ 
+     # --8<-- [start:completion-sampling-params]
+     use_beam_search: bool = False
+-    top_k: int | None = None
++    top_k: int | None = Field(None, ge=-1, le=_INT64_MAX)
+     min_p: float | None = None
+     repetition_penalty: float | None = None
+     watermarking: bool | None = None
+@@ -291,7 +291,7 @@ class CompletionRequest(OpenAIBaseModel):
+         ),
+     )
+ 
+-    stream_interval: Annotated[int, Field(ge=1)] | None = Field(
++    stream_interval: Annotated[int, Field(ge=1, le=_INT64_MAX)] | None = Field(
+         default=None,
+         description=(
+             "Number of tokens to batch into each streamed chunk. Raises the "
+diff --git a/vllm/entrypoints/openai/responses/protocol.py b/vllm/entrypoints/openai/responses/protocol.py
+index a6b2dac..e4f96fe 100644
+--- a/vllm/entrypoints/openai/responses/protocol.py
++++ b/vllm/entrypoints/openai/responses/protocol.py
+@@ -549,7 +549,7 @@ class ResponsesRequest(OpenAIBaseModel):
+     tools: list[Tool] = Field(default_factory=list)
+     top_logprobs: TopLogprobsParam = 0
+     top_p: float | None = None
+-    top_k: int | None = None
++    top_k: int | None = Field(None, ge=-1, le=_INT64_MAX)
+     min_p: float | None = None
+     truncation: Literal["auto", "disabled"] | None = "disabled"
+     user: str | None = None
+diff --git a/vllm/entrypoints/speech_to_text/transcription/protocol.py b/vllm/entrypoints/speech_to_text/transcription/protocol.py
+index fe1f2a4..2b10150 100644
+--- a/vllm/entrypoints/speech_to_text/transcription/protocol.py
++++ b/vllm/entrypoints/speech_to_text/transcription/protocol.py
+@@ -159,7 +159,7 @@ class TranscriptionRequest(OpenAIBaseModel):
+     smallest possible set whose cumulative probability exceeds `p`.
+     """
+ 
+-    top_k: int | None = None
++    top_k: int | None = Field(None, ge=-1, le=_LONG_INFO.max)
+     """Limits sampling to the `k` most probable tokens at each step."""
+ 
+     min_p: float | None = None
+diff --git a/vllm/entrypoints/speech_to_text/translation/protocol.py b/vllm/entrypoints/speech_to_text/translation/protocol.py
+index 44643dc..05a0a7a 100644
+--- a/vllm/entrypoints/speech_to_text/translation/protocol.py
++++ b/vllm/entrypoints/speech_to_text/translation/protocol.py
+@@ -110,7 +110,7 @@ class TranslationRequest(OpenAIBaseModel):
+     smallest possible set whose cumulative probability exceeds `p`.
+     """
+ 
+-    top_k: int | None = None
++    top_k: int | None = Field(None, ge=-1, le=_LONG_INFO.max)
+     """Limits sampling to the `k` most probable tokens at each step."""
+ 
+     min_p: float | None = None
+diff --git a/vllm/sampling_params.py b/vllm/sampling_params.py
+index fae2131..19ab878 100644
+--- a/vllm/sampling_params.py
++++ b/vllm/sampling_params.py
+@@ -721,6 +721,12 @@ class SamplingParams(
+             raise VLLMValidationError(
+                 f"top_k must be an integer, got {type(self.top_k).__name__}"
+             )
++        if self.top_k > 2**64 - 1:
++            raise VLLMValidationError(
++                f"top_k must be at most {2**64 - 1}, got {self.top_k}.",
++                parameter="top_k",
++                value=self.top_k,
++            )
+         if not 0.0 <= self.min_p <= 1.0:
+             raise VLLMValidationError(f"min_p must be in [0, 1], got {self.min_p}.")
+         if self.max_tokens is not None and self.max_tokens < 1:
+@@ -738,12 +744,20 @@ class SamplingParams(
+                 f"min_tokens must be less than or equal to "
+                 f"max_tokens={self.max_tokens}, got {self.min_tokens}."
+             )
+-        if self.stream_interval is not None and self.stream_interval < 1:
+-            raise VLLMValidationError(
+-                f"stream_interval must be at least 1, got {self.stream_interval}.",
+-                parameter="stream_interval",
+-                value=self.stream_interval,
+-            )
++        if self.stream_interval is not None:
++            if self.stream_interval < 1:
++                raise VLLMValidationError(
++                    f"stream_interval must be at least 1, got {self.stream_interval}.",
++                    parameter="stream_interval",
++                    value=self.stream_interval,
++                )
++            if self.stream_interval > 2**64 - 1:
++                raise VLLMValidationError(
++                    f"stream_interval must be at most {2**64 - 1}, "
++                    f"got {self.stream_interval}.",
++                    parameter="stream_interval",
++                    value=self.stream_interval,
++                )
+         if self.logprobs is not None and self.logprobs != -1 and self.logprobs < 0:
+             raise VLLMValidationError(
+                 f"logprobs must be non-negative or -1, got {self.logprobs}.",
+diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
+index f6c2bbd..1628ace 100644
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -607,8 +607,12 @@ class AsyncLLM(EngineClient):
+         # Register locally before the first await so concurrent tasks see this request.
+         self.output_processor.add_request(request, prompt, parent_req, index, queue)
+ 
+-        # Add the EngineCoreRequest to EngineCore (separate process).
+-        await self.engine_core.add_request_async(request)
++        try:
++            # Add the EngineCoreRequest to EngineCore (separate process).
++            await self.engine_core.add_request_async(request)
++        except BaseException:
++            await self.abort(request.request_id, internal=True)
++            raise
+ 
+         if self.log_requests:
+             logger.info("Added request %s.", request.request_id)
+diff --git a/vllm/v1/engine/llm_engine.py b/vllm/v1/engine/llm_engine.py
+index cef5132..cec9f2a 100644
+--- a/vllm/v1/engine/llm_engine.py
++++ b/vllm/v1/engine/llm_engine.py
+@@ -310,28 +310,30 @@ class LLMEngine:
+ 
+         n = params.n if isinstance(params, SamplingParams) else 1
+ 
+-        if n == 1:
+-            # Make a new RequestState and queue.
+-            self.output_processor.add_request(request, prompt_text, None, 0)
+-            # Add the request to EngineCore.
+-            self.engine_core.add_request(request)
+-            return req_id
+-
+-        # Fan out child requests (for n>1).
+-        parent_req = ParentRequest(request)
+-        for idx in range(n):
+-            request_id, child_params = parent_req.get_child_info(idx)
+-            child_request = request if idx == n - 1 else copy(request)
+-            child_request.request_id = request_id
+-            child_request.sampling_params = child_params
+-
+-            # Make a new RequestState and queue.
+-            self.output_processor.add_request(
+-                child_request, prompt_text, parent_req, idx
+-            )
+-            # Add the request to EngineCore.
+-            self.engine_core.add_request(child_request)
+-
++        try:
++            if n == 1:
++                # Make a new RequestState and queue.
++                self.output_processor.add_request(request, prompt_text, None, 0)
++                # Add the request to EngineCore.
++                self.engine_core.add_request(request)
++            else:
++                # Fan out child requests (for n>1).
++                parent_req = ParentRequest(request)
++                for idx in range(n):
++                    request_id, child_params = parent_req.get_child_info(idx)
++                    child_request = request if idx == n - 1 else copy(request)
++                    child_request.request_id = request_id
++                    child_request.sampling_params = child_params
++
++                    # Make a new RequestState and queue.
++                    self.output_processor.add_request(
++                        child_request, prompt_text, parent_req, idx
++                    )
++                    # Add the request to EngineCore.
++                    self.engine_core.add_request(child_request)
++        except BaseException:
++            self.abort_request([req_id], internal=True)
++            raise
+         return req_id
+ 
+     def step(self) -> list[RequestOutput | PoolingRequestOutput]:
