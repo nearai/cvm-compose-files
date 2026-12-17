@@ -644,3 +644,61 @@ def test_transcription_route_rejects_before_reading_upload():
             )
         assert resp.status_code == 400
         serving.create_transcription.assert_not_awaited()
+
+
+def test_transcription_route_asgi_rejects_before_receive():
+    import asyncio
+
+    from sglang.srt.entrypoints import http_server
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/audio/transcriptions",
+        "raw_path": b"/v1/audio/transcriptions",
+        "query_string": b"",
+        "headers": [
+            (b"content-type", b"multipart/form-data; boundary=----boundary"),
+            (b"content-length", b"999999"),
+        ],
+    }
+    had_attr = hasattr(http_server.app.state, "openai_serving_transcription")
+    prev = getattr(http_server.app.state, "openai_serving_transcription", None)
+    try:
+        for supports, mm_limits, expected in (
+            (False, None, "does not support audio transcription"),
+            (True, {"audio": 0}, "exceeds limit 0"),
+        ):
+            serving = mock.Mock(_supports_transcription=supports)
+            serving.create_transcription = mock.AsyncMock()
+            http_server.app.state.openai_serving_transcription = serving
+            mm_cfg = SimpleNamespace(
+                audio_transcription_max_file_size_mb=25,
+                limit_mm_data_per_request=mm_limits,
+            )
+            messages = []
+
+            async def receive():
+                raise AssertionError("ASGI receive called before transcription gate")
+
+            async def send(message):
+                messages.append(message)
+
+            with mock.patch("sglang.srt.entrypoints.http_server.get_mm", return_value=mm_cfg):
+                asyncio.run(http_server.app(scope, receive, send))
+
+            start = next(m for m in messages if m["type"] == "http.response.start")
+            body = b"".join(
+                m.get("body", b"") for m in messages if m["type"] == "http.response.body"
+            )
+            assert start["status"] == 400
+            assert expected in body.decode()
+            serving.create_transcription.assert_not_awaited()
+    finally:
+        if had_attr:
+            http_server.app.state.openai_serving_transcription = prev
+        elif hasattr(http_server.app.state, "openai_serving_transcription"):
+            delattr(http_server.app.state, "openai_serving_transcription")

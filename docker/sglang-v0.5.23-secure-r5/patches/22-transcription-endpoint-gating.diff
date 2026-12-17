@@ -1,14 +1,14 @@
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
-index 3672505..00b56ad 100644
+index 3672505..6f345d9 100644
 --- a/python/sglang/srt/entrypoints/http_server.py
 +++ b/python/sglang/srt/entrypoints/http_server.py
-@@ -2012,7 +2012,31 @@ async def openai_v1_audio_transcriptions(
-             status_code=400,
-         )
+@@ -481,11 +481,43 @@ class ORJSONRequest(Request):
+         return self._json
  
--    max_upload_bytes = get_mm().audio_transcription_max_file_size_mb * 1024 * 1024
-+    serving = raw_request.app.state.openai_serving_transcription
-+    mm_cfg = get_mm()
+ 
++def _reject_disabled_transcription(raw_request: Request) -> Optional[ORJSONResponse]:
++    """Return a 400 response before multipart parsing when transcription is disabled."""
++    serving = getattr(raw_request.app.state, "openai_serving_transcription", None)
 +    if getattr(serving, "_supports_transcription", True) is False:
 +        return ORJSONResponse(
 +            content={
@@ -18,7 +18,7 @@ index 3672505..00b56ad 100644
 +            },
 +            status_code=400,
 +        )
-+    mm_limits = getattr(mm_cfg, "limit_mm_data_per_request", None)
++    mm_limits = getattr(get_mm(), "limit_mm_data_per_request", None)
 +    if isinstance(mm_limits, dict):
 +        audio_limit = mm_limits.get("audio")
 +        if audio_limit is not None and audio_limit <= 0:
@@ -30,11 +30,33 @@ index 3672505..00b56ad 100644
 +                },
 +                status_code=400,
 +            )
++    return None
 +
-+    max_upload_bytes = mm_cfg.audio_transcription_max_file_size_mb * 1024 * 1024
++
+ class ORJSONRoute(APIRoute):
+     def get_route_handler(self):
+         original_handler = super().get_route_handler()
++        gate_transcription = self.path == "/v1/audio/transcriptions"
+ 
+         async def custom_handler(request: Request):
++            if gate_transcription:
++                rejected = _reject_disabled_transcription(request)
++                if rejected is not None:
++                    return rejected
+             return await original_handler(ORJSONRequest(request.scope, request.receive))
+ 
+         return custom_handler
+@@ -2012,6 +2044,10 @@ async def openai_v1_audio_transcriptions(
+             status_code=400,
+         )
+ 
++    rejected = _reject_disabled_transcription(raw_request)
++    if rejected is not None:
++        return rejected
++
+     max_upload_bytes = get_mm().audio_transcription_max_file_size_mb * 1024 * 1024
      if max_upload_bytes > 0:
          # The declared size is checked before any buffering; the chunked read enforces
-         # the cap when the declared size is missing or wrong.
 diff --git a/python/sglang/srt/entrypoints/openai/serving_transcription.py b/python/sglang/srt/entrypoints/openai/serving_transcription.py
 index 7d07c07..cd71cac 100644
 --- a/python/sglang/srt/entrypoints/openai/serving_transcription.py
