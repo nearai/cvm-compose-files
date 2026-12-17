@@ -1,0 +1,127 @@
+--- a/vllm/models/kimi_k3/nvidia/kda.py
++++ b/vllm/models/kimi_k3/nvidia/kda.py
+@@ -948,10 +948,10 @@
+             and projection_events is not None
+             and projection_aux_stream is not None
+             and torch.cuda.is_current_stream_capturing()
+-            and self.in_proj_qkvgfab.weight.dtype == torch.bfloat16  # MOON_W34_KDA_OVERLAP_BF16_GUARD
+             # KIMI_LORA_KDA_OVERLAP_v1
+             and not isinstance(self.in_proj_qkvgfab, BaseLayerWithLoRA)
+             and not isinstance(self.f_b_proj, BaseLayerWithLoRA)
++            and getattr(getattr(self.in_proj_qkvgfab, "weight", None), "dtype", None) == torch.bfloat16  # MOON_W34_KDA_OVERLAP_BF16_GUARD
+         ):
+             from vllm.models.kimi_k3.nvidia.low_latency_gemm import (
+                 run_kda_projection_overlap,
+--- a/vllm/models/kimi_k3/nvidia/model.py
++++ b/vllm/models/kimi_k3/nvidia/model.py
+@@ -733,7 +733,8 @@
+                 self._down_proj_events[1],
+                 self._down_proj_stream
+                 if num_tokens <= _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD
+-                and down_proj.weight.dtype == torch.bfloat16  # MOON_W37C_DOWN_PROJ_BF16_STREAM_GUARD
++                and not isinstance(down_proj, BaseLayerWithLoRA)
++                and getattr(getattr(down_proj, "weight", None), "dtype", None) == torch.bfloat16  # MOON_W37C_DOWN_PROJ_BF16_STREAM_GUARD
+                 else None,
+             )
+         )
+@@ -1006,6 +1007,53 @@
+             final_hidden_states = self.routed_output_transform(
+                 final_hidden_states, residual=shared_output
+             )
++        elif getattr(self.experts, "_is_dep8_nf3_experts", False):
++            # KIMI_DEP8_NF3_LORA_COMPAT_v1: unpruned DEP8 NVFP4 path when _w34f dual-MoE fusion
++            # is disabled (e.g. --enable-lora), keeping EpRouted PDL decode + LoRA-wrapped
++            # shared_experts.down_proj and routed_expert_up_proj.
++            _ep_routed = getattr(self, "_ep_routed", None)
++            _use_ep_dec = _ep_routed is not None and _w37f_can_use_ep_routed(_ep_routed, num_tokens)
++            shared_output = (
++                self.shared_experts(hidden_states)
++                if self.shared_experts is not None
++                else None
++            )
++            if _use_ep_dec and self.routed_expert_norm is not None:
++                if topk_ids is None:
++                    _topk_k = getattr(self.experts, "top_k", 16)
++                    _tw, _ti = fused_grouped_topk(
++                        hidden_states=routed_hidden_states,
++                        gating_output=router_output,
++                        topk=_topk_k,
++                        renormalize=self.moe_renormalize,
++                        e_score_correction_bias=self.gate.e_score_correction_bias.data,
++                        num_expert_group=self.num_expert_group,
++                        topk_group=self.topk_group,
++                        scoring_func=self.moe_router_activation_func,
++                        routed_scaling_factor=self.routed_scaling_factor,
++                    )
++                else:
++                    _tw, _ti = router_output, topk_ids
++                _ti = _ti if _ti.dtype == torch.int32 else _ti.to(torch.int32)
++                _tw = _tw if _tw.dtype == torch.float32 else _tw.to(torch.float32)
++                _normed_buf = torch.empty_like(routed_hidden_states)
++                _routed_normed = self.experts.forward_ep_routed(
++                    _ep_routed, routed_hidden_states, _ti, _tw,
++                    self.routed_expert_norm.weight, _normed_buf,
++                )
++                _up_out, _ = self.routed_expert_up_proj(_routed_normed)
++                final_hidden_states = (
++                    _up_out.add_(shared_output) if shared_output is not None else _up_out
++                )
++            else:
++                final_hidden_states = self.experts(
++                    hidden_states=routed_hidden_states,
++                    router_logits=router_output,
++                    topk_ids=topk_ids,
++                )
++                final_hidden_states = self.routed_output_transform(
++                    final_hidden_states, residual=shared_output
++                )
+         else:
+             # Routed experts consume the down-projected latent; shared experts
+             # (inside MoERunner) get the original hidden states via
+--- a/vllm/models/kimi_k3/nvidia/model_state.py
++++ b/vllm/models/kimi_k3/nvidia/model_state.py
+@@ -19,6 +19,10 @@
+         if model.specialized_decode_config is not None:
+             model.build_specialized_decode()
+             model.specialized_decode.bind_model_state(self)
++        elif __import__("os").environ.get("VLLM_KIMI_K3_W37_EP_ROUTED", "0") == "1":
++            # KIMI_DEP8_LORA_EPROUTED_INIT_v1: keep SM100 PDL EpRouted decode active when --enable-lora disables specialized_decode
++            from .model import _w37f_init_ep_routed
++            _w37f_init_ep_routed(getattr(model, "model", model))
+ 
+     def initialize_kv_cache(self, kv_cache_config, block_tables):
+         super().initialize_kv_cache(kv_cache_config, block_tables)
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
+@@ -2126,6 +2126,16 @@
+     per MegaMoE layer: -440 launches/step, 124/148 (84%) SM util at M=64, zero extra VRAM."""
+     if __import__("os").environ.get("VLLM_KIMI_K3_W34_FUSE_MOE_DUAL", "0") != "1":
+         return 0, 0, ""
++    # KIMI_DEP8_LORA_W34F_GUARD_v1: keep shared_experts.down_proj & routed_expert_up_proj as standard
++    # w34 FP8/W4A8 LinearBase modules when --enable-lora is active so BaseLayerWithLoRA wraps them cleanly.
++    try:
++        from vllm.config import get_current_vllm_config as _gcvc
++        if getattr(_gcvc(), "lora_config", None) is not None:
++            if rank == 0:
++                print("[wave34f] lora_config active: keeping un-fused w34 LinearBase MoE projections for Multi-LoRA", flush=True)
++            return 0, 0, ""
++    except Exception:
++        pass
+     from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+         deepgemm_post_process_fp8_weight_block,
+     )
+@@ -2878,7 +2888,13 @@
+             flush=True,
+         )
+     # Arm compile-safe static W46C/W46D booleans ONCE before torch.compile traces forward()!
+-    _w46c_env = (__import__("os").environ.get("VLLM_KIMI_K3_W46_FUSED_KDA_ONORM", "1") == "1")
++    _w46_has_lora = False
++    try:
++        from vllm.config import get_current_vllm_config as _gcvc
++        _w46_has_lora = getattr(_gcvc(), "lora_config", None) is not None
++    except Exception:
++        _w46_has_lora = False
++    _w46c_env = (not _w46_has_lora) and (__import__("os").environ.get("VLLM_KIMI_K3_W46_FUSED_KDA_ONORM", "1") == "1")
+     _w46d_env = (__import__("os").environ.get("VLLM_KIMI_K3_W46_FUSED_ROUTED_NORM", "1") == "1")
+     _w46c_armed = 0
+     _w46c_total = 0
