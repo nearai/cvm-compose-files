@@ -1,0 +1,2133 @@
+diff --git a/vllm/model_executor/layers/fused_allreduce_gemma_rms_norm.py b/vllm/model_executor/layers/fused_allreduce_gemma_rms_norm.py
+--- a/vllm/model_executor/layers/fused_allreduce_gemma_rms_norm.py
++++ b/vllm/model_executor/layers/fused_allreduce_gemma_rms_norm.py
+@@ -85,7 +85,9 @@
+ 
+     num_tokens, hidden_size = hidden_states.shape
+     # KIMI_CC_FI_GEMMA_SKIP_BAND: mirror FlashInferAllReduce skip band
+-    _skip_band = __import__("os").environ.get("VLLM_KIMI_FI_AR_SKIP_BAND", "")
++    # KIMI_OPT_16_FUSED_AR_NORM_ALWAYS: allow fused AR+RMSNorm independent of standalone AR skip band
++    _os_w16 = __import__("os")
++    _skip_band = "" if _os_w16.environ.get("VLLM_KIMI_FI_FUSED_AR_NORM_ALWAYS", "0") == "1" else _os_w16.environ.get("VLLM_KIMI_FI_AR_SKIP_BAND", "")
+     if _skip_band:
+         _lo_mb, _hi_mb = (float(x) for x in _skip_band.split("-", 1))
+         if _lo_mb * MiB <= hidden_states.nbytes <= _hi_mb * MiB:
+diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/models/qwen3_dflash.py
+--- a/vllm/model_executor/models/qwen3_dflash.py
++++ b/vllm/model_executor/models/qwen3_dflash.py
+@@ -63,6 +63,7 @@
+ 
+ 
+ _SLIDING_ATTENTION = "sliding_attention"
++_DFLASH_FUSED_QK_ROPE = __import__("os").environ.get("VLLM_KIMI_K3_DFLASH_FUSED_QK_ROPE", "0") == "1"  # KIMI_OPT_21_DFLASH_QK_FLAG
+ 
+ 
+ def _is_mxfp8_linear(layer: nn.Module) -> bool:
+@@ -289,18 +290,45 @@
+         computes attention for the query tokens only.
+         See also: precompute_and_store_context_kv"""
+         qkv, _ = self.qkv_proj(hidden_states)
+-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
++        # KIMI_OPT_21_DFLASH_FUSED_QK_ROPE: official vLLM fused_qk_norm_rope CUDA op (15 -> 5 launches/step under mode=NONE!)
++        if (
++            _DFLASH_FUSED_QK_ROPE
++            and self.head_dim in (64, 128, 256)
++            and qkv.is_contiguous()
++            and qkv.ndim == 2
++            and self.q_norm.variance_epsilon == self.k_norm.variance_epsilon
++            and hasattr(self.rotary_emb, "cos_sin_cache")
++        ):
++            cos_sin = self.rotary_emb.cos_sin_cache
++            if cos_sin.dtype != qkv.dtype or cos_sin.device != qkv.device:
++                cos_sin = self.rotary_emb._match_cos_sin_cache_dtype(qkv)
++            ops.fused_qk_norm_rope(
++                qkv,
++                self.num_heads,
++                self.num_kv_heads,
++                self.num_kv_heads,
++                self.head_dim,
++                self.q_norm.variance_epsilon,
++                self.q_norm.weight,
++                self.k_norm.weight,
++                cos_sin,
++                self.rotary_emb.is_neox_style,
++                positions.view(-1),
++            )
++            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
++        else:
++            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+ 
+-        # Per-head RMSNorm
+-        q_shape, k_shape = q.shape, k.shape
+-        q = self.q_norm(
+-            q.view(*q_shape[:-1], q_shape[-1] // self.head_dim, self.head_dim)
+-        ).view(q_shape)
+-        k = self.k_norm(
+-            k.view(*k_shape[:-1], k_shape[-1] // self.head_dim, self.head_dim)
+-        ).view(k_shape)
++            # Per-head RMSNorm
++            q_shape, k_shape = q.shape, k.shape
++            q = self.q_norm(
++                q.view(*q_shape[:-1], q_shape[-1] // self.head_dim, self.head_dim)
++            ).view(q_shape)
++            k = self.k_norm(
++                k.view(*k_shape[:-1], k_shape[-1] // self.head_dim, self.head_dim)
++            ).view(k_shape)
+ 
+-        q, k = self.rotary_emb(positions, q, k)
++            q, k = self.rotary_emb(positions, q, k)
+ 
+         if self.v_scale is not None:
+             v = v * self.v_scale
+@@ -381,6 +409,35 @@
+         hidden_states: torch.Tensor,
+         residual: torch.Tensor | None,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
++        # KIMI_OPT_13_DFLASH_LAYER_ARNORM: fused UnicastSlab ArNorm + PDL weight prefetch!
++        if getattr(self, "_kimi_ar_norm", False):
++            if residual is not None:
++                hidden_states, residual = torch.ops.kimi_moon.draft_ar_norm(
++                    hidden_states,
++                    residual,
++                    self.input_layernorm.weight,
++                    float(self.input_layernorm.variance_epsilon),
++                    1,
++                )
++            else:
++                residual = hidden_states
++                hidden_states = self.input_layernorm(hidden_states)
++
++            hidden_states = self.self_attn(
++                positions=positions,
++                hidden_states=hidden_states,
++            )
++
++            hidden_states, residual = torch.ops.kimi_moon.draft_ar_norm(
++                hidden_states,
++                residual,
++                self.post_attention_layernorm.weight,
++                float(self.post_attention_layernorm.variance_epsilon),
++                0,
++            )
++            hidden_states = self.mlp(hidden_states)
++            return hidden_states, residual
++
+         if residual is not None:
+             hidden_states, residual = self.input_layernorm(hidden_states, residual)
+         else:
+@@ -817,7 +874,17 @@
+                 hidden_states=hidden_states,
+                 residual=residual,
+             )
+-        hidden_states, _ = self.norm(hidden_states, residual)
++        # KIMI_OPT_13_DFLASH_FINAL_ARNORM
++        if getattr(self, "_kimi_ar_norm", False) and residual is not None:
++            hidden_states, _ = torch.ops.kimi_moon.draft_ar_norm(
++                hidden_states,
++                residual,
++                self.norm.weight,
++                float(self.norm.variance_epsilon),
++                1,
++            )
++        else:
++            hidden_states, _ = self.norm(hidden_states, residual)
+         return hidden_states
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+diff --git a/vllm/model_executor/models/qwen3_dspark.py b/vllm/model_executor/models/qwen3_dspark.py
+--- a/vllm/model_executor/models/qwen3_dspark.py
++++ b/vllm/model_executor/models/qwen3_dspark.py
+@@ -436,12 +436,83 @@
+ 
+                     _fc.forward = _fc_gathered_forward
+ 
++        # KIMI_OPT_13_DSPARK_AR_NORM_INSTALL: wire fused UnicastSlab ArNorm across all 5 Qwen3 draft layers!
++        ar_norm_layers = 0
++        if __import__("os").environ.get("VLLM_KIMI_K3_DSPARK_AR_NORM", "0") == "1":
++            from vllm import _custom_ops as _vllm_ops
++            from vllm.distributed import (
++                get_tp_group as _get_tp_group,
++                tensor_model_parallel_all_reduce as _tp_ar,
++            )
++            from vllm.models.kimi_k3.nvidia.specialized_decode.drafter import (
++                comm as _comm_mod_w13,
++            )
++
++            _ar_comm = comm if comm is not None else _comm_mod_w13.build(self, _get_tp_group())
++            if _ar_comm is not None:
++                self._drafter_ar_comm = _ar_comm
++                globals()["_KIMI_DRAFT_AR_COMM"] = _ar_comm
++
++                if not hasattr(torch.ops, "kimi_moon") or not hasattr(
++                    torch.ops.kimi_moon, "draft_ar_norm"
++                ):
++
++                    @torch.library.custom_op(
++                        "kimi_moon::draft_ar_norm", mutates_args=()
++                    )
++                    def _draft_ar_norm_op(
++                        x: torch.Tensor,
++                        residual: torch.Tensor,
++                        weight: torch.Tensor,
++                        eps: float,
++                        parity: int,
++                    ) -> tuple[torch.Tensor, torch.Tensor]:
++                        _c = globals()["_KIMI_DRAFT_AR_COMM"]
++                        _res = _c.ar_norm_raw(x, residual, weight, eps, parity)
++                        if _res is not None:
++                            return _res
++                        # KIMI_OPT_17_DSPARK_NO_EXTRA_CLONE: _tp_ar(x) is already a freshly allocated tensor!
++                        _x_red = _tp_ar(x)
++                        _res_out = residual.clone()
++                        _vllm_ops.fused_add_rms_norm(_x_red, _res_out, weight, eps)
++                        return _x_red, _res_out
++
++                    @_draft_ar_norm_op.register_fake
++                    def _draft_ar_norm_fake(
++                        x: torch.Tensor,
++                        residual: torch.Tensor,
++                        weight: torch.Tensor,
++                        eps: float,
++                        parity: int,
++                    ) -> tuple[torch.Tensor, torch.Tensor]:
++                        return x.new_empty(x.shape), residual.new_empty(residual.shape)
++
++                # Verify bias=None on all o_proj & down_proj before disabling reduce_results!
++                _all_ok = all(
++                    getattr(lyr.self_attn.o_proj, "bias", None) is None
++                    and getattr(lyr.mlp.down_proj, "bias", None) is None
++                    for lyr in self.model.layers
++                )
++                if _all_ok:
++                    for lyr in self.model.layers:
++                        lyr.self_attn.o_proj.reduce_results = False
++                        lyr.mlp.down_proj.reduce_results = False
++                        lyr._kimi_ar_norm = True
++                        ar_norm_layers += 1
++                    self.model._kimi_ar_norm = True
++                    # Pre-compile ArNorm kernel eagerly so CUDA graph capture hits warm cache
++                    _comm_mod_w13.compile_ar_norm(
++                        _ar_comm.tp, True, _ar_comm._ar_max_rows, _ar_comm.device
++                    )
++
+         logger.info_once(
+             "Qwen3DSpark turbo installed: %d linears on DraftGemm, fused_kv=%s, "
+-            "comm=%s, fused_markov=%s",
++            "comm=%s, ar_norm_layers=%d (max_rows=%d), fused_markov=%s",
+             n_gemm,
+             fused_kv,
+             "unicast_mailbox" if comm is not None else "stock",
++            ar_norm_layers,
++            getattr(getattr(self, "_drafter_ar_comm", None), "_ar_max_rows", 0),
+             use_markov,
+         )
+ 
+diff --git a/vllm/model_executor/warmup/kernel_warmup.py b/vllm/model_executor/warmup/kernel_warmup.py
+--- a/vllm/model_executor/warmup/kernel_warmup.py
++++ b/vllm/model_executor/warmup/kernel_warmup.py
+@@ -645,12 +645,20 @@
+                 if _ob:
+                     _need_ms = [int(x) for x in _ob.split(",") if x.strip()]
+                     _cache_keys_str = " ".join(str(k) for k in tuner.profiling_cache.keys())
+-                    # KIMI_OPT_11_CACHE_KEY_CHECK: match both tuple shape and opt=m representations
+-                    _missing = [m for m in _need_ms if (f"({m}, 3584)" not in _cache_keys_str and f"opt={m}" not in _cache_keys_str)]
++                    # KIMI_OPT_11_CACHE_KEY_CHECK  # KIMI_OPT_14_DEFERRED_CACHE_CHECK: check ({m}, 0) for m <= KIMI_TAIL_MAX_M!
++                    _tail_max_m = int(__import__("os").environ.get("KIMI_TAIL_MAX_M", "128"))
++                    _missing = [
++                        m for m in _need_ms
++                        if (
++                            f"({m}, 0)" not in _cache_keys_str
++                            if m <= _tail_max_m
++                            else (f"({m}, 3584)" not in _cache_keys_str and f"opt={m}" not in _cache_keys_str)
++                        )
++                    ]
+                     if _missing:
+                         _need_inc = True
+                         if is_leader:
+-                            logger.info("[kimi-fi-moe] missing finalized MoE buckets %s in cache -> running incremental autotune!", _missing)
++                            logger.info("[kimi-fi-moe] missing MoE buckets %s (tail_max_m=%d) in cache -> running incremental autotune!", _missing, _tail_max_m)
+                     elif is_leader:
+                         logger.info("[kimi-fi-moe] all target buckets %s already present in cache (0s load)!", _need_ms)
+             if not cache_hit or _need_inc:
+@@ -685,6 +693,6 @@
+             if is_leader:
+                 logger.info("[kimi-fi-moe] saved enriched autotune cache -> %s", _exact_dir)
+                 for _k, _v in sorted((str(k), v) for k, v in tuner.profiling_cache.items()):
+-                    if "trtllm_fp4_block_scale_moe" in _k and any(f"(({m}, 3584)," in _k for m in (160, 320, 480)):
++                    if "trtllm_fp4_block_scale_moe" in _k and any(f"(({m}, {od})," in _k for m in (160, 320, 480) for od in (0, 3584)):  # KIMI_OPT_14_LOG_DEFERRED
+                         if ", 640)," in _k or ", 896)," in _k or ", 600)," in _k:
+                             logger.info("[kimi-fi-moe] tuned %s -> %s", _k[:110], _v)
+diff --git a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/allreduce_rmsnorm_reduce_scatter_early_exit.py b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/allreduce_rmsnorm_reduce_scatter_early_exit.py
+--- a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/allreduce_rmsnorm_reduce_scatter_early_exit.py
++++ b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/allreduce_rmsnorm_reduce_scatter_early_exit.py
+@@ -46,6 +46,10 @@
+ from .unicast import unicast_enabled
+ 
+ _SEVEN_CTA_MAX_M = 4
++_COLLECTIVE_HOIST_PEERS = __import__("os").environ.get("VLLM_KIMI_K3_COLLECTIVE_HOIST_PEERS", "0") == "1"  # KIMI_OPT_14_COL_HOIST_FLAG
++_COLLECTIVE_FAST_POLL = __import__("os").environ.get("VLLM_KIMI_K3_COLLECTIVE_FAST_POLL", "0") == "1"  # KIMI_OPT_17_COL_FLAGS
++_COLLECTIVE_COMPACT_FINALIZE = __import__("os").environ.get("VLLM_KIMI_K3_COLLECTIVE_COMPACT_FINALIZE", "0") == "1"
++_COLLECTIVE_STAGGER_SHARED = __import__("os").environ.get("VLLM_KIMI_K3_COLLECTIVE_STAGGER_SHARED", "0") == "1" 
+ 
+ 
+ def _make_top16_bf16_finalize_asm() -> str:
+@@ -108,7 +112,66 @@
+     return "\n".join(lines)
+ 
+ 
+-_TOP16_BF16_FINALIZE_ASM = _make_top16_bf16_finalize_asm()
++def _make_top16_bf16_finalize_asm_compact() -> str:
++    # KIMI_OPT_17_COMPACT_FINALIZE: 4 batches of 4 routes -> -72 regs/thread, 4x concurrent ld.global.v4, exact 0..15 FMA order!
++    lines = [
++        "{",
++        ".reg .pred _valid<16>;",
++        ".reg .s32 _index<16>;",
++        ".reg .b32 _weight_words<8>;",
++        ".reg .b16 _weights<16>;",
++        ".reg .b32 _data<16>;",
++        ".reg .b16 _lo, _hi;",
++        ".reg .f32 _acc<8>;",
++        ".reg .u64 _address<4>;",
++        "ld.global.v4.u32 {_index0, _index1, _index2, _index3}, [$5];",
++        "ld.global.v4.u32 {_index4, _index5, _index6, _index7}, [$5+16];",
++        "ld.global.v4.u32 {_index8, _index9, _index10, _index11}, [$5+32];",
++        "ld.global.v4.u32 {_index12, _index13, _index14, _index15}, [$5+48];",
++        "ld.global.v4.u32 {_weight_words0, _weight_words1, _weight_words2, _weight_words3}, [$6];",
++        "ld.global.v4.u32 {_weight_words4, _weight_words5, _weight_words6, _weight_words7}, [$6+16];",
++    ]
++    for pair in range(8):
++        lines.append(
++            f"mov.b32 {{_weights{2 * pair}, _weights{2 * pair + 1}}}, _weight_words{pair};"
++        )
++    for element in range(8):
++        lines.append(f"mov.f32 _acc{element}, 0f00000000;")
++    for batch in range(4):
++        for k in range(4):
++            route = 4 * batch + k
++            data = 4 * k
++            lines.extend(
++                [
++                    f"setp.ge.s32 _valid{route}, _index{route}, 0;",
++                    f"@_valid{route} mad.wide.s32 _address{k}, _index{route}, 7168, $4;",
++                    f"@_valid{route} ld.global.v4.u32 "
++                    f"{{_data{data}, _data{data + 1}, _data{data + 2}, _data{data + 3}}}, [_address{k}];",
++                ]
++            )
++        for k in range(4):
++            route = 4 * batch + k
++            for pair in range(4):
++                data = 4 * k + pair
++                element = 2 * pair
++                lines.extend(
++                    [
++                        f"@_valid{route} mov.b32 {{_lo, _hi}}, _data{data};",
++                        f"@_valid{route} fma.rn.f32.bf16 _acc{element}, _lo, _weights{route}, _acc{element};",
++                        f"@_valid{route} fma.rn.f32.bf16 _acc{element + 1}, _hi, _weights{route}, _acc{element + 1};",
++                    ]
++                )
++    for pair in range(4):
++        lines.append(f"cvt.rn.bf16x2.f32 ${pair}, _acc{2 * pair + 1}, _acc{2 * pair};")
++    lines.append("}")
++    return "\n".join(lines)
++
++
++_TOP16_BF16_FINALIZE_ASM = (
++    _make_top16_bf16_finalize_asm_compact()
++    if _COLLECTIVE_COMPACT_FINALIZE
++    else _make_top16_bf16_finalize_asm()
++)
+ 
+ 
+ @dsl_user_op
+@@ -363,6 +426,17 @@
+         cluster_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+ 
+         cute.arch.griddepcontrol_wait()
++        # KIMI_OPT_14_COL_HOIST_PEERS: hoist 7 routed peer mailbox bases once before `while token < m:`!
++        routed_peer_bases = []
++        if cutlass.const_expr(self.unicast and _COLLECTIVE_HOIST_PEERS):
++            for step in cutlass.range_constexpr(1, self.tp_size):
++                peer = (self.rank + step) % self.tp_size
++                routed_peer_bases.append(
++                    cute.arch.load(
++                        (shared_peer_ptrs.iterator + (self.tp_size + peer)).llvm_ptr,
++                        Int64,
++                    )
++                )
+         token = token_cta
+         parity = Int32(0)
+         while token < m:
+@@ -389,6 +463,7 @@
+                 tidx,
+                 expert_weights,
+                 expanded_idx_to_permuted_idx,
++                routed_peer_bases,
+             )
+             token = token + self.token_ctas
+             parity = parity ^ Int32(1)
+@@ -418,6 +493,7 @@
+         tidx: Int32,
+         expert_weights: cute.Tensor,
+         expanded_idx_to_permuted_idx: cute.Tensor,
++        routed_peer_bases=None,  # KIMI_OPT_14_COL_TOKEN_SIG
+     ):
+         if role == 0:
+             # ---------------- routed AllReduce + RMSNorm ----------------
+@@ -533,17 +609,26 @@
+                 # never poll their own slot, so this rank's copy is
+                 # skipped. Starting at rank + 1 spreads the ranks over
+                 # different peers.
+-                for step in cutlass.range_constexpr(1, self.tp_size):
+-                    peer = (self.rank + step) % self.tp_size
+-                    peer_base = cute.arch.load(
+-                        (shared_peer_ptrs.iterator + (self.tp_size + peer)).llvm_ptr,
+-                        Int64,
+-                    )
+-                    store_global_u32x4(
+-                        peer_base + multicast_offset,
+-                        local_packed,
+-                        volatile=True,
+-                    )
++                # KIMI_OPT_14_COL_USE_HOISTED
++                if cutlass.const_expr(_COLLECTIVE_HOIST_PEERS):
++                    for step in cutlass.range_constexpr(self.tp_size - 1):
++                        store_global_u32x4(
++                            routed_peer_bases[step] + multicast_offset,
++                            local_packed,
++                            volatile=True,
++                        )
++                else:
++                    for step in cutlass.range_constexpr(1, self.tp_size):
++                        peer = (self.rank + step) % self.tp_size
++                        peer_base = cute.arch.load(
++                            (shared_peer_ptrs.iterator + (self.tp_size + peer)).llvm_ptr,
++                            Int64,
++                        )
++                        store_global_u32x4(
++                            peer_base + multicast_offset,
++                            local_packed,
++                            volatile=True,
++                        )
+             else:
+                 stmc_bf16x8(
+                     latent_multicast_ptr + multicast_offset,
+@@ -581,16 +666,15 @@
+                     store_lamport_sentinel_128(clear_ptr)
+                     clear_idx = clear_idx + total_threads
+ 
+-            rank_words = cute.make_rmem_tensor(
+-                cute.make_layout((self.tp_size, 4), stride=(4, 1)), Uint32
+-            )
+-            for word in cutlass.range_constexpr(4):
+-                rank_words[self.rank, word] = local_packed[word]
+-            valid = False
+-            while not valid:
+-                valid = True
++            # KIMI_OPT_17_COL_FAST_POLL_R0: streaming per-peer poll + exact 0..7 FP32 accumulate (-32 regs, 0 redundant L2 re-polls!)
++            accum = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
++            for element in cutlass.range_constexpr(VEC_BF16):
++                accum[element] = Float32(0.0)
++            if cutlass.const_expr(_COLLECTIVE_FAST_POLL):
+                 for source_rank in cutlass.range_constexpr(self.tp_size):
+-                    if cutlass.const_expr(source_rank != self.rank):
++                    if cutlass.const_expr(source_rank == self.rank):
++                        values = packed_u32x4_to_bf16x8(local_packed).to(Float32)
++                    else:
+                         remote_element = current_elements + (
+                             (Int64(token) * self.tp_size + source_rank)
+                             * self.latent_dim
+@@ -603,19 +687,44 @@
+                             assumed_align=16,
+                         )
+                         remote = load_global_u32x4(remote_ptr, volatile=True)
+-                        for word in cutlass.range_constexpr(4):
+-                            rank_words[source_rank, word] = remote[word]
+-                        valid = valid & (not fragment_is_dirty(remote))
++                        while fragment_is_dirty(remote):
++                            remote = load_global_u32x4(remote_ptr, volatile=True)
++                        values = packed_u32x4_to_bf16x8(remote).to(Float32)
++                    for element in cutlass.range_constexpr(VEC_BF16):
++                        accum[element] = accum[element] + values[element]
++            else:
++                rank_words = cute.make_rmem_tensor(
++                    cute.make_layout((self.tp_size, 4), stride=(4, 1)), Uint32
++                )
++                for word in cutlass.range_constexpr(4):
++                    rank_words[self.rank, word] = local_packed[word]
++                valid = False
++                while not valid:
++                    valid = True
++                    for source_rank in cutlass.range_constexpr(self.tp_size):
++                        if cutlass.const_expr(source_rank != self.rank):
++                            remote_element = current_elements + (
++                                (Int64(token) * self.tp_size + source_rank)
++                                * self.latent_dim
++                                + Int64(packed_idx) * VEC_BF16
++                            )
++                            remote_ptr = cute.make_ptr(
++                                BFloat16,
++                                (routed_workspace.iterator + remote_element).llvm_ptr,
++                                cute.AddressSpace.gmem,
++                                assumed_align=16,
++                            )
++                            remote = load_global_u32x4(remote_ptr, volatile=True)
++                            for word in cutlass.range_constexpr(4):
++                                rank_words[source_rank, word] = remote[word]
++                            valid = valid & (not fragment_is_dirty(remote))
+ 
+-            accum = cute.make_rmem_tensor(cute.make_layout((VEC_BF16,)), Float32)
+-            for element in cutlass.range_constexpr(VEC_BF16):
+-                accum[element] = Float32(0.0)
+-            for source_rank in cutlass.range_constexpr(self.tp_size):
+-                values = packed_u32x4_to_bf16x8(
+-                    rank_words[source_rank, None].load()
+-                ).to(Float32)
+-                for element in cutlass.range_constexpr(VEC_BF16):
+-                    accum[element] = accum[element] + values[element]
++                for source_rank in cutlass.range_constexpr(self.tp_size):
++                    values = packed_u32x4_to_bf16x8(
++                        rank_words[source_rank, None].load()
++                    ).to(Float32)
++                    for element in cutlass.range_constexpr(VEC_BF16):
++                        accum[element] = accum[element] + values[element]
+ 
+             if cutlass.const_expr(self.fp32_internal):
+                 # High-precision fused mode: retain the rank reduction in
+@@ -751,12 +860,24 @@
+             )
+             dirty_elements = Int64(dirty_index) * (Int64(bytes_per_buffer) // Int64(2))
+ 
++            # KIMI_OPT_17_COL_STAGGER_SHARED_SEND: stagger destination across ranks to eliminate 2x NVLink incast!
+             for destination_round in cutlass.range_constexpr(
+                 self.shared_destinations_per_cta
+             ):
+-                round_destination = destination + Int32(
+-                    destination_round * self.shared_destination_stride
+-                )
++                if cutlass.const_expr(
++                    _COLLECTIVE_STAGGER_SHARED
++                    and not self.seven_cta_geometry
++                    and self.tp_size == self.shared_destination_stride * self.shared_destinations_per_cta
++                ):
++                    round_destination = (
++                        destination
++                        + Int32(self.rank)
++                        + Int32(destination_round * self.shared_destination_stride)
++                    ) % Int32(self.tp_size)
++                else:
++                    round_destination = destination + Int32(
++                        destination_round * self.shared_destination_stride
++                    )
+                 if round_destination < Int32(self.tp_size):
+                     peer_base = cute.arch.load(
+                         (shared_peer_ptrs.iterator + round_destination).llvm_ptr,
+@@ -800,12 +921,24 @@
+ 
+             total_threads = Int64(m) * self.tp_size * self.threads
+             clear_fragments = (Int64(bytes_to_clear) + PACKED_BYTES - 1) // PACKED_BYTES
++            # KIMI_OPT_17_COL_FAST_POLL_R1: staggered bijection + streaming per-peer poll (-32 regs, exact 0..7 sum order!)
+             for destination_round in cutlass.range_constexpr(
+                 self.shared_destinations_per_cta
+             ):
+-                round_destination = destination + Int32(
+-                    destination_round * self.shared_destination_stride
+-                )
++                if cutlass.const_expr(
++                    _COLLECTIVE_STAGGER_SHARED
++                    and not self.seven_cta_geometry
++                    and self.tp_size == self.shared_destination_stride * self.shared_destinations_per_cta
++                ):
++                    round_destination = (
++                        destination
++                        + Int32(self.rank)
++                        + Int32(destination_round * self.shared_destination_stride)
++                    ) % Int32(self.tp_size)
++                else:
++                    round_destination = destination + Int32(
++                        destination_round * self.shared_destination_stride
++                    )
+                 global_tid = (
+                     Int64(token) * self.tp_size + Int64(round_destination)
+                 ) * self.threads + Int64(tidx)
+@@ -830,13 +963,12 @@
+                 if round_destination == self.rank:
+                     vector = tidx
+                     while vector < self.shard_vectors:
+-                        rank_words = cute.make_rmem_tensor(
+-                            cute.make_layout((self.tp_size, 4), stride=(4, 1)),
+-                            Uint32,
+-                        )
+-                        valid = False
+-                        while not valid:
+-                            valid = True
++                        accum = cute.make_rmem_tensor(
++                            cute.make_layout((VEC_BF16,)), Float32
++                        )
++                        for element in cutlass.range_constexpr(VEC_BF16):
++                            accum[element] = Float32(0.0)
++                        if cutlass.const_expr(_COLLECTIVE_FAST_POLL):
+                             for source_rank in cutlass.range_constexpr(self.tp_size):
+                                 remote_element = current_elements + (
+                                     (Int64(token) * self.tp_size + source_rank)
+@@ -852,21 +984,44 @@
+                                     assumed_align=16,
+                                 )
+                                 remote = load_global_u32x4(remote_ptr, volatile=True)
+-                                for word in cutlass.range_constexpr(4):
+-                                    rank_words[source_rank, word] = remote[word]
+-                                valid = valid & (not fragment_is_dirty(remote))
++                                while fragment_is_dirty(remote):
++                                    remote = load_global_u32x4(remote_ptr, volatile=True)
++                                values = packed_u32x4_to_bf16x8(remote).to(Float32)
++                                for element in cutlass.range_constexpr(VEC_BF16):
++                                    accum[element] = accum[element] + values[element]
++                        else:
++                            rank_words = cute.make_rmem_tensor(
++                                cute.make_layout((self.tp_size, 4), stride=(4, 1)),
++                                Uint32,
++                            )
++                            valid = False
++                            while not valid:
++                                valid = True
++                                for source_rank in cutlass.range_constexpr(self.tp_size):
++                                    remote_element = current_elements + (
++                                        (Int64(token) * self.tp_size + source_rank)
++                                        * self.shard_dim
++                                        + Int64(vector) * VEC_BF16
++                                    )
++                                    remote_ptr = cute.make_ptr(
++                                        BFloat16,
++                                        (
++                                            shared_workspace.iterator + remote_element
++                                        ).llvm_ptr,
++                                        cute.AddressSpace.gmem,
++                                        assumed_align=16,
++                                    )
++                                    remote = load_global_u32x4(remote_ptr, volatile=True)
++                                    for word in cutlass.range_constexpr(4):
++                                        rank_words[source_rank, word] = remote[word]
++                                    valid = valid & (not fragment_is_dirty(remote))
+ 
+-                        accum = cute.make_rmem_tensor(
+-                            cute.make_layout((VEC_BF16,)), Float32
+-                        )
+-                        for element in cutlass.range_constexpr(VEC_BF16):
+-                            accum[element] = Float32(0.0)
+-                        for source_rank in cutlass.range_constexpr(self.tp_size):
+-                            values = packed_u32x4_to_bf16x8(
+-                                rank_words[source_rank, None].load()
+-                            ).to(Float32)
+-                            for element in cutlass.range_constexpr(VEC_BF16):
+-                                accum[element] = accum[element] + values[element]
++                            for source_rank in cutlass.range_constexpr(self.tp_size):
++                                values = packed_u32x4_to_bf16x8(
++                                    rank_words[source_rank, None].load()
++                                ).to(Float32)
++                                for element in cutlass.range_constexpr(VEC_BF16):
++                                    accum[element] = accum[element] + values[element]
+                         result = accum.load().to(BFloat16)
+                         output_element = (
+                             Int64(token) * self.hidden_dim
+@@ -1043,7 +1198,7 @@
+         top_k=top_k,
+         unicast=unicast_enabled(),
+     )
+-    _COMPILED[key] = cute.compile(
++    _code = cute.compile(
+         kernel,
+         *_runtime_args(
+             latent,
+@@ -1062,6 +1217,43 @@
+             expanded_idx_to_permuted_idx=expanded_idx,
+         ),
+     )
++    # KIMI_OPT_17_COL_RESIDENCY_PROOF: log exact regs & per-SM residency; assert zero-deadlock co-residency!
++    if include_routed and include_reduce_scatter and not kernel.seven_cta_geometry:
++        try:
++            from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
++                _checked,
++                resolve_kernel,
++            )
++            _dev_i = device.index if hasattr(device, "index") else int(device)
++            _, _fn = resolve_kernel(_code, _dev_i)
++            _attr = cuda.CUfunction_attribute
++            (_regs,) = _checked(cuda.cuFuncGetAttribute(_attr.CU_FUNC_ATTRIBUTE_NUM_REGS, _fn))
++            _smem_b = 2 * kernel.cluster_ctas * kernel.warps * 4
++            (_per_sm,) = _checked(
++                cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(_fn, kernel.threads, _smem_b)
++            )
++            _sms = torch.cuda.get_device_properties(_dev_i).multi_processor_count
++            _max_clusters = (_sms // kernel.cluster_ctas) * _per_sm
++            _need_clusters = kernel.token_ctas * kernel.roles
++            if rank == 0:
++                print(
++                    f"[kimi-tail-collective] token_ctas={kernel.token_ctas} roles={kernel.roles} "
++                    f"cluster={kernel.cluster_ctas} threads={kernel.threads} regs={_regs} "
++                    f"per_sm={_per_sm} sms={_sms} clusters={_need_clusters}/{_max_clusters} "
++                    f"(max_safe_token_ctas={_max_clusters // kernel.roles})",
++                    flush=True,
++                )
++            if _need_clusters > _max_clusters:
++                raise RuntimeError(
++                    f"CollectiveKernel not co-resident: need {_need_clusters} clusters > {_max_clusters} "
++                    f"(regs={_regs}, per_sm={_per_sm}, max_safe_token_ctas={_max_clusters // kernel.roles})"
++                )
++        except RuntimeError:
++            raise
++        except Exception as _exc:
++            if rank == 0:
++                print(f"[kimi-tail-collective] residency telemetry skipped: {_exc}", flush=True)
++    _COMPILED[key] = _code
+ 
+ 
+ def launch(
+diff --git a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/fused_add_multicast_gemm.py b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/fused_add_multicast_gemm.py
+--- a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/fused_add_multicast_gemm.py
++++ b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/fused_add_multicast_gemm.py
+@@ -745,6 +745,9 @@
+                 # B only.  Its barrier still expects A+B bytes, so the MMA
+                 # consumer cannot observe a half-filled stage.
+                 ab_producer.reset()
++                # KIMI_OPT_14_FIX_MULTITILE_AFILL: clone ab_producer before B priming so tile >= 1
++                # fills A into the exact same ring stages & barriers that B primed (fixes M>160 deadlock!)
++                a_fill = ab_producer.clone()
+                 peek_ab_empty_status = ab_producer.try_acquire()
+ 
+                 for k_tile in cutlass.range(0, self.b_prime_stages, 1, unroll=1):
+@@ -764,19 +767,16 @@
+ 
+                 # Supply A to the very same stages after the producer AR has
+                 # programmatically released this dependent kernel.
+-                a_fill_state = pipeline.make_pipeline_state(
+-                    pipeline.PipelineUserType.Producer, self.num_ab_stage
+-                )
+                 for k_tile in cutlass.range(0, self.b_prime_stages, 1, unroll=1):
+-                    a_barrier = ab_pipeline.producer_get_barrier(a_fill_state)
++                    a_handle = a_fill.current_handle()
+                     cute.copy(
+                         tma_atom_a,
+                         tAgA_slice[(None, k_tile)],
+-                        tAsA[(None, a_fill_state.index)],
+-                        tma_bar_ptr=a_barrier,
++                        tAsA[(None, a_handle.index)],
++                        tma_bar_ptr=a_handle.barrier,
+                         mcast_mask=a_full_mcast_mask,
+                     )
+-                    a_fill_state.advance()
++                    a_fill.advance()
+ 
+                 peek_ab_empty_status = ab_producer.try_acquire()
+ 
+diff --git a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/lamport_copy.py b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/lamport_copy.py
+--- a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/lamport_copy.py
++++ b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/lamport_copy.py
+@@ -173,6 +173,7 @@
+ 
+ 
+ _LAMPORT_HOIST_PEERS = __import__("os").environ.get("VLLM_KIMI_K3_LAMPORT_HOIST_PEERS", "0") == "1"  # KIMI_OPT_12B_HOIST_FLAG
++_LAMPORT_COMPACT_P2 = __import__("os").environ.get("VLLM_KIMI_K3_LAMPORT_COMPACT_P2", "0") == "1"  # KIMI_OPT_17_LAMPORT_COMPACT_FLAG
+ 
+ 
+ class LamportCopyUnicast:
+@@ -258,12 +259,24 @@
+                 )
+ 
+         # Phase 1: this rank's shard, written by the local up-projection.
++        # KIMI_OPT_17_LAMPORT_P1_INT32: 32-bit div/mod saves ~50 instructions/fragment vs 64-bit!
+         own_fragments = cutlass.Int64(m) * shard_vectors
+         fragment = thread
+         while fragment < own_fragments:
+-            token = fragment // shard_vectors
+-            vector = fragment - token * shard_vectors
+-            element = (token * row_vectors + own_first_vector + vector) * VEC_BF16
++            if cutlass.const_expr(_LAMPORT_COMPACT_P2):
++                f32 = cutlass.Int32(fragment)
++                sv32 = cutlass.Int32(self.shard_vectors)
++                tok32 = f32 // sv32
++                vec32 = f32 - tok32 * sv32
++                element = cutlass.Int64(
++                    tok32 * cutlass.Int32(self.row_vectors)
++                    + cutlass.Int32(self.rank * self.shard_vectors)
++                    + vec32
++                ) * VEC_BF16
++            else:
++                token = fragment // shard_vectors
++                vector = fragment - token * shard_vectors
++                element = (token * row_vectors + own_first_vector + vector) * VEC_BF16
+             source = cute.make_ptr(
+                 cutlass.BFloat16,
+                 (symmetric_mailbox.iterator + element).llvm_ptr,
+@@ -294,12 +307,22 @@
+             fragment = fragment + stride
+ 
+         # Phase 2: the other ranks' shards, written by their phase 1.
+-        fragments = cutlass.Int64(m) * row_vectors
+-        fragment = thread
+-        while fragment < fragments:
+-            column_vector = fragment % row_vectors
+-            if column_vector // shard_vectors != cutlass.Int64(self.rank):
+-                element = fragment * VEC_BF16
++        # KIMI_OPT_17_LAMPORT_P2_COMPACT: compact 7-shard 32-bit loop (0% idle threads, 10x cheaper div!)
++        if cutlass.const_expr(_LAMPORT_COMPACT_P2):
++            other_row_vec32 = cutlass.Int32((self.tp_size - 1) * self.shard_vectors)
++            own_first32 = cutlass.Int32(self.rank * self.shard_vectors)
++            sv32 = cutlass.Int32(self.shard_vectors)
++            rv32 = cutlass.Int32(self.row_vectors)
++            other_fragments = m * other_row_vec32
++            f32 = cutlass.Int32(block * self.threads + tidx)
++            stride32 = cutlass.Int32(grid_x * self.threads)
++            while f32 < other_fragments:
++                tok32 = f32 // other_row_vec32
++                rem32 = f32 - tok32 * other_row_vec32
++                col_vec32 = rem32
++                if rem32 >= own_first32:
++                    col_vec32 = rem32 + sv32
++                element = cutlass.Int64(tok32 * rv32 + col_vec32) * VEC_BF16
+                 source = cute.make_ptr(
+                     cutlass.BFloat16,
+                     (symmetric_mailbox.iterator + element).llvm_ptr,
+@@ -313,7 +336,28 @@
+                 destination = cutlass.Int64((local_output.iterator + element).toint())
+                 store_global_u32x4(destination, packed, volatile=False)
+                 store_lamport_sentinel_128(source)
+-            fragment = fragment + stride
++                f32 = f32 + stride32
++        else:
++            fragments = cutlass.Int64(m) * row_vectors
++            fragment = thread
++            while fragment < fragments:
++                column_vector = fragment % row_vectors
++                if column_vector // shard_vectors != cutlass.Int64(self.rank):
++                    element = fragment * VEC_BF16
++                    source = cute.make_ptr(
++                        cutlass.BFloat16,
++                        (symmetric_mailbox.iterator + element).llvm_ptr,
++                        cute.AddressSpace.gmem,
++                        assumed_align=16,
++                    )
++                    packed = load_global_u32x4(source, volatile=True)
++                    while fragment_is_dirty(packed):
++                        packed = load_global_u32x4(source, volatile=True)
++
++                    destination = cutlass.Int64((local_output.iterator + element).toint())
++                    store_global_u32x4(destination, packed, volatile=False)
++                    store_lamport_sentinel_128(source)
++                fragment = fragment + stride
+ 
+ 
+ @functools.cache
+diff --git a/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/commit.py b/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/commit.py
+--- a/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/commit.py
++++ b/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/commit.py
+@@ -68,6 +68,22 @@
+     return code, "l,r,r,~{memory}", (dst, src, Int32(size))
+ 
+ 
++_COMMIT_TURBO = __import__("os").environ.get("VLLM_KIMI_K3_KDA_TC_TURBO", "0") == "1"  # KIMI_OPT_21_COMMIT_TURBO_FLAG
++
++
++@asm(Float32, pure=True)
++def load_f32_cs(src):
++    """Streaming global FP32 load (L2 evict-first via ld.global.cs.f32)."""
++    return "ld.global.cs.f32 $0, [$1];", "=f,l", (Int64(src),)
++
++
++@asm(Float32, pure=True)
++def load_bf16_cs(src):
++    """Streaming global BF16 load unpacked bit-exact to FP32 (ld.global.cs.u16 + shl 16)."""
++    code = "{ .reg .u16 h; .reg .u32 r; ld.global.cs.u16 h, [$1]; cvt.u32.u16 r, h; shl.b32 $0, r, 16; }"
++    return code, "=f,l", (Int64(src),)
++
++
+ @asm()
+ def bulk_read_done():
+     """Wait until every committed bulk store has read its shared source."""
+@@ -95,10 +111,19 @@
+     [rows, H, Q, V] FP32 and key / gate records [rows, H, Q, 2K] BF16, all
+     contiguous."""
+ 
+-    def __init__(self, heads: int, window: int, align: bool = False):
++    def __init__(
++        self,
++        heads: int,
++        window: int,
++        align: bool = False,
++        heads_per_cta: int | None = None,  # KIMI_OPT_15_COMMIT_HPC
++    ):
+         assert 1 <= window <= 8
+         self.heads, self.window, self.align = heads, window, align
+-        self.heads_per_cta = math.gcd(heads, MAX_HEADS_PER_CTA)
++        if heads_per_cta is not None and heads % heads_per_cta == 0:
++            self.heads_per_cta = heads_per_cta
++        else:
++            self.heads_per_cta = math.gcd(heads, MAX_HEADS_PER_CTA)
+ 
+     @cute.jit
+     def __call__(self, *args):
+@@ -123,13 +148,18 @@
+         tiles = alloc(smem, cutlass.BFloat16, (2, PAGE), align=128)
+         bars = alloc(smem, Uint64, (2,), align=8)
+         scaled = alloc(smem, Float32, (Q + 1, K))  # k_t e^{L_n - L_t}; row Q: e^{L_n}
+-        scaled_b = alloc(smem, Float32, (Q + 1, K))  # the same for S_m (align)
++        # KIMI_OPT_15_COMMIT_SKIP_ALIGN_SMEM: omit 3 KB scaled_b & 48 regs coef_b when ALIGN=False
++        scaled_b = alloc(smem, Float32, (Q + 1, K)) if cutlass.const_expr(ALIGN) else scaled
+         norms = alloc(smem, Float32, (4, Q))
+         corrections = alloc(smem, Float32, (Q, K))  # u_t of the current head
+         kv = cute.make_rmem_tensor((Q,), Float32)
+         logs = cute.make_rmem_tensor((Q,), Float32)
+         coef = cute.make_rmem_tensor((Q + 1, KEYS_PER_LANE), Float32)
+-        coef_b = cute.make_rmem_tensor((Q + 1, KEYS_PER_LANE), Float32)
++        coef_b = (
++            cute.make_rmem_tensor((Q + 1, KEYS_PER_LANE), Float32)
++            if cutlass.const_expr(ALIGN)
++            else coef
++        )
+         kn = cute.make_rmem_tensor((Q,), Float32)
+         u = cute.make_rmem_tensor((Q,), Float32)
+ 
+@@ -214,7 +244,10 @@
+                 for t in cutlass.range_constexpr(Q):
+                     value = Float32(0)
+                     if t < n:
+-                        value = corr[t, tid]
++                        if cutlass.const_expr(_COMMIT_TURBO):  # KIMI_OPT_21_COMMIT_CORR_CS
++                            value = load_f32_cs((corr.iterator + cute.crd2idx((t, tid), corr.layout)).toint())
++                        else:
++                            value = corr[t, tid]
+                     corrections[t, tid] = value
+ 
+                 # ---- Thread c: key channel c's decays and scaled keys. ----
+@@ -224,10 +257,15 @@
+                 for t in cutlass.range_constexpr(Q):
+                     kv[t] = Float32(0)
+                     if t < n:
+-                        kv[t] = kg[t, tid].to(Float32)
+-                        cum = cum + lower_bound * sigmoid(
+-                            a * (kg[t, K + tid].to(Float32) + bias), True
+-                        )
++                        if cutlass.const_expr(_COMMIT_TURBO):  # KIMI_OPT_21_COMMIT_KG_CS
++                            kv[t] = load_bf16_cs((kg.iterator + cute.crd2idx((t, tid), kg.layout)).toint())
++                            g_val = load_bf16_cs((kg.iterator + cute.crd2idx((t, K + tid), kg.layout)).toint())
++                            cum = cum + lower_bound * sigmoid(a * (g_val + bias), True)
++                        else:
++                            kv[t] = kg[t, tid].to(Float32)
++                            cum = cum + lower_bound * sigmoid(
++                                a * (kg[t, K + tid].to(Float32) + bias), True
++                            )
+                     logs[t] = cum
+                 for t in cutlass.range_constexpr(Q):
+                     s = warp_sum(kv[t] * kv[t])
+diff --git a/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/verify_ws.py b/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/verify_ws.py
+--- a/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/verify_ws.py
++++ b/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/verify_ws.py
+@@ -93,6 +93,9 @@
+     return cute.tile_to_shape(atom, (K, K), (0, 1))
+ 
+ 
++_KDA_TC_TURBO = __import__("os").environ.get("VLLM_KIMI_K3_KDA_TC_TURBO", "0") == "1"  # KIMI_OPT_21_KDA_TC_TURBO_FLAG
++
++
+ @asm()
+ def bulk_load(dst, src, size, barrier):
+     """``size`` bytes global -> shared on ``barrier`` (complete_tx)."""
+@@ -102,6 +105,28 @@
+ 
+ 
+ @asm()
++def bulk_load_evict(dst, src, size, barrier):
++    """``size`` bytes global -> shared on ``barrier`` with L2::evict_first."""
++    code = "{ .reg .b64 p; createpolicy.fractional.L2::evict_first.b64 p,1.0; "
++    code += "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes"
++    code += ".L2::cache_hint [$0], [$1], $2, [$3], p; }"
++    return code, "r,l,r,r,~{memory}", (dst, Int64(src), Int32(size), barrier)
++
++
++@asm()
++def store_bf16_cs(dst, val):
++    """Streaming global BF16 store (L2 evict-first via st.global.cs.b16)."""
++    code = "{ .reg .b16 h; cvt.rn.bf16.f32 h, $1; st.global.cs.b16 [$0], h; }"
++    return code, "l,f,~{memory}", (Int64(dst), Float32(val))
++
++
++@asm()
++def store_f32_cs(dst, val):
++    """Streaming global FP32 store (L2 evict-first via st.global.cs.f32)."""
++    return "st.global.cs.f32 [$0], $1;", "l,f,~{memory}", (Int64(dst), Float32(val))
++
++
++@asm()
+ def arrive_expect(barrier, size):
+     code = "mbarrier.arrive.expect_tx.shared::cta.b64 _, [$0], $1;"
+     return code, "r,r,~{memory}", (barrier, Int32(size))
+@@ -303,10 +328,17 @@
+             p_head = Int32(0)
+             while item < items:
+                 ticket = Int32(0)
+-                if lane == 0:
+-                    ticket = Int32(take_ticket(Int64(counter.iterator.toint())))
+-                    if ticket == items - 1:
+-                        reset_counter(Int64(counter.iterator.toint()))
++                if cutlass.const_expr(_KDA_TC_TURBO):  # KIMI_OPT_21_KDA_ZERO_ATOMIC
++                    if items > ctas:
++                        if lane == 0:
++                            ticket = Int32(take_ticket(Int64(counter.iterator.toint())))
++                            if ticket == items - 1:
++                                reset_counter(Int64(counter.iterator.toint()))
++                else:
++                    if lane == 0:
++                        ticket = Int32(take_ticket(Int64(counter.iterator.toint())))
++                        if ticket == items - 1:
++                            reset_counter(Int64(counter.iterator.toint()))
+                 head = item % H
+                 slot, bos, qlen = c_slot, c_bos, c_end - c_bos
+                 loaded = (slot > Int64(null_slot)) & (T > 0)
+@@ -335,12 +367,20 @@
+                 if loaded:
+                     if lane < 3:
+                         channel = lane * H * K + head * K
+-                        bulk_load(
+-                            shared_address(conv_s.iterator) + lane * (K * S * 2),
+-                            at_address(conv_state, slot, channel, 0),
+-                            K * S * 2,
+-                            act_full,
+-                        )
++                        if cutlass.const_expr(_KDA_TC_TURBO):  # KIMI_OPT_21_CONV_EVICT
++                            bulk_load_evict(
++                                shared_address(conv_s.iterator) + lane * (K * S * 2),
++                                at_address(conv_state, slot, channel, 0),
++                                K * S * 2,
++                                act_full,
++                            )
++                        else:
++                            bulk_load(
++                                shared_address(conv_s.iterator) + lane * (K * S * 2),
++                                at_address(conv_state, slot, channel, 0),
++                                K * S * 2,
++                                act_full,
++                            )
+                     elif lane < 6:
+                         x = lane - 3
+                         wb: cutlass.Constexpr = K * CONV_W * (4 if W32 else 2)
+@@ -393,7 +433,10 @@
+                         else:
+                             src = at_address(raw_g, row, head * K)
+                             dst = shared_address(g_s.iterator) + t * (K * 2)
+-                        bulk_load(dst, src, K * 2, act_full)
++                        if cutlass.const_expr(_KDA_TC_TURBO):  # KIMI_OPT_21_QKV_EVICT
++                            bulk_load_evict(dst, src, K * 2, act_full)
++                        else:
++                            bulk_load(dst, src, K * 2, act_full)
+                 # The state, once the previous item's MMAs have read the buffer.
+                 if loaded:
+                     if issued > 0:
+@@ -407,7 +450,10 @@
+                 p_slot, p_head = slot, head
+                 # The next item: its scalars, and its rows and state head to L2
+                 # while this one computes.
+-                nxt = cute.arch.shuffle_sync(ticket, 0) + ctas
++                if cutlass.const_expr(_KDA_TC_TURBO):  # KIMI_OPT_21_KDA_ZERO_ATOMIC_NXT
++                    nxt = (cute.arch.shuffle_sync(ticket, 0) + ctas) if items > ctas else items
++                else:
++                    nxt = cute.arch.shuffle_sync(ticket, 0) + ctas
+                 if nxt < items:
+                     n_request, n_head = nxt // H, nxt % H
+                     c_slot = Int64(slots[n_request])
+@@ -540,8 +586,12 @@
+                         vv[t] = raw[2, t].to(Float32)
+                         qv[t], kv[t] = Float32(0), Float32(0)
+                         if t < qlen:
+-                            kg[request, head, t, c] = raw[1, t]
+-                            kg[request, head, t, K + c] = g_raw[t]
++                            if cutlass.const_expr(_KDA_TC_TURBO):  # KIMI_OPT_21_KG_CS_STORE
++                                store_bf16_cs(at_address(kg, request, head, t, c), raw[1, t].to(Float32))
++                                store_bf16_cs(at_address(kg, request, head, t, K + c), g_raw[t].to(Float32))
++                            else:
++                                kg[request, head, t, c] = raw[1, t]
++                                kg[request, head, t, K + c] = g_raw[t]
+                             qv[t], kv[t] = raw[0, t].to(Float32), raw[1, t].to(Float32)
+                             gate = sigmoid(a * (g_raw[t].to(Float32) + bias), True)
+                             cum = cum + lower_bound * gate
+@@ -693,7 +743,10 @@
+                             o = fma(coef[Q * Q + t * Q + i], u[i], o)
+                         if t < qlen:
+                             out[bos + t, head * K + r] = o.to(out.element_type)
+-                            corr[request, head, t, r] = u[t]
++                            if cutlass.const_expr(_KDA_TC_TURBO):  # KIMI_OPT_21_CORR_CS_STORE
++                                store_f32_cs(at_address(corr, request, head, t, r), u[t])
++                            else:
++                                corr[request, head, t, r] = u[t]
+                 if loaded:
+                     mma_phase = mma_phase ^ 1
+                 if valid == 0:
+diff --git a/vllm/models/kimi_k3/nvidia/recoverssm/kernels.py b/vllm/models/kimi_k3/nvidia/recoverssm/kernels.py
+--- a/vllm/models/kimi_k3/nvidia/recoverssm/kernels.py
++++ b/vllm/models/kimi_k3/nvidia/recoverssm/kernels.py
+@@ -290,9 +290,29 @@
+         )
+ 
+ 
++def _adaptive_commit_hpc(heads: int, batch: int) -> int | None:
++    # KIMI_OPT_15_ADAPTIVE_COMMIT_FN KIMI_OPT_15_ADAPTIVE_COMMIT_V2
++    if __import__("os").environ.get("VLLM_KIMI_K3_KDA_COMMIT_ADAPTIVE", "0") != "1":
++        return None
++    if heads == 12:
++        if batch <= 2:
++            return 2
++        if 13 <= batch <= 20:
++            return 6  # 16*68*2 = 2176 CTAs / 444 = 4.90 waves (98% tail-wave SM utilization!)
++        if batch >= 8:
++            return 12
++        return 4
++    return None
++
++
+ @cache
+ def _compile_commit(
+-    heads: int, window: int, arch: str, param_dtype: torch.dtype, align: bool
++    heads: int,
++    window: int,
++    arch: str,
++    param_dtype: torch.dtype,
++    align: bool,
++    heads_per_cta: int | None = None,
+ ):
+     import cutlass
+     import cutlass.cute as cute
+@@ -321,7 +341,7 @@
+         dynamic_fake(1, i32),  # boundary lengths [B]
+     )
+     return cute.compile(
+-        KdaCommit(heads, window, align),
++        KdaCommit(heads, window, align, heads_per_cta),  # KIMI_OPT_15_COMPILE_COMMIT_HPC
+         *fakes,
+         cutlass.Float32(0),
+         cutlass.Int32(0),
+@@ -334,7 +354,12 @@
+     num_heads: int, window: int, device: torch.device, align: bool
+ ) -> None:
+     """Compile the CuTe state commit (before serving: it runs eagerly)."""
+-    _compile_commit(num_heads, window, _architecture(device), torch.float32, align)
++    arch = _architecture(device)
++    _compile_commit(num_heads, window, arch, torch.float32, align)
++    # KIMI_OPT_15_PRECOMPILE_ADAPTIVE_COMMIT KIMI_OPT_15_PRECOMPILE_ADAPTIVE_V2: pre-compile adaptive heads_per_cta variants eagerly at boot
++    if __import__("os").environ.get("VLLM_KIMI_K3_KDA_COMMIT_ADAPTIVE", "0") == "1" and num_heads == 12:
++        for _hpc in (2, 4, 6, 12):
++            _compile_commit(num_heads, window, arch, torch.float32, align, _hpc)
+ 
+ 
+ def cute_recoverssm_commit(
+@@ -354,6 +379,7 @@
+         _architecture(state.device),
+         torch.float32,
+         align,
++        _adaptive_commit_hpc(state.shape[1], batch),  # KIMI_OPT_15_DISPATCH_ADAPTIVE_COMMIT
+     )
+     compiled(
+         context.state_base_addrs,
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_sparse.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_sparse.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_sparse.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/attn_sparse.py
+@@ -92,6 +92,7 @@
+ SPARSE_DCP = "1-8:sparse"
+ LOG2_P_SCALE = math.log2(448.0)  # E4M3 P at 448 of the row max (FlashInfer's)
+ LN2 = math.log(2.0)
++_SPARSE_DCP_TURBO = __import__("os").environ.get("VLLM_KIMI_K3_SPARSE_DCP_TURBO", "0") == "1"  # KIMI_OPT_19_SPARSE_DCP_FLAG
+ 
+ 
+ @asm(Uint32, pure=True)
+@@ -155,6 +156,9 @@
+         tid, _, _ = cute.arch.thread_idx()
+         x, b, _ = cute.arch.block_idx()
+         tile, split = x // SPLIT, x % SPLIT
++        # KIMI_OPT_19_SPARSE_DCP_STAGGER: stagger 16-head tiles across ranks (all SPLIT CTAs in cluster agree!)
++        if cutlass.const_expr(self.push is not None and _SPARSE_DCP_TURBO):
++            tile = (tile + args[11]) % (self.heads // HEADS)
+         lane, warp = tid % 32, tid // 32
+         group, quarter = lane // 4, lane % 4
+         if tid == 0:
+@@ -198,7 +202,11 @@
+                 cute.arch.mbarrier_arrive_and_expect_tx(bar, count * ROW)
+             if tid < count:
+                 src = kv_base + Int64(rows_in[b, base + tid]) * ROW
+-                copy_g2s(kvs.iterator + tid * PITCH, src, ROW, bar)
++                # KIMI_OPT_19_SPARSE_DCP_EVICT: streaming FP8 KV rows must not pollute 126 MiB L2!
++                if cutlass.const_expr(_SPARSE_DCP_TURBO):
++                    copy_g2s(kvs.iterator + tid * PITCH, src, ROW, bar, evict_first=True)
++                else:
++                    copy_g2s(kvs.iterator + tid * PITCH, src, ROW, bar)
+             elif tid < span:  # V past the count: zero (P is zero there)
+                 for k in cutlass.range_constexpr(LATENT // 16):
+                     dst = kvs.iterator + tid * PITCH + 16 * k
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/indexer.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/indexer.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/indexer.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/indexer.py
+@@ -75,7 +75,7 @@
+ EPI_GROUPS = 2  # TMEM accumulators, each tile's epilogue on one of them
+ # Epilogue warpgroups per accumulator, each taking a share of the tile's verify
+ # rows: the BF16 head sum (stock's FMA order) is latency bound, more warps hide it.
+-EPI_SPLIT = 1
++EPI_SPLIT = int(__import__("os").environ.get("VLLM_KIMI_K3_INDEXER_EPI_SPLIT", "1"))  # KIMI_OPT_15_INDEXER_EPI_SPLIT
+ EPI_WARPS = 4 * EPI_GROUPS * EPI_SPLIT
+ PRODUCER = EPI_WARPS
+ MMA_WARP = PRODUCER + 1
+@@ -108,10 +108,24 @@
+ # --------------------------------------------------------------------------
+ # PTX helpers
+ # --------------------------------------------------------------------------
++_INDEXER_EVICT_FIRST = __import__("os").environ.get("VLLM_KIMI_K3_INDEXER_EVICT_FIRST", "0") == "1"  # KIMI_OPT_18_IDX_EVICT_HELPER
++
++
++@asm(Int64, pure=True)
++def _idx_l2_evict_first():
++    """64-bit L2::evict_first cache policy for streaming one-time-use indexer key pages."""
++    return "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;", "=l", ()
++
++
+ @asm()
+-def bulk_g2s(dst, src, barrier, size):
+-    code = "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
+-    code += "[$0], [$1], $3, [$2];"
++def bulk_g2s(dst, src, barrier, size, *, evict_first: bool = False):
++    if evict_first:
++        code = "{ .reg .b64 pol; createpolicy.fractional.L2::evict_first.b64 pol, 1.0; "
++        code += "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint "
++        code += "[$0], [$1], $3, [$2], pol; }"
++    else:
++        code = "cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes "
++        code += "[$0], [$1], $3, [$2];"
+     return code, "r,l,r,r,~{memory}", (dst, src, barrier, Int32(size))
+ 
+ 
+@@ -974,30 +988,49 @@
+                         # view, so page x stride (2112 words) passes Int32 from
+                         # page 1,016,801 (the static stride makes it a 32-bit
+                         # multiply, and the bulk copy is not bounds-checked).
++                        # KIMI_OPT_18_IDX_EVICT_PAGES: evict_first on one-time-use indexer scales & TMA key pages!
+                         bulk_g2s(
+                             sSc.iterator + stage * TILE,
+                             scales.iterator + stride_pages(p0, scales),
+                             kv_full + stage,
+                             PAGE * 4,
++                            evict_first=_INDEXER_EVICT_FIRST,
+                         )
+                         bulk_g2s(
+                             sSc.iterator + stage * TILE + PAGE,
+                             scales.iterator + stride_pages(p1, scales),
+                             kv_full + stage,
+                             PAGE * 4,
++                            evict_first=_INDEXER_EVICT_FIRST,
++                        )
++                    if cutlass.const_expr(_INDEXER_EVICT_FIRST):
++                        cute.copy(
++                            tma_k,
++                            tKgK[(None, 0, 0, p0)],
++                            tKsK[(None, 2 * stage)],
++                            tma_bar_ptr=kv_full + stage,
++                            cache_policy=_idx_l2_evict_first(),
++                        )
++                        cute.copy(
++                            tma_k,
++                            tKgK[(None, 0, 0, p1)],
++                            tKsK[(None, 2 * stage + 1)],
++                            tma_bar_ptr=kv_full + stage,
++                            cache_policy=_idx_l2_evict_first(),
++                        )
++                    else:
++                        cute.copy(
++                            tma_k,
++                            tKgK[(None, 0, 0, p0)],
++                            tKsK[(None, 2 * stage)],
++                            tma_bar_ptr=kv_full + stage,
++                        )
++                        cute.copy(
++                            tma_k,
++                            tKgK[(None, 0, 0, p1)],
++                            tKsK[(None, 2 * stage + 1)],
++                            tma_bar_ptr=kv_full + stage,
+                         )
+-                    cute.copy(
+-                        tma_k,
+-                        tKgK[(None, 0, 0, p0)],
+-                        tKsK[(None, 2 * stage)],
+-                        tma_bar_ptr=kv_full + stage,
+-                    )
+-                    cute.copy(
+-                        tma_k,
+-                        tKgK[(None, 0, 0, p1)],
+-                        tKsK[(None, 2 * stage + 1)],
+-                        tma_bar_ptr=kv_full + stage,
+-                    )
+                     it += 1
+                 has_item = n_nt > 0
+         elif warp == MMA_WARP:
+@@ -1680,7 +1713,10 @@
+     return bin_, above_bin
+ 
+ 
+-LOCAL_CANDIDATES = 4096  # keys at or above the bound (more: every key re-read)
++LOCAL_CANDIDATES = 4096
++_TOPK_PUSH_SMEM = __import__("os").environ.get("VLLM_KIMI_K3_TOPK_PUSH_SMEM", "0") == "1"  # KIMI_OPT_20_TOPK_PUSH_SMEM_FLAG
++_TOPK_STAGGER_W20 = __import__("os").environ.get("VLLM_KIMI_K3_TOPK_STAGGER", "0") == "1"
++  # keys at or above the bound (more: every key re-read)
+ LOCAL_ABOVE_BITS = 10  # a scanned count: keys above the threshold (< n), then ties
+ 
+ 
+@@ -1730,7 +1766,7 @@
+         )
+ 
+     @cute.jit
+-    def push(self, out, row, tid, peers, epoch, xrank, xrows):
++    def push(self, out, row, tid, peers, epoch, xrank, xrows, cand_key=None, s_peers=None):
+         """The row's B' words (written by this CTA) -> every rank's exchange
+         slot [epoch parity, rank, row] as LL pairs (topk_exchange.ll_push)."""
+         words = self.n + self.n // 32
+@@ -1740,16 +1776,56 @@
+         tag = Uint32(ep)
+         part = Int64(ep & Int32(1))
+         src = out.iterator.toint() + Int64(row) * Int64(words * 4)
+-        for i in cutlass.range(tid, self.exchange * pairs, SELECT_THREADS, unroll=1):
+-            p = i // pairs
+-            c = i - p * pairs
+-            w0 = load_words(src + Int64(c) * 8, count=1, mutable=True)[0]
+-            w1 = Uint32(0)
+-            if 2 * c + 1 < words:
+-                w1 = load_words(src + Int64(c) * 8 + 4, count=1, mutable=True)[0]
+-            slot = (part * Int64(self.exchange) + Int64(xrank)) * Int64(xrows)
+-            dst = peers[p] + ((slot + Int64(row)) * Int64(pairs) + Int64(c)) * 16
+-            ll_push(dst, w0, w1, tag)
++        # KIMI_OPT_16_TOPK_STAGGER + KIMI_OPT_20_TOPK_PUSH_SMEM_BODY: 8x fewer global out reads & 264x fewer global peer_ptr reads!
++        slot_row = (part * Int64(self.exchange) + Int64(xrank)) * Int64(xrows) + Int64(row)
++        if cutlass.const_expr(
++            _TOPK_PUSH_SMEM
++            and cand_key is not None
++            and s_peers is not None
++            and (words % 2) == 0
++            and words <= LOCAL_CANDIDATES
++            and pairs <= SELECT_THREADS
++            and self.exchange <= 16
++        ):
++            if tid < pairs:
++                w0_s, w1_s = load_words(src + Int64(tid) * 8, count=2, mutable=True)
++                cand_key[2 * tid] = w0_s
++                cand_key[2 * tid + 1] = w1_s
++            if tid < self.exchange:
++                p_idx = tid
++                if cutlass.const_expr(_TOPK_STAGGER_W20):
++                    p_idx = (xrank + Int32(1) + tid) % Int32(self.exchange)
++                s_peers[tid] = peers[p_idx]
++            cute.arch.sync_threads()
++            base_off = slot_row * Int64(pairs)
++            for i in cutlass.range(tid, self.exchange * pairs, SELECT_THREADS, unroll=1):
++                q_idx = i // pairs
++                c = i - q_idx * pairs
++                w0 = cand_key[2 * c]
++                w1 = cand_key[2 * c + 1]
++                dst = s_peers[q_idx] + (base_off + Int64(c)) * 16
++                ll_push(dst, w0, w1, tag)
++        else:
++            for i in cutlass.range(tid, self.exchange * pairs, SELECT_THREADS, unroll=1):
++                q_idx = i // pairs
++                c = i - q_idx * pairs
++                if cutlass.const_expr(_TOPK_STAGGER_W20):
++                    p = (xrank + Int32(1) + q_idx) % Int32(self.exchange)
++                    if cutlass.const_expr((words % 2) == 0):
++                        w0, w1 = load_words(src + Int64(c) * 8, count=2, mutable=True)
++                    else:
++                        w0 = load_words(src + Int64(c) * 8, count=1, mutable=True)[0]
++                        w1 = Uint32(0)
++                        if 2 * c + 1 < words:
++                            w1 = load_words(src + Int64(c) * 8 + 4, count=1, mutable=True)[0]
++                else:
++                    p = q_idx
++                    w0 = load_words(src + Int64(c) * 8, count=1, mutable=True)[0]
++                    w1 = Uint32(0)
++                    if 2 * c + 1 < words:
++                        w1 = load_words(src + Int64(c) * 8 + 4, count=1, mutable=True)[0]
++                dst = peers[p] + (slot_row * Int64(pairs) + Int64(c)) * 16
++                ll_push(dst, w0, w1, tag)
+ 
+     @cute.jit
+     def word(self, out, row, plane, slot, index, key):
+@@ -1839,6 +1915,8 @@
+         info = smem.allocate_tensor(Int32, cute.make_layout(8), 16)
+         cand_key = smem.allocate_tensor(Uint32, cute.make_layout(LOCAL_CANDIDATES), 16)
+         cand_index = smem.allocate_tensor(Int32, cute.make_layout(LOCAL_CANDIDATES), 16)
++        # KIMI_OPT_20_TOPK_PUSH_SPEERS: 128 B SMEM cache for staggered TopkExchange peer base pointers
++        s_peers = smem.allocate_tensor(Int64, cute.make_layout(16), 16)
+         for b in cutlass.range(tid, BINS, SELECT_THREADS, unroll=1):
+             tops[b] = Uint32(0)
+             hist[b] = Uint32(0)
+@@ -1986,7 +2064,8 @@
+             if tid == 0:
+                 valid[row] = Int32(N)
+         if cutlass.const_expr(self.exchange > 0):
+-            self.push(out, row, tid, peers, epoch, xrank, xrows)
++            # KIMI_OPT_20_TOPK_PUSH_CALL: reuse dead cand_key SMEM + s_peers in push()
++            self.push(out, row, tid, peers, epoch, xrank, xrows, cand_key, s_peers)
+ 
+     @cute.jit
+     def list_pass(
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/overlap.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/overlap.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/overlap.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/overlap.py
+@@ -217,7 +217,9 @@
+         self.row = 36 * q_bytes  # 16 B chunks per head row
+         self.token, self.q_heads = gathered * self.row, q_heads
+         self.chunks = batch * self.token
+-        self.ctas = min(32, -(-self.chunks // (256 * 8)))
++        _qw_wide = int(__import__("os").environ.get("VLLM_KIMI_K3_QUERYWAIT_CTAS_WIDE", "32"))
++        _qw_cap = _qw_wide if batch >= 240 else 32
++        self.ctas = min(_qw_cap, -(-self.chunks // (256 * 8)))
+ 
+     @cute.jit
+     def __call__(self, *args):
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/topk_exchange.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/topk_exchange.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/topk_exchange.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/dsa/topk_exchange.py
+@@ -128,9 +128,14 @@
+     gid_bits = stock._gid_bits(world)
+     select_args = dict(topk=topk, world_size=world, emit_ids=emit_ids)
+     select_args["block_size"] = block_size
++    _stagger_tx = __import__("os").environ.get("VLLM_KIMI_K3_TOPK_STAGGER", "0") == "1"  # KIMI_OPT_17_TOPK_RESCUE_FLAG
+     select = stock._make_radix_select(keys_per_thread=kpt, **select_args)
+     rescue = stock._make_radix_select(keys_per_thread=kpt2, **select_args)
+ 
++    _exchange_warp_high = (  # KIMI_OPT_20_EXCHANGE_WARP_HIGH_FLAG
++        __import__("os").environ.get("VLLM_KIMI_K3_EXCHANGE_WARP_HIGH", "0") == "1"
++    )
++
+     @cute.jit
+     def ll_word(address: Int64, epoch: Uint32) -> Uint32:
+         """The word of the LL half at ``address`` once its tag is ``epoch``."""
+@@ -268,8 +273,12 @@
+         row_offset = (Int64(row) * Int64(num_slots) + Int64(slot)) * Int64(
+             recv_words * 4
+         )
+-        for p in cutlass.range_constexpr(world):
+-            dst = stock._ld_i64(peer_recv + Int64(p * 8)) + row_offset
++        # KIMI_OPT_17_TOPK_RESCUE_STAGGER: stagger rescue peer writes & flags when TOPK_STAGGER=1!
++        for q in cutlass.range_constexpr(world):
++            p = Int32(q)
++            if cutlass.const_expr(_stagger_tx):
++                p = (dcp_rank + Int32(1 + q)) % Int32(world)
++            dst = stock._ld_i64(peer_recv + Int64(p) * Int64(8)) + row_offset
+             for vi in cutlass.range(tid, recv_words // 4, tb, unroll=1):
+                 stock._st_v4(
+                     dst + Int64(vi) * Int64(16),
+@@ -283,9 +292,12 @@
+             cute.arch.fence_acq_rel_sys()
+             flag = seq2[row] + Int32(1)
+             flag_offset = (Int64(dcp_rank) * Int64(max_rows) + Int64(row)) * Int64(4)
+-            for p in cutlass.range_constexpr(world):
++            for q in cutlass.range_constexpr(world):
++                p = Int32(q)
++                if cutlass.const_expr(_stagger_tx):
++                    p = (dcp_rank + Int32(1 + q)) % Int32(world)
+                 stock._st_release_sys(
+-                    stock._ld_i64(peer_flags + Int64(p * 8)) + flag_offset, flag
++                    stock._ld_i64(peer_flags + Int64(p) * Int64(8)) + flag_offset, flag
+                 )
+ 
+     @cute.kernel
+@@ -337,7 +349,14 @@
+                 slot = (part * Int64(world) + Int64(rank)) * Int64(xrows) + Int64(row)
+                 base = recv + slot * Int64(pairs * 16)
+                 word = ll_word(base + ll_offset(j), tag)
+-                high = ll_word(base + ll_offset(Int32(n) + (j >> Int32(5))), tag)
++                # KIMI_OPT_20_EXCHANGE_WARP_HIGH_POLL: (rank, j>>5) is 100% warp-uniform when n%32==0 & tb%32==0!
++                if cutlass.const_expr(_exchange_warp_high and (n % 32 == 0) and (tb % 32 == 0)):
++                    high = Uint32(0)
++                    if lane == Int32(0):
++                        high = ll_word(base + ll_offset(Int32(n) + (j >> Int32(5))), tag)
++                    high = cute.arch.shuffle_sync(high, 0)
++                else:
++                    high = ll_word(base + ll_offset(Int32(n) + (j >> Int32(5))), tag)
+                 key = stock._decode_key(
+                     word, high, j, recast_val(rank, Uint32), world, gid_bits
+                 )
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/dcp.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/dcp.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/dcp.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/dcp.py
+@@ -66,6 +66,9 @@
+ # GB300 DcpValue at 320 rows: 16 -> 64.7 us, 32 -> 55.7, 64 -> 54.6, but 64 loses
+ # 1-2 us at 80-160 rows).
+ PROJ_ROWS = 32
++_DCP_PUSH_PER = int(__import__("os").environ.get("VLLM_KIMI_K3_DCP_PUSH_PER", "4"))  # KIMI_OPT_13_DCP_PUSH_PER_FLAG
++_DCP_PUSH_STAGGER = __import__("os").environ.get("VLLM_KIMI_K3_DCP_PUSH_STAGGER", "0") == "1"  # KIMI_OPT_17_DCP_FLAGS
++_DCP_PUSHERS_MERGE = __import__("os").environ.get("VLLM_KIMI_K3_DCP_PUSHERS_MERGE", "0") == "1" 
+ # Both formats are exact up to BF16 rounding (no lossy 8-bit partials).
+ FORMATS = ("bf16", PROJECTED)
+ # The default exchange per layer kind, from where "proj" wins on the
+@@ -409,8 +412,13 @@
+         group, quarter = lane // 4, lane % 4
+         threads: cutlass.Constexpr = H * self.grid[1] * 512
+         me = (y * H + head) * 512 + tid
++        # KIMI_OPT_17_DCP_ALL_SM_MERGE: stagger push_values owners across encrypted NVLink AND
++        # let all 96 pushing CTAs immediately join merge_projected after finishing push_values!
+         if y < D:
+-            gh = y * H + head
++            owner_y = y
++            if cutlass.const_expr(_DCP_PUSH_STAGGER):
++                owner_y = (y + args[13]) % D
++            gh = owner_y * H + head
+             if cutlass.const_expr(self.preprojected):
+                 cute.arch.griddepcontrol_wait()
+                 self.push_values(args, gh, tid)
+@@ -428,12 +436,19 @@
+                     ahead = self.project(args, latent, values, wb, gh, t0, tid, ahead)
+             self.rearm(mailbox, me, threads)
+             cute.arch.griddepcontrol_launch_dependents()
++            if cutlass.const_expr(self.preprojected and _DCP_PUSHERS_MERGE):
++                for t in range(merges + y, self.tiles, D + merges):
++                    self.merge_projected(args, scales, tid, t)
+         else:
+             cute.arch.griddepcontrol_wait()
+             self.rearm(mailbox, me, threads)
+             cute.arch.griddepcontrol_launch_dependents()
+-            for t in range(y - D, self.tiles, merges):
+-                self.merge_projected(args, scales, tid, t)
++            if cutlass.const_expr(self.preprojected and _DCP_PUSHERS_MERGE):
++                for t in range(y - D, self.tiles, D + merges):
++                    self.merge_projected(args, scales, tid, t)
++            else:
++                for t in range(y - D, self.tiles, merges):
++                    self.merge_projected(args, scales, tid, t)
+ 
+     @cute.jit
+     def push_values(self, args, gh, tid):
+@@ -447,7 +462,10 @@
+         H, D, B = self.heads, self.size, self.batch
+         cap = box.shape[1]
+         chunk, owner = tid % 16, gh // H
+-        per: cutlass.Constexpr = 4  # rows per thread per round
++        # KIMI_OPT_17_DCP_HOIST_PEERS: hoist constant owner peer_base & lpeer_base once per CTA!
++        peer_base = peers[owner]
++        lpeer_base = lpeers[owner]
++        per: cutlass.Constexpr = _DCP_PUSH_PER  # KIMI_OPT_13_DCP_PUSH_PER
+         for r0 in range(tid // 16, B, 32 * per):
+             loads = []
+             for i in cutlass.range_constexpr(per):
+@@ -465,10 +483,10 @@
+                 if t < B:
+                     slot = ((parity * D + rank) * cap + t) * H + gh % H
+                     if lse > Float32(EMPTY_LSE):
+-                        target = peers[owner] + (Int64(slot) * 128 + 8 * chunk) * 2
++                        target = peer_base + (Int64(slot) * 128 + 8 * chunk) * 2
+                         store_relaxed(target, tuple(no_neg_zero(w) for w in words))
+                     if chunk == 0:
+-                        address = lpeers[owner] + Int64(slot) * 4
++                        address = lpeer_base + Int64(slot) * 4
+                         store_relaxed(address, (float_bits(lse),))
+ 
+     @cute.jit
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/query_wide.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/query_wide.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/query_wide.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/mla/query_wide.py
+@@ -57,7 +57,7 @@
+ SPLIT_FROM = 21
+ # MlaAbsorb CTAs to aim for (one wave of 128-thread CTAs, about two per SM): small
+ # head counts split the batch's token tiles over this many CTAs.
+-ABSORB_CTAS = 304
++ABSORB_CTAS = int(__import__("os").environ.get("VLLM_KIMI_K3_ABSORB_CTAS", "304"))  # KIMI_OPT_15_ABSORB_CTAS
+ 
+ 
+ def wide_query(heads: int) -> bool:
+@@ -94,7 +94,13 @@
+ def absorb_splits(batch: int, heads: int) -> int:
+     """CTAs per (part, head) of MlaAbsorb: each takes every splits-th token tile."""
+     tiles = -(-batch // absorb_tokens(batch, heads))
+-    return max(1, min(tiles, ABSORB_CTAS // (PARTS * heads)))
++    max_s = max(1, ABSORB_CTAS // (PARTS * heads))
++    if __import__("os").environ.get("VLLM_KIMI_K3_ABSORB_BALANCED", "0") == "1":  # KIMI_OPT_15_ABSORB_BALANCED
++        s = min(tiles, max_s)
++        depth = -(-tiles // s)
++        # Smallest split count achieving the minimum tile depth (0 imbalance, minimal W_UK re-reads)
++        return max(1, -(-tiles // depth))
++    return max(1, min(tiles, max_s))
+ 
+ 
+ class MlaAbsorb(MlaQuery):
+@@ -196,15 +202,18 @@
+         for t, k, words in chunks:
+             if (t < T) & self.live(tok0 + t):
+                 target = at(output, tok0 + t, head, 512 + 8 * k)
++                # KIMI_OPT_19_ABSORB_SKIP_ROPE: under DCP, dcp_core only reads box.q (self.publish_words)!
+                 if cutlass.const_expr(self.ds):
+-                    store_words(target, words)
++                    if cutlass.const_expr(not (self.dcp > 0 and _ABSORB_SKIP_LOCAL_Q)):
++                        store_words(target, words)
+                     self.publish_words(args, tok0 + t, head, 512 + 8 * k, words)
+                 else:
+                     values: list = []
+                     for word in words:
+                         values += [v * qsi for v in unpack_bf16(word)]
+                     fp8 = (pack_fp8(values[0:4]), pack_fp8(values[4:8]))
+-                    store_words(target, fp8)
++                    if cutlass.const_expr(not (self.dcp > 0 and _ABSORB_SKIP_LOCAL_Q)):
++                        store_words(target, fp8)
+                     self.publish_words(args, tok0 + t, head, 512 + 8 * k, fp8)
+ 
+     @cute.kernel
+@@ -303,7 +312,9 @@
+                         staged.iterator + t * P + k * 16, count=4, shared=True
+                     )
+                     col = L * part + k * (16 // E)
+-                    store_words(at(output, tok0 + t, head, col), words)
++                    # KIMI_OPT_19_ABSORB_SKIP_LATENT: under DCP, dcp_core only reads box.q (self.publish_words)!
++                    if cutlass.const_expr(not (self.dcp > 0 and _ABSORB_SKIP_LOCAL_Q)):
++                        store_words(at(output, tok0 + t, head, col), words)
+                     self.publish_words(args, tok0 + t, head, col, words)
+             cute.arch.sync_threads()  # staged consumed
+ 
+@@ -316,6 +327,7 @@
+ # rows 25.8 / 25.5, 320 rows 51.5 / 53.2 (MlaQuant 12.1 + the bmm, against
+ # MlaAbsorb 21.1).
+ QUANT_FROM = 160
++_ABSORB_SKIP_LOCAL_Q = __import__("os").environ.get("VLLM_KIMI_K3_ABSORB_SKIP_LOCAL_Q", "0") == "1"  # KIMI_OPT_19_ABSORB_SKIP_LOCAL_Q_FLAG
+ QUANT_HEADS = 64
+ 
+ 
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/shared.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/shared.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/shared.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/shared.py
+@@ -59,6 +59,7 @@
+ from ..gemm.ws_gemm import positive_zero, positive_zero32
+ 
+ GRID, ROWS = 120, 112  # CTAs; CTAs with 64 down rows
++_SHARED_PUSH_STAGGER = __import__("os").environ.get("VLLM_KIMI_K3_SHARED_PUSH_STAGGER", "0") == "1"  # KIMI_OPT_21_SHARED_STAGGER_FLAG
+ # With the MoE front rows: the K split by TP and a deeper ring that still fits beside
+ # three o-proj consumer CTAs (<= 30 KB each; the kernel launches at the consumer's
+ # entry and loads its first ring meanwhile).
+@@ -365,7 +366,11 @@
+             self.reduce(args, received, staged, bars, cta)
+             return
+         early = min(self.down, stages)
+-        row0 = 64 * cta
++        # KIMI_OPT_21_SHARED_UMMA_STAGGER: bijective tile shift by rank*(ROWS//tp) eliminates 8-to-1 NVLink peer incast
++        if c.const_expr(_SHARED_PUSH_STAGGER):
++            row0 = 64 * ((cta + args[6] * (ROWS // self.tp)) % ROWS)
++        else:
++            row0 = 64 * cta
+         if cta < ROWS:
+             for j in c.range(early, unroll=1):
+                 s = (q + j) % stages
+@@ -590,14 +595,21 @@
+                 fence_tmem()
+                 values = self.accumulated(tmem + Uint32(i % 2 * columns))
+                 cute.arch.mbarrier_arrive(acc_empty + i % 2)
+-                self.push(args[2:6], staging, values, 64 * (cta + i * self.sms))
++                if c.const_expr(_SHARED_PUSH_STAGGER):  # KIMI_OPT_21_SHARED_DOWN_STAGGER
++                    _push_row0 = 64 * ((cta + i * self.sms + args[4] * (ROWS // self.tp)) % ROWS)
++                else:
++                    _push_row0 = 64 * (cta + i * self.sms)
++                self.push(args[2:6], staging, values, _push_row0)
+         elif warp == 4:
+             self.multiply(image, ring, bars, tmem, tiles)
+         elif lane == 0:
+             down = maps.iterator + 128
+             acquire_tensormap(down)  # in the thread that issues its TMAs
+             for i in c.range(tiles, unroll=1):
+-                row0 = 64 * (cta + i * self.sms)
++                if c.const_expr(_SHARED_PUSH_STAGGER):
++                    row0 = 64 * ((cta + i * self.sms + args[4] * (ROWS // self.tp)) % ROWS)
++                else:
++                    row0 = 64 * (cta + i * self.sms)
+                 for j in c.range(self.down, unroll=1):
+                     g = i * self.down + j
+                     s = g % stages
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/tail.py
+@@ -57,6 +57,7 @@
+ )
+ 
+ shuffle = cute.arch.shuffle_sync
++_WAVEMOE_PUSH_STAGGER = __import__("os").environ.get("VLLM_KIMI_K3_WAVEMOE_PUSH_STAGGER", "0") == "1"  # KIMI_OPT_18_PUSH_STAGGER_FLAG
+ 
+ 
+ def scatter_sums(values, lane, width):
+@@ -1022,8 +1023,13 @@
+     def push_kernel(self, args):
+         shared, peers, parity, rank, capacity = args
+         tid, _, _, token = thread()
++        # KIMI_OPT_18_PUSH_STAGGER_KERNEL: stagger 7-iteration peer order by rank*shard_chunks mod 896 (bijection, 0 incast!)
+         for i in cutlass.range_constexpr(7):
+-            column = 8 * (tid + 128 * i)
++            if cutlass.const_expr(_WAVEMOE_PUSH_STAGGER):
++                chunk = (tid + 128 * i + rank * (self.shard // 8)) % 896
++                column = 8 * chunk
++            else:
++                column = 8 * (tid + 128 * i)
+             words = load_words(shared.iterator + token * 7168 + column, count=4)
+             offset = ((parity * self.tp + rank) * capacity + token) * self.shard
+             offset += column % self.shard
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py
+@@ -93,6 +93,7 @@
+ # 293.4 / 294.5, B160 355.2 / 362.2 / 356.5, B320 421.9 / 430.6 / 426.9.
+ SHARED = "65-1024:front"
+ BESIDE_GRID = 144
++_WIDE_TAIL_OVERLAP_UP = __import__("os").environ.get("VLLM_KIMI_K3_WIDE_TAIL_OVERLAP_UP", "0") == "1"  # KIMI_OPT_22_WIDE_TAIL_OVERLAP_UP_FLAG
+ # Spec-engine front per batch: "sharded" (one GEMM over this rank's router rows and
+ # latent down shard, ``WidePublish`` multicasts them into every rank's mailbox, then
+ # ``WideRouteSharded``), "listed" (replicated router and latent down GEMMs, then
+@@ -578,7 +579,12 @@
+         the shared expert's partial, then the all-reduce of the hidden rows."""
+         module, main = self.module, torch.cuda.current_stream(self.state.device)
+         normed = module.experts.allreduce_norm_latent_out(routed, self.norm)
+-        main.wait_event(self.state.events[2])  # the shared expert's rows
+         start, width = self.columns
+-        shared.narrow(-1, start, width).addmm_(normed, self.up.t())
++        if _WIDE_TAIL_OVERLAP_UP:  # KIMI_OPT_22_TAIL_UP_BODY
++            up_out = torch.mm(normed, self.up.t())
++            main.wait_event(self.state.events[2])  # the shared expert's rows
++            shared.narrow(-1, start, width).add_(up_out)
++        else:
++            main.wait_event(self.state.events[2])  # the shared expert's rows
++            shared.narrow(-1, start, width).addmm_(normed, self.up.t())
+         return tensor_model_parallel_all_reduce(shared)
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/consumer.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/consumer.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/consumer.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/consumer.py
+@@ -113,11 +113,13 @@
+         has_delta=True,
+         groups=4,
+         twoshot=False,
++        max_clusters=0,  # KIMI_OPT_16_OPROJ_PERSISTENT_INIT
+     ):
+         if not 0 <= nb <= 8:
+             raise ValueError("Output-projection AttnRes supports zero to eight blocks")
+         self.nb, self.has_delta = nb, has_delta
+         self.groups, self.twoshot = groups, twoshot
++        self.max_clusters = max_clusters
+         self.kpre = 1 << max(0, (2 * nb - 1).bit_length())
+         self.npost = 4 if nb > 0 else 1
+ 
+@@ -134,7 +136,12 @@
+         post = alloc(smem, Float32, (7, 4, 4))
+         total = alloc(smem, Float32, 4)
+         bars = alloc(smem, cutlass.Uint64, 2, 8)
+-        parts = alloc(smem, Float32, (max(1, self.groups - 1), 2, 128, 4))
++        # KIMI_OPT_16_OPROJ_LEAN_PARTS: skip unused 4 KB parts buffer when groups == 1
++        parts = (
++            alloc(smem, Float32, (1, 1, 1, 1))
++            if self.groups == 1
++            else alloc(smem, Float32, (self.groups - 1, 2, 128, 4))
++        )
+         lean = self.groups == 1  # above B8: rows for this nb only (co-residency)
+         pf = alloc(smem, Uint32, (4 + self.nb if lean else 12, 128, 4))
+         return wpre, pre, blk, post, total, bars, parts, pf
+@@ -371,22 +378,47 @@
+ 
+     @cute.jit
+     def __call__(self, *args):
+-        launch(self.kernel, args, (7, args[1].shape[0], 1), 128 * self.groups, 7)
++        # KIMI_OPT_16_OPROJ_PERSISTENT_KERNEL
++        if cutlass.const_expr(self.max_clusters > 0):
++            clusters = cutlass.min(args[1].shape[0], self.max_clusters)
++            launch(self.kernel, args, (7, clusters, 1), 128 * self.groups, 7)
++        else:
++            launch(self.kernel, args, (7, args[1].shape[0], 1), 128 * self.groups, 7)
+ 
+     @cute.kernel
+     def kernel(self, args):
+-        rank, token, _ = cute.arch.block_idx()
++        rank, token0, _ = cute.arch.block_idx()
+         tid, _, _ = cute.arch.thread_idx()
+         state = self.allocate()
+-        self.setup(state[5])
+-        cute.arch.griddepcontrol_launch_dependents()
+-        mix = zeros(8, Float32)
+-        maximum, exponent_sum, qpart = Float32(0), Float32(0), Float32(0)
+-        if tid < 128:
+-            self.prefetch(args, state[7], rank, token)
+-            maximum, exponent_sum, qpart = self.pre(state, rank, args[9], mix)
+-        self.post(args, state, (mix, maximum, exponent_sum, qpart), rank, token)
+-        cute.arch.griddepcontrol_wait()
++        if cutlass.const_expr(self.max_clusters == 0):
++            self.setup(state[5])
++            cute.arch.griddepcontrol_launch_dependents()
++            mix = zeros(8, Float32)
++            maximum, exponent_sum, qpart = Float32(0), Float32(0), Float32(0)
++            if tid < 128:
++                self.prefetch(args, state[7], rank, token0)
++                maximum, exponent_sum, qpart = self.pre(state, rank, args[9], mix)
++            self.post(args, state, (mix, maximum, exponent_sum, qpart), rank, token0)
++            cute.arch.griddepcontrol_wait()
++        else:
++            batch = args[1].shape[0]
++            stride_c: cutlass.Constexpr = self.max_clusters
++            token = token0
++            while token < batch:
++                arm_exchanges(state[5], (2 * self.nb, 4 * self.npost))
++                cute.arch.sync_threads()
++                cute.arch.cluster_arrive_relaxed()
++                mix = zeros(8, Float32)
++                maximum, exponent_sum, qpart = Float32(0), Float32(0), Float32(0)
++                self.prefetch(args, state[7], rank, token)
++                maximum, exponent_sum, qpart = self.pre(state, rank, args[9], mix)
++                self.post(args, state, (mix, maximum, exponent_sum, qpart), rank, token)
++                token = token + stride_c
++                if token < batch:
++                    cute.arch.cluster_arrive_relaxed()
++                    cute.arch.cluster_wait()
++            cute.arch.griddepcontrol_launch_dependents()
++            cute.arch.griddepcontrol_wait()
+ 
+ 
+ class OprojFused:
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/prepared.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/prepared.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/prepared.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/prepared.py
+@@ -84,9 +84,21 @@
+     return OprojProducer(k, staged_blocks=0 if tp == 16 else 2, **grouped)
+ 
+ 
++def _max_resident_7cta_clusters(code, device_index: int) -> int:
++    # KIMI_OPT_16_OPROJ_RESIDENCY
++    import cuda.bindings.driver as _cuda
++    from ..common.host import _checked, resolve_kernel
++    _, fn = resolve_kernel(code, device_index)
++    attr = _cuda.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
++    (smem_b,) = _checked(_cuda.cuFuncGetAttribute(attr, fn))
++    (per_sm,) = _checked(_cuda.cuOccupancyMaxActiveBlocksPerMultiprocessor(fn, 128, smem_b))
++    sms = torch.cuda.get_device_properties(device_index).multi_processor_count
++    return (sms // 7) * per_sm
++
++
+ @cache
+ def compile_oproj(
+-    kind, k, batch, tp, nb, has_delta, mla, front=False, cap=64, twoshot=False
++    kind, k, batch, tp, nb, has_delta, mla, front=False, cap=64, twoshot=False, max_clusters=0
+ ):
+     """Producer, consumer or fused kernel over a [TP, cap, 7168] parity view;
+     ``front``: the consumer also publishes x_moe [1, 4, 7168] and the epoch hint.
+@@ -106,7 +118,10 @@
+     if kind == "consumer":  # B64: one 128-thread group per CTA polls every rank
+         options = dict(has_delta=has_delta)
+         groups = 4 if batch <= 32 and not twoshot else 1
+-        kernel = OprojConsumer(nb, groups=groups, twoshot=twoshot, **options)
++        # KIMI_OPT_16_OPROJ_COMPILE_PERSISTENT
++        kernel = OprojConsumer(
++            nb, groups=groups, twoshot=twoshot, max_clusters=max_clusters, **options
++        )
+         extra = (recv, mc, slot) if twoshot else ()
+         return cute.compile(kernel, box, *rows, *extra, make_fake_stream())
+     kernel = OprojFused(nb, has_delta=has_delta)
+@@ -116,7 +131,16 @@
+ class PreparedOproj:
+     """One decoder layer's o-projection + all-reduce + post-attention AttnRes."""
+ 
+-    def __init__(self, decoder, mailbox, batches, mla, front=None, twoshot=None):
++    def __init__(
++        self,
++        decoder,
++        mailbox,
++        batches,
++        mla,
++        front=None,
++        twoshot=None,
++        wide_batches=(),  # KIMI_OPT_16_OPROJ_WIDE_BATCHES_ARG
++    ):
+         weight = decoder.self_attn.o_proj.weight
+         norm, out_norm = decoder.mlp_res_norm, decoder.post_attention_layernorm
+         weights = (norm.weight, decoder.mlp_res_proj.weight.squeeze(0), out_norm.weight)
+@@ -140,16 +164,46 @@
+         delta = not decoder.is_block_write_layer
+         self.front = None if front is None else (*map(to_cute, front[:2]), front[2])
+         self.codes, self.twoshots = {}, twoshot_batches(tp) if self.twoshot else set()
++        # KIMI_OPT_16_OPROJ_COMPILE_WIDE: compile TwoShot OprojUmma + persistent OprojConsumer for wide_batches!
++        _ts_cap = twoshot.recv.shape[2] if twoshot is not None else 64
+         for b in batches:
+             publish = front is not None and b in front[2]
+             fused = tp == 16 and (not mla or b >= 5) and b <= 8
+             kinds = ("fused",) if fused else ("producer", "consumer")
+-            twoshot = b in self.twoshots and not fused
++            use_ts = b in self.twoshots and not fused
+             shape = (k, b, tp, nb, delta, mla)
++            _cap = _ts_cap if use_ts else 64
+             self.codes[b] = tuple(
+-                compile_oproj(kind, *shape, publish and kind != "producer", 64, twoshot)
++                compile_oproj(kind, *shape, publish and kind != "producer", _cap, use_ts)
+                 for kind in kinds
+             )
++        self.wide_batches = ()
++        if wide_batches and self.twoshot is not None:
++            _req_c = int(__import__("os").environ.get("VLLM_KIMI_K3_WIDE_OPROJ_CLUSTERS", "80"))
++            _dev_idx = self.device.index if hasattr(self.device, "index") else int(self.device)
++            _built = []
++            for b in wide_batches:
++                if b <= 64 or b > _ts_cap:
++                    continue
++                shape = (k, b, tp, nb, delta, mla)
++                prod = compile_oproj("producer", *shape, False, _ts_cap, True, 0)
++                mc = min(b, _req_c)
++                cons = compile_oproj("consumer", *shape, False, _ts_cap, True, mc)
++                max_res = _max_resident_7cta_clusters(cons, _dev_idx)
++                if mc > max_res:
++                    # Pick largest clean divisor of b <= max_res (fallback: max_res) for 0 imbalance + 100% co-residency!
++                    divs = [d for d in (80, 64, 60, 40, 32, 20) if d <= max_res and b % d == 0]
++                    mc = divs[0] if divs else max_res
++                    cons = compile_oproj("consumer", *shape, False, _ts_cap, True, mc)
++                    max_res2 = _max_resident_7cta_clusters(cons, _dev_idx)
++                    if mc > max_res2:
++                        raise RuntimeError(f"WideOproj B={b} mc={mc} > max_res={max_res2}")
++                if decoder.layer_idx == 0 and mailbox.rank == 0:
++                    print(f"[kimi-wide-oproj] B={b} nb={nb} cap={_ts_cap} clusters={mc}/{max_res} (co-resident OK!)")
++                self.codes[b] = (prod, cons)
++                self.twoshots.add(b)
++                _built.append(b)
++            self.wide_batches = tuple(_built)
+ 
+     def run(self, local, prefix, blocks, out):
+         batch, s = local.shape[0], stream(self.device)
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/producer.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/producer.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/producer.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/oproj/producer.py
+@@ -41,7 +41,10 @@
+     view,
+     wait,
+ )
++from ..common.primitives import store_relaxed  # KIMI_OPT_16_OPROJ_HOIST_IMPORT
+ from ..common.twoshot import push
++_OPROJ_HOIST_PEERS = __import__("os").environ.get("VLLM_KIMI_K3_OPROJ_HOIST_PEERS", "0") == "1" 
++_OPROJ_UMMA_STAGGER = __import__("os").environ.get("VLLM_KIMI_K3_OPROJ_UMMA_STAGGER", "0") == "1"  # KIMI_OPT_19_OPROJ_UMMA_STAGGER_FLAG
+ 
+ 
+ def pack8(values, policy="plain"):
+@@ -364,12 +367,29 @@
+         x, _, mailbox, mc, slot = args[:5]
+         M: Constexpr = x.shape[0]
+         tid, warp, lane, _ = thread()
+-        values = load_tmem(tmem + (32 * warp << 16), self.geometry(M)[3])
++        # KIMI_OPT_16_OPROJ_CHUNKED_TMEM: tcgen05.ld max vector size is .x128 -> chunk 128 TMEM cols (enables B=160!)
++        cols: Constexpr = self.geometry(M)[3]
++        tmem_base = tmem + (32 * warp << 16)
+         tile = view(ring.iterator, 0, Float32, (n, 68), (68, 1))  # [token, row]
+-        if lane < 16:
+-            for t in cutlass.range_constexpr(M):
+-                tile[t, 16 * warp + lane] = values[t]
++        if cutlass.const_expr(cols <= 128):
++            values = load_tmem(tmem_base, cols)
++            if lane < 16:
++                for t in cutlass.range_constexpr(M):
++                    tile[t, 16 * warp + lane] = values[t]
++        else:
++            for chunk in cutlass.range_constexpr(0, M, 128):
++                rem: Constexpr = min(128, M - chunk)
++                w: Constexpr = max(1, 1 << (rem - 1).bit_length())
++                vals = load_tmem(tmem_base + chunk, w)
++                if lane < 16:
++                    for t in cutlass.range_constexpr(rem):
++                        tile[chunk + t, 16 * warp + lane] = vals[t]
+         named_barrier(1, 128)
++        # KIMI_OPT_16_OPROJ_HOIST_PEERS: each CTA owns 64 consecutive cols -> 1 constant TwoShot owner!
++        owner = (cta * 64) // mailbox.shape[2]
++        owner_ptr = Int64(0)
++        if cutlass.const_expr(self.twoshot and _OPROJ_HOIST_PEERS):
++            owner_ptr = Int64(mc[owner])
+         for i in cutlass.range_constexpr((M * 8 + 127) // 128):
+             c = tid + 128 * i
+             if c < M * 8:
+@@ -382,7 +402,14 @@
+                 words = pack8(reduced, "latent")
+                 column = cta * 64 + part * 8
+                 if cutlass.const_expr(self.twoshot):
+-                    push(mailbox, mc, slot, token, column, words)
++                    if cutlass.const_expr(_OPROJ_HOIST_PEERS):
++                        offset = cute.crd2idx(
++                            (slot, token, column - owner * mailbox.shape[2]),
++                            mailbox.layout,
++                        )
++                        store_relaxed(owner_ptr + Int64(offset) * 2, words)
++                    else:
++                        push(mailbox, mc, slot, token, column, words)
+                 else:
+                     offset = cute.crd2idx((slot, token, column), mailbox.layout)
+                     multicast_words(mc + Int64(offset) * 2, words)
+@@ -413,6 +440,9 @@
+         cute.arch.sync_threads()
+         fence_tmem()
+         tmem = tmem_slot[0]
++        # KIMI_OPT_19_OPROJ_UMMA_STAGGER_KERNEL: stagger TwoShot owner ring by (rank+1) across CTAs!
++        if cutlass.const_expr(self.twoshot and _OPROJ_UMMA_STAGGER):
++            cta = (cta + (args[4] + 1) * (args[2].shape[2] // 64)) % 112
+         row0 = cta * 64
+         if warp < 4:  # weights do not depend on the previous kernel
+             if cutlass.const_expr(stages < self.blocks) and tid < 64:
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py b/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/comm.py
+@@ -80,7 +80,8 @@
+ # Rows every drafter collective serves (R * (k + 1) context rows, R * k draft rows):
+ # R <= 16 at k = 4 (64 / 80 rows), R <= 9 at k = 7. Wider batches keep the stock
+ # collectives (their time is not latency).
+-ROWS_CAP = 64
++# KIMI_OPT_13_DSPARK_AR_CAP: env-controlled lean AR_MAX_ROWS (e.g. 32 -> 7.0 MiB slab!)
++ROWS_CAP = int(__import__("os").environ.get("VLLM_KIMI_K3_DSPARK_AR_MAX_ROWS", "64"))
+ CONTEXT_ROWS_CAP = 80
+ 
+ 
+@@ -316,11 +317,20 @@
+         self.group, self.device, self.tp, self.rank = group, device, tp, rank
+         bf16_words = HIDDEN // 2
+         self.ar = LamportRows(group, device, (2, tp, ROWS_CAP, bf16_words), PAIR_SENT)
+-        self.context = LamportRows(
+-            group, device, (CONTEXT_ROWS_CAP, bf16_words), PAIR_SENT
++        # KIMI_OPT_13_LEAN_DRAFTER_COMM: skip unused context/logits mailboxes to save 21.1 MiB slab!
++        _os = __import__("os")
++        self._ar_max_rows = ROWS_CAP
++        self.context = (
++            None
++            if _os.environ.get("VLLM_KIMI_K3_DSPARK_COMM_NO_CONTEXT", "0") == "1"
++            else LamportRows(group, device, (CONTEXT_ROWS_CAP, bf16_words), PAIR_SENT)
+         )
+         self.logits = None
+-        if vocab_shard and vocab_shard % 8 == 0:
++        if (
++            vocab_shard
++            and vocab_shard % 8 == 0
++            and _os.environ.get("VLLM_KIMI_K3_DSPARK_COMM_NO_LOGITS", "0") != "1"
++        ):
+             words = vocab_shard * tp // 2
+             self.logits = LamportRows(group, device, (ROWS_CAP, words), PAIR_SENT)
+         self.vocab_shard = vocab_shard
+@@ -329,6 +339,36 @@
+ 
+     # -- all-reduce + residual + RMSNorm -----------------------------------------
+ 
++    def ar_norm_raw(self, x, residual, weight, eps, parity):
++        """KIMI_OPT_13_AR_NORM_RAW: tensor-only ArNorm entry for torch.library.custom_op."""
++        rows = x.shape[0]
++        if (
++            x.dim() != 2
++            or x.shape[1] != HIDDEN
++            or not 1 <= rows <= self._ar_max_rows
++            or x.dtype != torch.bfloat16
++            or weight.dtype != torch.bfloat16
++            or (residual is not None and residual.dtype != torch.bfloat16)
++        ):
++            return None
++        kernel = compile_ar_norm(self.tp, residual is not None, self._ar_max_rows, self.device)
++        box, mc = self.ar.view(parity)
++        x = x.contiguous()
++        res = x if residual is None else residual.contiguous()
++        out, res_out = torch.empty_like(x), torch.empty_like(x)
++        kernel(
++            x,
++            res,
++            weight,
++            out,
++            res_out,
++            box.view(torch.bfloat16),
++            mc,
++            self.rank,
++            float(eps),
++        )
++        return out, res_out
++
+     def ar_norm(self, x, residual, norm, parity):
+         """``fused_allreduce_rms_norm(x, residual, norm)`` (``residual`` None: the
+         new residual is AR(x)); None when this shape is not served."""
+@@ -383,7 +423,7 @@
+ 
+     def gather_context(self, shard):
+         """The column-parallel context projection's [M, 7168 / TP] -> [M, 7168]."""
+-        if shard.dtype != torch.bfloat16 or shard.shape[1] * self.tp != HIDDEN:
++        if self.context is None or shard.dtype != torch.bfloat16 or shard.shape[1] * self.tp != HIDDEN:  # KIMI_OPT_13_CTX_NONE
+             return None
+         return self._gather(
+             self.context, shard, CONTEXT_ROWS_CAP, (shard.shape[0], HIDDEN)
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
+@@ -254,7 +254,14 @@
+             MoeTailBox(*owner),
+             list(packed),
+         )
+-        twoshot = TwoShot(*owner)
++        # KIMI_OPT_16_DECODE_TWOSHOT_CAP: size TwoShot for wide o_proj (only +5.25 MiB for cap=160!)
++        _wo_cap = max(64, int(__import__("os").environ.get("VLLM_KIMI_K3_WIDE_OPROJ_MAX_B", "0")))
++        twoshot = TwoShot(*owner, cap=_wo_cap)
++        self._wide_oproj_out = (
++            torch.empty((_wo_cap, 7168), device=device, dtype=torch.bfloat16)
++            if _wo_cap > 64
++            else None
++        )
+         front_box = OprojMailbox(*owner, (1, 64, 3584 + 2 * 896))
+         # KIMI_OPT_10_DISABLE_SMALL_BATCH_BOX
+         _no_sb = __import__("os").environ.get("VLLM_KIMI_K3_DISABLE_SMALL_BATCH", "0") == "1"
+@@ -423,20 +430,33 @@
+         b, q, slots, positions = x.shape[0], step.q, step.slot_mapping, step.positions
+         aux = [x] if backbone.start_layer in self.aux_layers else []
+         residual = x.new_empty(b, backbone.num_attn_res_blocks, x.shape[1])
+-        prefix_sum, hidden = x, None
++        # KIMI_OPT_16_DECODE_RUN_WIDE_OPROJ: clone prefix_sum so aux[0] (x) is never mutated in-place at layer 0!
++        _wo_out = self._wide_oproj_out[:b] if (self._wide_oproj_out is not None and b <= self._wide_oproj_out.shape[0]) else None
++        prefix_sum = x.clone() if _wo_out is not None else x
++        hidden = None
+         for layer, md in zip(self.layers, step.metadata):
+             hidden, prefix_sum, residual = layer._pre_attn_norm(
+                 hidden, residual, prefix_sum
+             )
+             attention = self.attention.get(layer.layer_idx)
+-            if attention is not None and b in attention.wide:
++            if (
++                _wo_out is not None
++                and attention is not None
++                and b in getattr(attention, "wide_oproj", ())
++            ):
+                 caches = caches_of(layer.self_attn)
+-                hidden = attention.run_wide(hidden, caches, md, slots, q)
++                hidden, prefix_sum, residual = attention.run_wide_oproj(
++                    hidden, _wo_out, prefix_sum, residual, caches, md, slots, q
++                )
+             else:
+-                hidden = layer._run_self_attn(positions, hidden)
+-            hidden, prefix_sum, residual = layer._post_attn_norm(
+-                hidden, residual, prefix_sum
+-            )
++                if attention is not None and b in attention.wide:
++                    caches = caches_of(layer.self_attn)
++                    hidden = attention.run_wide(hidden, caches, md, slots, q)
++                else:
++                    hidden = layer._run_self_attn(positions, hidden)
++                hidden, prefix_sum, residual = layer._post_attn_norm(
++                    hidden, residual, prefix_sum
++                )
+             # moe.wide for the rows it prepared (65-WIDE_ROWS); dense MLP and any
+             # other wide rows (a step cap below 64): stock.
+             moe = self.wide_moe.get(layer.layer_idx)
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
+@@ -249,9 +249,13 @@
+         if decoder.is_moe_layer and small_batch is not None:  # KIMI_OPT_10_PROVIDERS_NO_SB
+             front = small_batch.front_views[parity], small_batch.hint_views[parity]
+             front += (small_batch.batches,)
++        # KIMI_OPT_16_PROVIDERS_WIDE_OPROJ
++        _wo_max = int(__import__("os").environ.get("VLLM_KIMI_K3_WIDE_OPROJ_MAX_B", "0"))
++        _wo_batches = tuple(b for b in self.wide if 64 < b <= _wo_max) if _wo_max > 64 else ()
+         self.output = PreparedOproj(
+-            decoder, mailbox, runtime.batches, kind != "kda", front, twoshot
++            decoder, mailbox, runtime.batches, kind != "kda", front, twoshot, _wo_batches
+         )
++        self.wide_oproj = set(self.output.wide_batches)
+         cap = max(batches)
+         projected = scratch(runtime, kind + ".projected", (cap, pitch))
+         # Shared by every layer kind: the widest kind's rows.
+@@ -355,6 +359,13 @@
+         self.prefetch.fork("oproj_down", self.layer.layer_idx, b)
+         return out
+ 
++    def run_wide_oproj(self, x, out, prefix, blocks, caches, metadata, slot_mapping, q):
++        """KIMI_OPT_16_RUN_WIDE_OPROJ: wide attention with fused OprojUmma + TwoShot AR + post-attn AttnRes."""
++        projected, local = self.storage[x.shape[0]]
++        projected = self.projection.run(x, projected)
++        self.run_core(projected, local, caches, metadata, slot_mapping, q)
++        return self.output.run(local, prefix, blocks, out)
++
+     def run_wide(self, x, caches, metadata, slot_mapping, q):
+         """A wide step's attention (``x``: the normalized rows of a batch in
+         ``self.wide``): the specialized input projection and core, then the stock

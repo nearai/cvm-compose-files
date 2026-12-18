@@ -1,0 +1,118 @@
+diff --git a/vllm/models/kimi_k3/nvidia/model.py b/vllm/models/kimi_k3/nvidia/model.py
+index 79d9c7b..69b909f 100644
+--- a/vllm/models/kimi_k3/nvidia/model.py
++++ b/vllm/models/kimi_k3/nvidia/model.py
+@@ -1253,6 +1253,69 @@ _DSA_RENAME_PARAMS_MAPPING = [
+ ]
+ 
+ 
++# ==============================================================================
++# KIMI_NAN_CANARY: Opt-in post-capture real-forward NaN canary
++# ==============================================================================
++_KIMI_NAN_CANARY: bool = (__import__("os").environ.get("VLLM_KIMI_K3_NAN_CANARY", "0") == "1")
++_KIMI_NAN_CANARY_STEPS: int = max(0, int(__import__("os").environ.get("VLLM_KIMI_K3_NAN_CANARY_STEPS", "5")))
++_KIMI_CANARY_LAYERS = frozenset((0, 3, 4, 7))
++
++
++def _kimi_is_capturing(is_cuda: bool = True) -> bool:
++    if is_cuda and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
++        return True
++    try:
++        from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
++        if BreakableCUDAGraphCapture.is_active():
++            return True
++    except Exception:
++        pass
++    return False
++
++
++def _kimi_is_real_forward() -> bool:
++    """Return True during post-capture live serving steps with real attn_metadata."""
++    _os = __import__("os")
++    if (
++        _os.environ.get("VLLM_KIMI_K3_NAN_CANARY_POST_CAPTURE", "0") == "1"
++        and _os.environ.get("_KIMI_CANARY_POST_CAPTURE", "0") != "1"
++    ):
++        return False
++    try:
++        from vllm.forward_context import get_forward_context, is_forward_context_available
++        if not is_forward_context_available():
++            return False
++        return getattr(get_forward_context(), "attn_metadata", None) is not None
++    except Exception:
++        return True
++
++
++def _kimi_canary_check_tensor(layer_idx: int, x, seen_set: set[int]) -> None:
++    if not isinstance(x, torch.Tensor) or _kimi_is_capturing(x.is_cuda):
++        return
++    nf = int((~torch.isfinite(x)).sum().item())
++    if nf > 0:
++        rk = int(torch.cuda.current_device()) if x.is_cuda else 0
++        raise RuntimeError(
++            f"[kimi_nan_canary][rank={rk} L{layer_idx}] {nf}/{x.numel()} non-finite values "
++            f"(shape={tuple(x.shape)} dtype={x.dtype})!"
++        )
++    seen_set.add(int(layer_idx))
++
++
++def _kimi_canary_finish_step(model_obj, final_hidden, seen_set: set[int]) -> None:
++    final_idx = max(0, int(getattr(model_obj, "end_layer", 93)) - 1)
++    if isinstance(final_hidden, torch.Tensor):
++        _kimi_canary_check_tensor(final_idx, final_hidden, seen_set)
++    if seen_set:
++        done = int(getattr(model_obj, "_kimi_canary_done", 0)) + 1
++        model_obj._kimi_canary_done = done
++        rk = int(torch.cuda.current_device()) if (isinstance(final_hidden, torch.Tensor) and final_hidden.is_cuda) else 0
++        if done in (1, _KIMI_NAN_CANARY_STEPS) and rk == 0:
++            checked = "/".join(f"L{i}" for i in sorted(seen_set))
++            print(f"[kimi_nan_canary] real step {done}/{_KIMI_NAN_CANARY_STEPS} finite check PASSED across {checked}!", flush=True)
++
++
+ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
+     packed_modules_mapping = {
+         "gate_up_proj": ["gate_proj", "up_proj"],
+@@ -1542,6 +1605,13 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
+             hidden_states = None
+             residual = block_residual
+ 
++        _nc_on = (
++            _KIMI_NAN_CANARY
++            and getattr(self, '_kimi_canary_done', 0) < _KIMI_NAN_CANARY_STEPS
++            and not _kimi_is_capturing(True)
++            and _kimi_is_real_forward()
++        )
++        _nc_seen = set() if _nc_on else None
+         for layer_idx, layer in enumerate(
+             self.layers[self.start_layer : self.end_layer],
+             start=self.start_layer,
+@@ -1552,6 +1622,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
+                 prefix_sum=prefix_sum,
+                 residual=residual,
+             )
++            if _nc_on and layer_idx in _KIMI_CANARY_LAYERS:
++                _kimi_canary_check_tensor(layer_idx, hidden_states, _nc_seen)
+             if (layer_idx + 1) in self.aux_hidden_state_layers:
+                 if self.use_attn_res:
+                     assert prefix_sum is not None
+@@ -1613,6 +1685,8 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
+                 hidden_states = sp_all_gather(hidden_states)
+                 hidden_states = hidden_states[:full_num_tokens]
+ 
++        if _nc_on:
++            _kimi_canary_finish_step(self, hidden_states, _nc_seen)
+         # NOTE: the final norm is applied in compute_logits instead of here.
+         aux_hidden_states = remote_aux + aux_hidden_states
+         if aux_hidden_states:
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 557445d..15d0df6 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1268,6 +1268,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             elapsed_time,
+             cuda_graph_size / (1 << 30),
+         )
++        __import__('os').environ['_KIMI_CANARY_POST_CAPTURE'] = '1'
+         return cuda_graph_size
+ 
+     def _remove_request(self, req_id: str) -> bool:
