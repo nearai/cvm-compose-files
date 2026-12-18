@@ -8,7 +8,7 @@ LABEL nearai.vllm.base.linux_amd64.digest="sha256:88175ddf4f59944ccbb24c6b60c1bc
 LABEL nearai.vllm.upstream.revision="266e88c051ca46607fd9de20216bd58426f80052"
 LABEL nearai.build.recipe="docker/vllm-v0.1.0-kimi-k31-r5/Dockerfile"
 LABEL nearai.vllm.patch_series="01-35"
-LABEL nearai.vllm.patched_files_sha256="e42751e32dd77dd0e6c3f604847a4897c02f28bb088d1e58f5456dfd185d33cc"
+LABEL nearai.vllm.patched_files_sha256="b46e517c08d0584c079f435559d6a13f3e705d42015bf52c2980a2bb69c8f240"
 LABEL nearai.os.linux_libc_dev="6.8.0-155.155"
 LABEL nearai.os.packages="openssl=3.0.13-0ubuntu3.18 libssl3t64=3.0.13-0ubuntu3.18 libc6=2.39-0ubuntu8.13 libc-bin=2.39-0ubuntu8.13 libc6-dev=2.39-0ubuntu8.13 libc-dev-bin=2.39-0ubuntu8.13 linux-libc-dev=6.8.0-155.155"
 
