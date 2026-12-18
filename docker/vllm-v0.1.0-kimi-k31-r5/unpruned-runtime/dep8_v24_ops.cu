@@ -697,50 +697,50 @@ __global__ void fused_situ_mul_nvfp4_r16_turbo_kernel(
 ) {
     pdl_wait();
     int total_pairs = offs[E];
-    int r = blockIdx.x;
-    if (r >= total_pairs) {
-        pdl_launch_dependents();
-        return;
-    }
     int tid = threadIdx.x; // 192 threads for I=3072 (6 warps, 16 elems/thread)
     __shared__ float s_max[8];
 
-    const __nv_bfloat16* g_row = gu + (int64_t)r * (2 * I);
-    const __nv_bfloat16* u_row = g_row + I;
-    int4 gb0 = reinterpret_cast<const int4*>(g_row)[tid * 2];
-    int4 gb1 = reinterpret_cast<const int4*>(g_row)[tid * 2 + 1];
-    int4 ub0 = reinterpret_cast<const int4*>(u_row)[tid * 2];
-    int4 ub1 = reinterpret_cast<const int4*>(u_row)[tid * 2 + 1];
+    // Grid-stride loop covers every active pair up to MAX_DECODE_PAIRS even under
+    // skewed routing while keeping a fixed CUDA-graph launch geometry.
+    for (int r = blockIdx.x; r < total_pairs; r += gridDim.x) {
+        const __nv_bfloat16* g_row = gu + (int64_t)r * (2 * I);
+        const __nv_bfloat16* u_row = g_row + I;
+        int4 gb0 = reinterpret_cast<const int4*>(g_row)[tid * 2];
+        int4 gb1 = reinterpret_cast<const int4*>(g_row)[tid * 2 + 1];
+        int4 ub0 = reinterpret_cast<const int4*>(u_row)[tid * 2];
+        int4 ub1 = reinterpret_cast<const int4*>(u_row)[tid * 2 + 1];
 
-    const __nv_bfloat162* gp0 = reinterpret_cast<const __nv_bfloat162*>(&gb0);
-    const __nv_bfloat162* gp1 = reinterpret_cast<const __nv_bfloat162*>(&gb1);
-    const __nv_bfloat162* up0 = reinterpret_cast<const __nv_bfloat162*>(&ub0);
-    const __nv_bfloat162* up1 = reinterpret_cast<const __nv_bfloat162*>(&ub1);
+        const __nv_bfloat162* gp0 = reinterpret_cast<const __nv_bfloat162*>(&gb0);
+        const __nv_bfloat162* gp1 = reinterpret_cast<const __nv_bfloat162*>(&gb1);
+        const __nv_bfloat162* up0 = reinterpret_cast<const __nv_bfloat162*>(&ub0);
+        const __nv_bfloat162* up1 = reinterpret_cast<const __nv_bfloat162*>(&ub1);
 
-    float v[16];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        float2 g0 = __bfloat1622float2(gp0[j]), u0 = __bfloat1622float2(up0[j]);
-        float2 g1 = __bfloat1622float2(gp1[j]), u1 = __bfloat1622float2(up1[j]);
-        auto situ_da = [](float g, float u) __attribute__((always_inline)) -> float {
-            float t = fast_tanh_sm100(g * 0.25f);
-            float tu = fast_tanh_sm100(u * 0.04f);
-            float p1 = 1.0f + t;
-            return (50.0f * t * p1 * p1 * __frcp_rn(fmaf(t, t, 1.0f))) * tu;
-        };
-        v[2 * j]         = situ_da(g0.x, u0.x);
-        v[2 * j + 1]     = situ_da(g0.y, u0.y);
-        v[8 + 2 * j]     = situ_da(g1.x, u1.x);
-        v[8 + 2 * j + 1] = situ_da(g1.y, u1.y);
+        float v[16];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 g0 = __bfloat1622float2(gp0[j]), u0 = __bfloat1622float2(up0[j]);
+            float2 g1 = __bfloat1622float2(gp1[j]), u1 = __bfloat1622float2(up1[j]);
+            auto situ_da = [](float g, float u) __attribute__((always_inline)) -> float {
+                float t = fast_tanh_sm100(g * 0.25f);
+                float tu = fast_tanh_sm100(u * 0.04f);
+                float p1 = 1.0f + t;
+                return (50.0f * t * p1 * p1 * __frcp_rn(fmaf(t, t, 1.0f))) * tu;
+            };
+            v[2 * j]         = situ_da(g0.x, u0.x);
+            v[2 * j + 1]     = situ_da(g0.y, u0.y);
+            v[8 + 2 * j]     = situ_da(g1.x, u1.x);
+            v[8 + 2 * j + 1] = situ_da(g1.y, u1.y);
+        }
+
+        fwht16_1thread(v);
+        uint2 qv; int32_t sword; float tok_sc;
+        quant_nvfp4_16_row(v, s_max, qv, sword, tok_sc);
+
+        reinterpret_cast<uint2*>(a_fp4 + (int64_t)r * (I >> 1))[tid] = qv;
+        if ((tid & 3) == 0) a_sf_i32[(int64_t)r * (I >> 6) + (tid >> 2)] = sword;
+        if (tid == 0) a_tok_sc[r] = tok_sc;
+        __syncthreads();
     }
-
-    fwht16_1thread(v);
-    uint2 qv; int32_t sword; float tok_sc;
-    quant_nvfp4_16_row(v, s_max, qv, sword, tok_sc);
-
-    reinterpret_cast<uint2*>(a_fp4 + (int64_t)r * (I >> 1))[tid] = qv;
-    if ((tid & 3) == 0) a_sf_i32[(int64_t)r * (I >> 6) + (tid >> 2)] = sword;
-    if (tid == 0) a_tok_sc[r] = tok_sc;
     pdl_launch_dependents();
 }
 

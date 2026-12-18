@@ -105,11 +105,7 @@ def _get_locks(device: torch.device) -> torch.Tensor:
 
 
 def _get_sm100_tc(tier: str, lc: LayerConfig, rows: int, is_w13: bool) -> str | None:
-    """Silicon-verified DEP8 Per-Tier (pure2 / mixed / pure3) SM100 UMMA Tile Schedule:
-    - pure2 (52 layers): 23.39ms @ b=140 (-2.06ms!), 24.33ms @ b=160 (-2.02ms!), 18.21ms @ b=24 (-1.67ms!)
-    - mixed (14 layers): 24.96ms @ b=140 (-0.49ms!), 25.80ms @ b=160 (-0.55ms!), 19.32ms @ b=24 (-0.56ms!)
-    - pure3 (26 layers): 25.26ms @ b=140 (-0.19ms!), 26.16ms @ b=160 (-0.19ms!), 19.43ms @ b=24 (-0.45ms!)
-    """
+    """Per-tier (pure2 / mixed / pure3) SM100 UMMA tile schedule for DEP8."""
     if os.environ.get("KIMI_DEP8_NF3_SM100_TUNE", "1") != "1":
         return None
     if rows > 2048:
