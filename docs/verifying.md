@@ -234,4 +234,3 @@ file and the matched value. Counts per rule:
 | `public.host` | 7 | host names in config values, labels or service names |
 | `stack.engine-backend` | 2 | a proxy backend list set at deploy time |
 | `status.key-set` | 2 | candidates whose services differ from their live files |
-| `status.stability` | 1 | an additional served name in a candidate pack |
