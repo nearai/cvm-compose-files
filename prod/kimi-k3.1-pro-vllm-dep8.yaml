@@ -66,7 +66,21 @@ services:
         set -e
         umask 077
         printf 'dns_cloudflare_api_token = %s\n' "$$CLOUDFLARE_API_TOKEN" > /tmp/cloudflare.ini
-        exec certbot certonly \
+        # The host SAN gives each host a distinct certificate identifier set.
+        # Wildcards cover indexed model hostnames.
+        case "$$CVM_HOST" in
+          ''|*[!a-z0-9-]*|-*|*-)
+            echo "certbot-init: CVM_HOST must be a lowercase DNS label" >&2
+            sleep 120
+            exit 1
+            ;;
+        esac
+        if [ "$${#CVM_HOST}" -gt 63 ]; then
+          echo "certbot-init: CVM_HOST exceeds 63-byte DNS label limit" >&2
+          sleep 120
+          exit 1
+        fi
+        certbot certonly \
           --dns-cloudflare \
           --dns-cloudflare-credentials /tmp/cloudflare.ini \
           --dns-cloudflare-propagation-seconds 30 \
@@ -78,10 +92,17 @@ services:
           -d "*.completions.near.ai" \
           -d "completions.near.ai" \
           -d "*.completions-stg.near.ai" \
-          -d "completions-stg.near.ai"
+          -d "completions-stg.near.ai" \
+          -d "$$CVM_HOST.hosts.near.ai" || {
+          rc=$$?
+          echo "certbot-init failed (rc=$$rc); backing off 120s before retry" >&2
+          sleep 120
+          exit $$rc
+        }
     environment:
       - CLOUDFLARE_API_TOKEN=${CLOUDFLARE_API_TOKEN:?required}
       - CERTBOT_EMAIL=${CERTBOT_EMAIL:?required}
+      - CVM_HOST=${CVM_HOST:?required}
     tmpfs:
       - /tmp
     volumes:
