@@ -2,9 +2,11 @@
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <climits>
 #include <cstdint>
 #include <cmath>
 
@@ -36,7 +38,8 @@ inline void launch_pdl(KernelFunc func, dim3 grid, dim3 block, cudaStream_t stre
     cfg.stream = stream;
     cfg.attrs = attr;
     cfg.numAttrs = 1;
-    cudaLaunchKernelEx(&cfg, func, args...);
+    cudaError_t err = cudaLaunchKernelEx(&cfg, func, args...);
+    TORCH_CHECK(err == cudaSuccess, "cudaLaunchKernelEx failed: ", cudaGetErrorString(err));
 }
 
 __device__ __forceinline__ void fwht16_1thread(float v[16]) {
@@ -273,7 +276,11 @@ __global__ void ep_nvfp4_p2p_dispatch_kernel(
     int64_t off_src, int64_t off_tdone, int64_t off_dflag
 ) {
     int token = blockIdx.x;
-    if (token >= tokens) return;
+    pdl_wait();
+    if (token >= tokens) {
+        pdl_launch_dependents();
+        return;
+    }
     int tid = threadIdx.x; // 224 threads (16 elems/thread = 3584)
     int lane = tid & 31;
     __shared__ uint32_t s_mask;
@@ -538,6 +545,57 @@ __global__ void ep_par_scatter_slots_kernel(
     }
 }
 
+__global__ void ep_count_only_fast_kernel(
+    const int32_t* __restrict__ ids,
+    int32_t* __restrict__ offs,
+    int rows, int topk, int ids_stride, int local_offset, int E
+) {
+    __shared__ int32_t s_cnt[4][128];
+    __shared__ int32_t s_warp_tot[4];
+    int tid = threadIdx.x; // 512 threads (16 warps)
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int bank = warp & 3;
+
+    s_cnt[tid >> 7][tid & 127] = 0;
+    __syncthreads();
+
+    int total = rows * topk;
+    int total4 = total >> 2;
+    int topk4 = topk >> 2;
+    for (int i = tid; i < total4; i += blockDim.x) {
+        int rr = i / topk4;
+        int kk = (i % topk4) << 2;
+        int4 v = *reinterpret_cast<const int4*>(ids + (int64_t)rr * ids_stride + kk);
+        int e0 = v.x - local_offset, e1 = v.y - local_offset, e2 = v.z - local_offset, e3 = v.w - local_offset;
+        if ((unsigned)e0 < (unsigned)E) atomicAdd(&s_cnt[bank][e0], 1);
+        if ((unsigned)e1 < (unsigned)E) atomicAdd(&s_cnt[bank][e1], 1);
+        if ((unsigned)e2 < (unsigned)E) atomicAdd(&s_cnt[bank][e2], 1);
+        if ((unsigned)e3 < (unsigned)E) atomicAdd(&s_cnt[bank][e3], 1);
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        int c = (tid < E) ? (s_cnt[0][tid] + s_cnt[1][tid] + s_cnt[2][tid] + s_cnt[3][tid]) : 0;
+        int inc = c;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            int n = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+            if (lane >= off) inc += n;
+        }
+        if (lane == 31) s_warp_tot[warp] = inc;
+        s_cnt[0][tid] = inc - c;
+    }
+    __syncthreads();
+    if (tid <= E) {
+        int w_base = 0;
+        if (warp >= 1) w_base += s_warp_tot[0];
+        if (warp >= 2) w_base += s_warp_tot[1];
+        if (warp >= 3) w_base += s_warp_tot[2];
+        offs[tid] = s_cnt[0][tid] + w_base;
+    }
+}
+
 inline void launch_count_and_scan(
     const int32_t* ids, int32_t* offs, int32_t* slot_idx, int32_t* blk_cnts,
     int rows, int topk, int ids_stride, int local_offset, int E, int max_pairs, cudaStream_t stream, bool use_pdl
@@ -550,14 +608,18 @@ inline void launch_count_and_scan(
         } else {
             ep_count_and_scan_fast_kernel<<<1, 512, 0, stream>>>(
                 ids, offs, slot_idx, rows, topk, ids_stride, local_offset, E, max_pairs);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
         }
     } else {
         int num_blocks = min(MAX_SCAN_BLOCKS, (total + 511) / 512);
         int chunk = (total + num_blocks - 1) / num_blocks;
         ep_par_hist_kernel<<<num_blocks, 256, 0, stream>>>(ids, blk_cnts, total, topk, ids_stride, local_offset, E, chunk);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
         ep_par_scan_kernel<<<1, 128, 0, stream>>>(blk_cnts, offs, num_blocks, E, max_pairs);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
         ep_par_scatter_slots_kernel<<<num_blocks, 256, 0, stream>>>(
             ids, blk_cnts, slot_idx, total, topk, ids_stride, local_offset, E, chunk, max_pairs);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 }
 
@@ -884,15 +946,15 @@ __global__ void ep_fused_unpermute_combine_rmsnorm_kernel(
         }
     }
     __syncthreads();
-    if (cta >= waiters) {
-        // Zero any pad rows if m_pad > tokens
-        if (emit_fp8) {
-            for (int t = tokens + (cta - waiters); t < m_pad; t += max(1, grid - waiters)) {
-                uint4 z = make_uint4(0u, 0u, 0u, 0u);
-                reinterpret_cast<uint4*>(q_fp8_out + (int64_t)t * kLatent)[tid] = z;
-                if (lane == 0) s_ue8m0_out[(int64_t)t * s_stride_m + (int64_t)warp * s_stride_k] = 0x7F7F7F7F;
-            }
+    // Zero any pad rows if m_pad > tokens across all CTAs (works for all tokens, including tokens >= grid).
+    if (emit_fp8 && m_pad > tokens) {
+        for (int t = tokens + cta; t < m_pad; t += grid) {
+            uint4 z = make_uint4(0u, 0u, 0u, 0u);
+            reinterpret_cast<uint4*>(q_fp8_out + (int64_t)t * kLatent)[tid] = z;
+            if (lane == 0) s_ue8m0_out[(int64_t)t * s_stride_m + (int64_t)warp * s_stride_k] = 0x7F7F7F7F;
         }
+    }
+    if (cta >= waiters) {
         pdl_launch_dependents();
         return;
     }
@@ -1244,6 +1306,9 @@ void ep_nvfp4_p2p_dispatch(
     int64_t off_x, int64_t off_ids, int64_t off_weights,
     int64_t off_src, int64_t off_tdone, int64_t off_dflag
 ) {
+    TORCH_CHECK(latent.size(1) == kLatent, "ep_nvfp4_p2p_dispatch: expected D=", kLatent, ", got ", latent.size(1));
+    TORCH_CHECK(ids.size(1) == kTopK && weights.size(1) == kTopK, "ep_nvfp4_p2p_dispatch: expected topk=", kTopK);
+    TORCH_CHECK(ranks >= 1 && ranks <= 8 && rank >= 0 && rank < ranks, "ep_nvfp4_p2p_dispatch: invalid rank/ranks");
     int tokens = (int)latent.size(0);
     if (tokens == 0) return;
     auto stream = at::cuda::getCurrentCUDAStream(latent.device().index()).stream();
@@ -1256,6 +1321,43 @@ void ep_nvfp4_p2p_dispatch(
     );
 }
 
+void ep_count_local_pairs(
+    torch::Tensor ids, torch::Tensor offs, torch::Tensor blk_cnts,
+    int64_t local_offset, int64_t E
+) {
+    int rows = (int)ids.size(0);
+    int topk = (int)ids.size(1);
+    TORCH_CHECK(E >= 1 && E <= 127, "ep_count_local_pairs: E must be in [1, 127], got ", E);
+    TORCH_CHECK(topk == kTopK, "ep_count_local_pairs: expected topk=", kTopK, ", got ", topk);
+    TORCH_CHECK(offs.size(0) >= E + 1, "ep_count_local_pairs: offs too small");
+    if (rows == 0) {
+        offs.narrow(0, 0, E + 1).zero_();
+        return;
+    }
+    int total = rows * topk;
+    auto stream = at::cuda::getCurrentCUDAStream(ids.device().index()).stream();
+    if (rows <= 1536 && (total & 3) == 0) {
+        ep_count_only_fast_kernel<<<1, 512, 0, stream>>>(
+            ids.data_ptr<int32_t>(), offs.data_ptr<int32_t>(),
+            rows, topk, (int)ids.stride(0), (int)local_offset, (int)E
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else {
+        int num_blocks = min(MAX_SCAN_BLOCKS, (total + 511) / 512);
+        int chunk = (total + num_blocks - 1) / num_blocks;
+        ep_par_hist_kernel<<<num_blocks, 256, 0, stream>>>(
+            ids.data_ptr<int32_t>(), blk_cnts.data_ptr<int32_t>(),
+            total, topk, (int)ids.stride(0), (int)local_offset, (int)E, chunk
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        ep_par_scan_kernel<<<1, 128, 0, stream>>>(
+            blk_cnts.data_ptr<int32_t>(), offs.data_ptr<int32_t>(),
+            num_blocks, (int)E, INT_MAX
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+}
+
 void ep_nvfp4_p2p_permute(
     torch::Tensor pkt_in, torch::Tensor ids,
     torch::Tensor offs, torch::Tensor slot_idx,
@@ -1265,6 +1367,16 @@ void ep_nvfp4_p2p_permute(
     int rows = (int)ids.size(0);
     int topk = (int)ids.size(1);
     int max_pairs = (int)x_perm_fp4.size(0);
+    TORCH_CHECK(E >= 1 && E <= 127, "ep_nvfp4_p2p_permute: E must be in [1, 127], got ", E);
+    TORCH_CHECK(topk == kTopK, "ep_nvfp4_p2p_permute: expected topk=", kTopK, ", got ", topk);
+    TORCH_CHECK(D == kLatent, "ep_nvfp4_p2p_permute: expected D=", kLatent, ", got ", D);
+    TORCH_CHECK(offs.size(0) >= E + 1, "ep_nvfp4_p2p_permute: offs too small");
+    TORCH_CHECK(pkt_in.size(1) >= kNvfp4PktStride, "ep_nvfp4_p2p_permute: pkt_in stride too small");
+    TORCH_CHECK(max_pairs >= 1, "ep_nvfp4_p2p_permute: max_pairs must be >= 1");
+    if (rows == 0) {
+        offs.narrow(0, 0, E + 1).zero_();
+        return;
+    }
     auto stream = at::cuda::getCurrentCUDAStream(ids.device().index()).stream();
     launch_count_and_scan(
         ids.data_ptr<int32_t>(), offs.data_ptr<int32_t>(), slot_idx.data_ptr<int32_t>(),
@@ -1283,6 +1395,7 @@ void ep_nvfp4_p2p_permute(
             x_perm_fp4.data_ptr<uint8_t>(), sf_perm_i32.data_ptr<int32_t>(), tok_sc_out.data_ptr<float>(),
             rows, topk, (int)D, (int)pkt_in.size(1)
         );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 }
 
@@ -1290,12 +1403,15 @@ void ep_bf16_to_nvfp4_pack(torch::Tensor x_bf16, torch::Tensor packed_out) {
     int rows = (int)x_bf16.size(0);
     int D = (int)x_bf16.size(1);
     int pack_stride = (int)packed_out.size(1);
+    TORCH_CHECK(D == kLatent, "ep_bf16_to_nvfp4_pack: expected D=", kLatent, ", got ", D);
+    TORCH_CHECK(pack_stride >= kNvfp4PktStride, "ep_bf16_to_nvfp4_pack: pack_stride too small");
     if (rows == 0) return;
     auto stream = at::cuda::getCurrentCUDAStream(x_bf16.device().index()).stream();
     ep_bf16_to_nvfp4_pack_kernel<<<rows, D >> 4, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(x_bf16.data_ptr<at::BFloat16>()),
         packed_out.data_ptr<uint8_t>(), rows, D, pack_stride
     );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 
@@ -1306,6 +1422,9 @@ void ep_bf16_to_nvfp4_pack_fused(
     int T_max = (int)packed_out.size(0);
     int D = (int)x_bf16.size(1);
     int pack_stride = (int)packed_out.size(1);
+    TORCH_CHECK(D == kLatent, "ep_bf16_to_nvfp4_pack_fused: expected D=", kLatent, ", got ", D);
+    TORCH_CHECK(ti.size(1) == kTopK && tw.size(1) == kTopK, "ep_bf16_to_nvfp4_pack_fused: expected topk=", kTopK);
+    TORCH_CHECK(pack_stride >= 2176, "ep_bf16_to_nvfp4_pack_fused: pack_stride < 2176");
     if (T_max == 0) return;
     auto stream = at::cuda::getCurrentCUDAStream(packed_out.device().index()).stream();
     ep_bf16_to_nvfp4_pack_fused_kernel<<<T_max, D >> 4, 0, stream>>>(
@@ -1313,6 +1432,7 @@ void ep_bf16_to_nvfp4_pack_fused(
         ti.data_ptr<int32_t>(), tw.data_ptr<float>(),
         packed_out.data_ptr<uint8_t>(), T_valid, T_max, D, pack_stride
     );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void fused_situ_mul_nvfp4_r16_turbo(
@@ -1322,6 +1442,8 @@ void fused_situ_mul_nvfp4_r16_turbo(
 ) {
     int I = (int)gu.size(1) >> 1;
     int E = (int)offs.size(0) - 1;
+    TORCH_CHECK(I == 3072, "fused_situ_mul_nvfp4_r16_turbo: expected I=3072, got ", I);
+    TORCH_CHECK(E >= 1 && E <= 127, "fused_situ_mul_nvfp4_r16_turbo: E must be in [1, 127], got ", E);
     int blocks = (int)std::min<int64_t>(grid_lim, a_fp4.size(0));
     if (blocks <= 0) return;
     auto stream = at::cuda::getCurrentCUDAStream(gu.device().index()).stream();
@@ -1338,6 +1460,7 @@ void fused_situ_mul_nvfp4_r16_turbo(
             offs.data_ptr<int32_t>(), E,
             a_fp4.data_ptr<uint8_t>(), a_sf_i32.data_ptr<int32_t>(), a_tok_sc.data_ptr<float>(), I
         );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 }
 
@@ -1350,6 +1473,9 @@ void ep_fused_unpermute_combine_rmsnorm(
     int64_t off_cdone, int64_t off_seen, int64_t off_cflag,
     double eps, int64_t emit_fp8
 ) {
+    TORCH_CHECK(y_perm.size(1) == kLatent, "ep_fused_unpermute_combine_rmsnorm: expected D=", kLatent);
+    TORCH_CHECK(slot_idx.size(1) == kTopK && own_ids.size(1) == kTopK, "ep_fused_unpermute_combine_rmsnorm: expected topk=", kTopK);
+    TORCH_CHECK(ranks >= 1 && ranks <= 8 && rank >= 0 && rank < ranks, "ep_fused_unpermute_combine_rmsnorm: invalid rank/ranks");
     int grid = (tokens > 64) ? 148 : 128;
     auto stream = at::cuda::getCurrentCUDAStream(y_perm.device().index()).stream();
     int s_sm = (emit_fp8 != 0) ? (int)s_ue8m0_out.stride(0) : 0;
@@ -1377,6 +1503,9 @@ void ep_weighted_unpermute_bf16(
     int rows = (int)slot_idx.size(0);
     int topk = (int)slot_idx.size(1);
     int D = (int)out_bf16.size(1);
+    TORCH_CHECK(topk == kTopK, "ep_weighted_unpermute_bf16: expected topk=", kTopK, ", got ", topk);
+    TORCH_CHECK(D == kLatent, "ep_weighted_unpermute_bf16: expected D=", kLatent, ", got ", D);
+    if (rows == 0) return;
     auto stream = at::cuda::getCurrentCUDAStream(y_perm.device().index()).stream();
     ep_weighted_unpermute_bf16_kernel<<<rows, D >> 4, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(y_perm.data_ptr<at::BFloat16>()),
@@ -1384,6 +1513,7 @@ void ep_weighted_unpermute_bf16(
         reinterpret_cast<__nv_bfloat16*>(out_bf16.data_ptr<at::BFloat16>()),
         rows, topk, (int)weights.stride(0), D, (int)skip_empty
     );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void quant_nvfp4_b5_r16_from_mxfp4(
@@ -1401,6 +1531,7 @@ void quant_nvfp4_b5_r16_from_mxfp4(
         w_pk.data_ptr<uint8_t>(), w_sc.data_ptr<uint8_t>(), g_sc.data_ptr<float>(),
         q_out.data_ptr<int32_t>(), sc_out.data_ptr<uint8_t>(), E, N, K, (int)bits
     );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void quant_bf16_to_mxfp4_mse3(torch::Tensor w_bf16, torch::Tensor w_fp4_out, torch::Tensor w_sf_out) {
@@ -1414,10 +1545,12 @@ void quant_bf16_to_mxfp4_mse3(torch::Tensor w_bf16, torch::Tensor w_fp4_out, tor
         reinterpret_cast<const __nv_bfloat16*>(w_bf16.data_ptr<at::BFloat16>()),
         w_fp4_out.data_ptr<uint8_t>(), w_sf_out.data_ptr<uint8_t>(), N, K
     );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("ep_nvfp4_p2p_dispatch", &ep_nvfp4_p2p_dispatch);
+    m.def("ep_count_local_pairs", &ep_count_local_pairs);
     m.def("ep_nvfp4_p2p_permute", &ep_nvfp4_p2p_permute);
     m.def("ep_bf16_to_nvfp4_pack", &ep_bf16_to_nvfp4_pack);
     m.def("ep_bf16_to_nvfp4_pack_fused", &ep_bf16_to_nvfp4_pack_fused);

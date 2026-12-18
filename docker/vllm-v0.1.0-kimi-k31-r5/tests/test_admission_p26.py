@@ -163,6 +163,33 @@ def test_long_reject_all_and_decode_exempt():
     assert sch.admit(c, FakeReq("D1", 128000, kvp={"do_remote_prefill": True})) is None
 
 
+def test_cutoff_zero_disables_long_classification():
+    sch, c = FakeSched(prefix_enabled=False), ctl(
+        s=200000, l=1, cutoff=0, y=1, reject_all=True
+    )
+    assert sch.admit(c, FakeReq("r1", 100000)) is None
+    assert sch.requests["r1"].p26_long is False
+    assert sch.admit(c, FakeReq("r2", 50000)) is None
+    assert sch.requests["r2"].p26_long is False
+    assert sch.admit(c, FakeReq("r3", 60000)) == A.REASON_SHORT
+
+
+def test_core_verdict_exception_fails_open():
+    from vllm.v1.engine.core import EngineCoreProc
+
+    proc = object.__new__(EngineCoreProc)
+    proc.scheduler = FakeSched()
+
+    class BrokenAdmission:
+        enabled = True
+
+        def verdict(self, sched, req):
+            raise RuntimeError("boom")
+
+    proc._p26_admission = BrokenAdmission()
+    assert proc._check_add_admission(FakeReq("r-boom", 1024)) is True
+
+
 def test_collector_admit_ack_and_rejection_wakeup():
     from vllm.exceptions import EngineOverloadedError
     from vllm.sampling_params import RequestOutputKind
@@ -176,8 +203,12 @@ def test_collector_admit_ack_and_rejection_wakeup():
         assert q._admit_exc is None
 
         q2 = RequestOutputCollector(RequestOutputKind.DELTA, "r2")
+        q2._admit_n = 2
         q2._admit_remaining = 2
         q2.notify_admitted()
+        assert not q2.admitted.is_set()
+        # Early non-error output from child 0 must not wake admitted before child 1 acks.
+        q2.put(SimpleNamespace(finished=False))
         assert not q2.admitted.is_set()
         q2.notify_admitted()
         assert q2.admitted.is_set()
@@ -428,5 +459,152 @@ def test_completion_multiprompt_aborts_started_on_429():
         # run its finally block; abort() must be called explicitly with its ID.
         assert closed_unstarted == []
         assert aborted == ["cmpl-multi-0"]
+
+    asyncio.run(_run())
+
+
+def test_admitted_stream_aborts_when_never_iterated_aclose_and_gc(monkeypatch):
+    import gc
+
+    from vllm.sampling_params import RequestOutputKind
+    from vllm.v1.engine.async_llm import AsyncLLM
+    from vllm.v1.engine.output_processor import RequestOutputCollector
+
+    monkeypatch.setenv("VLLM_ADMIT_ROLE", "prefill")
+    monkeypatch.setenv("VLLM_ADMIT_SHORT_MAX_TOKENS", "28672")
+
+    async def _run():
+        aborted = []
+
+        class FakeAsyncLLM(AsyncLLM):
+            def __init__(self):
+                self.vllm_config = SimpleNamespace(kv_transfer_config=None)
+                self.log_requests = False
+
+            async def add_request(self, request_id, *args, **kw):
+                q = RequestOutputCollector(RequestOutputKind.DELTA, request_id)
+                q.notify_admitted()
+                return q
+
+            async def abort(self, request_id, internal=False):
+                aborted.append((request_id, internal))
+
+        llm = FakeAsyncLLM()
+
+        # 1. Explicit aclose() before first __anext__() aborts immediately.
+        gen1 = await llm.start_generate("p", SimpleNamespace(n=1), "r-aclose")
+        await gen1.aclose()
+        assert ("r-aclose", True) in aborted
+
+        # 2. Dropping un-iterated stream without aclose() aborts via __del__.
+        gen2 = await llm.start_generate("p", SimpleNamespace(n=1), "r-gc")
+        del gen2
+        gc.collect()
+        await asyncio.sleep(0.02)
+        assert ("r-gc", True) in aborted
+
+    asyncio.run(_run())
+
+
+def test_dp_retry_routes_around_overloaded_rank(monkeypatch):
+    from vllm.exceptions import EngineOverloadedError
+    from vllm.outputs import RequestOutput
+    from vllm.sampling_params import RequestOutputKind
+    from vllm.v1.engine.async_llm import AsyncLLM
+    from vllm.v1.engine.output_processor import RequestOutputCollector
+
+    monkeypatch.setenv("VLLM_ADMIT_ROLE", "prefill")
+    monkeypatch.setenv("VLLM_ADMIT_LONG_MAX_INFLIGHT", "1")
+
+    async def _run():
+        attempts = []
+        aborted = []
+        recorded = []
+
+        class FakeDPAsyncLLM(AsyncLLM):
+            def __init__(self, busy_ranks):
+                self.vllm_config = SimpleNamespace(kv_transfer_config=None)
+                self.log_requests = False
+                self.busy_ranks = set(busy_ranks)
+                self.engine_core = SimpleNamespace(
+                    core_engines=[b"e0", b"e1", b"e2", b"e3"],
+                    lb_engines=[[1, 1, 0.2], [0, 0, 0.0], [0, 1, 0.1], [2, 0, 0.3]],
+                    shutdown=lambda **kw: None,
+                )
+
+            async def add_request(self, request_id, *args, data_parallel_rank=None, **kw):
+                rank = 0 if data_parallel_rank is None else data_parallel_rank
+                attempts.append((request_id, data_parallel_rank, rank))
+                q = RequestOutputCollector(RequestOutputKind.DELTA, request_id)
+                if rank in self.busy_ranks:
+                    q._admit_engine_index = rank
+                    q.put(EngineOverloadedError(A.REASON_LONG))
+                else:
+                    q.notify_admitted()
+                    q.put(RequestOutput(request_id, None, [], None, [], finished=True))
+                return q
+
+            async def abort(self, request_id, internal=False):
+                aborted.append((request_id, internal))
+
+            def _record_admission_rejection(self, reason):
+                recorded.append(reason)
+
+        # Rank 0 busy, rank 1 idle -> stream start_generate retries rank 1 and succeeds with 0 recorded 429s.
+        llm = FakeDPAsyncLLM(busy_ranks={0})
+        gen = await llm.start_generate("p", SimpleNamespace(n=1), "r-stream")
+        items = [x async for x in gen]
+        assert len(items) == 1
+        assert [r for _, _, r in attempts] == [0, 1]
+        assert recorded == []
+
+        # Non-streaming generate() also retries onto idle rank 1.
+        attempts.clear()
+        items2 = [x async for x in llm.generate("p", SimpleNamespace(n=1), "r-nonstream")]
+        assert len(items2) == 1
+        assert [r for _, _, r in attempts] == [0, 1]
+        assert recorded == []
+
+        # All 4 ranks busy -> tries every rank once, records 1 rejection, raises 429.
+        attempts.clear()
+        llm_full = FakeDPAsyncLLM(busy_ranks={0, 1, 2, 3})
+        with pytest.raises(EngineOverloadedError) as exc_info:
+            await llm_full.start_generate("p", SimpleNamespace(n=1), "r-full")
+        assert exc_info.value.reason == A.REASON_LONG
+        assert sorted(r for _, _, r in attempts) == [0, 1, 2, 3]
+        assert recorded == [A.REASON_LONG]
+
+    asyncio.run(_run())
+
+
+def test_responses_full_generator_handles_overload_for_background():
+    from vllm.entrypoints.openai.responses.serving import OpenAIServingResponses
+    from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+    from vllm.exceptions import EngineOverloadedError
+
+    async def _failing_gen():
+        raise EngineOverloadedError(A.REASON_LONG)
+        yield  # pragma: no cover
+
+    class DummyRespServing(OpenAIServingResponses):
+        def __init__(self):
+            pass
+
+        async def _initialize_tool_sessions(self, *args, **kw):
+            pass
+
+    async def _run():
+        srv = DummyRespServing()
+        res = await srv.responses_full_generator(
+            request=SimpleNamespace(),
+            sampling_params=SimpleNamespace(),
+            result_generator=_failing_gen(),
+            context=SimpleNamespace(),
+            model_name="m",
+            tokenizer=None,
+            request_metadata=None,
+        )
+        assert isinstance(res, ErrorResponse)
+        assert res.error.code == 429
 
     asyncio.run(_run())

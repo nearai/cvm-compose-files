@@ -42,7 +42,7 @@ pinned OpenSSL and glibc versions. Upstream numbers are vllm-project/vllm pull r
 | 32-kimi-unpruned-dep8-sub4bit | adds opt-in load-time mixed 3-bit and 2-bit NVFP4 MoE quantization for unpruned 896-expert checkpoints (`KIMI_DEP8_NF3_UNPRUNED=1`), pure FP8 fused split-SiLU and RMSNorm kernels, W4A8 MSE3 scale search, edge-layer W4A8 scopes (`attn_edge14`), and post-capture CUDA cache flush | NEAR |
 | 33-humming-mixed-width | patches the base image's `humming` (`0.1.18`) package in place with single-pass mixed 3-bit/2-bit SM100 UMMA grouped GEMM support (`use_mixed_b3_b2`) | NEAR |
 | 34-kimi-dep8-lora-compat | preserves Multi-LoRA (`--enable-lora` targeting `o_proj`, `routed_expert_up_proj`, `down_proj`) under unpruned DEP8 (`KIMI_DEP8_NF3_UNPRUNED=1`) and `w34` FP8/W4A8 by keeping MoE projections as standard `LinearBase` modules, disabling `w46c` KDA `o_proj` bypass, initializing SM100 PDL `EpRouted` in `KimiK3ModelState` when `--enable-lora` disables `specialized_decode`, and routing `KimiMoE.forward` through `EpRouted` + LoRA-wrapped `shared_experts`/`routed_expert_up_proj` | NEAR |
-| 35-class-admission-429 | adds opt-in class- and cache-aware per-rank HTTP `429` admission control (`VLLM_ADMIT_*`, off unless enabled by role and limit), separating short/warm requests from cold long requests (`> VLLM_ADMIT_LONG_CUTOFF_TOKENS` uncached tokens), yielding incoming cold longs to queued shorts, acknowledging admission before prefill so streaming and non-streaming `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, and `/v1/responses` return HTTP `429` with `Retry-After` without delaying SSE keep-alive, and exposing `vllm:admission_rejections` Prometheus counters | NEAR |
+| 35-class-admission-429 | adds opt-in class- and cache-aware per-rank HTTP `429` admission control (`VLLM_ADMIT_*`, off unless enabled by role and limit), separating short/warm requests from cold long requests (`> VLLM_ADMIT_LONG_CUTOFF_TOKENS` uncached tokens), yielding incoming cold longs to queued shorts, retrying untried DP ranks before returning `429` when `data_parallel_rank` is unset, acknowledging admission before prefill with drop-safe stream abort so streaming and non-streaming `/v1/chat/completions`, `/v1/completions`, `/v1/messages`, and `/v1/responses` return HTTP `429` with `Retry-After` without delaying SSE keep-alive, and exposing `vllm:admission_rejections` Prometheus counters | NEAR |
 
 ## Environment variables
 
@@ -74,11 +74,18 @@ switches added in patches `23-35`:
 | `VLLM_KIMI_K3_NAN_CANARY` | `0` | `1` runs post-capture finite checks on sample layers for `VLLM_KIMI_K3_NAN_CANARY_STEPS` steps |
 | `KIMI_DEP8_NF3_UNPRUNED` | `0` | `1` enables load-time mixed 3-bit and 2-bit NVFP4 MoE quantization for unpruned 896-expert checkpoints (auto-detects pre-quantized `dep8_prequant/manifest.json` shards when present for fast direct GPU loading) |
 | `KIMI_DEP8_PREQUANT_DIR` | auto | optional explicit path to `dep8_prequant/` directory containing `manifest.json` and `ep{0..7}_g{00..07}.safetensors` (otherwise auto-detected under `<model_dir>/dep8_prequant`) |
+| `KIMI_DEP8_VERIFY_SHARD_SHA256` | `0` | `1` verifies full SHA-256 digests of pre-quantized `dep8_prequant/` shards against `manifest.json` on load (shard byte lengths and `schedule_sha256` are always checked) |
 | `KIMI_DEP8_NF3_LPT_PERM` | bundled | path to the per-layer EP8 mixed-bit schedule (bundled at `/usr/share/nearai/vllm-v0.1.0-kimi-k31-r5/ep8-perm/unpruned_lpt_schedule.json`) |
-| `KIMI_DEP8_OPS_SO` | bundled | path to the compiled SM100 PDL CUDA extension (bundled at `/usr/share/nearai/vllm-v0.1.0-kimi-k31-r5/unpruned-runtime/dep8_v24_ops.so`) |
+| `KIMI_DEP8_NF3_SM100_TUNE` | `1` | `1` enables per-tier SM100 UMMA grouped GEMM tile schedules (`0` falls back to default Humming heuristics) |
+| `KIMI_DEP8_NF3_PREFILL_CHUNK` | `24576` | token chunk size for eager DEP8 NVFP4 prefill (single-pass when `>= total_rows`) |
+| `VLLM_MODEL_REVISION` | unset | optional HuggingFace revision override used when locating local `dep8_prequant/` snapshots (defaults to `--revision`) |
+| `VLLM_KIMI_K3_W37_EP_ROUTED` | `0` | `1` enables direct NVLink P2P `EpRouted` decode path on DEP8 |
+| `VLLM_KIMI_K3_W37_EP_ROUTED_PREWARM` | `1,8,16,32,64,80,96,128,160` | comma-separated token buckets prewarmed on `EpRouted` initialization |
+| `VLLM_KIMI_K3_W37_EP_ROUTED_SELFTEST` | `1` | `1` runs startup cosine-similarity verification across `EpRouted` tiers (`0` skips) |
+| `VLLM_KIMI_K3_W45F_FUSED_SPLIT_SILU` | `1` | `1` enables pure-FP8 fused split-SiLU quantization in `w34` / `w45` paths |
 | `VLLM_KIMI_K3_W34_MSE3` | `1` | `1` enables 3-neighbor MSE scale search for load-time W4A8 quantization |
 | `VLLM_ADMIT_ROLE` | `auto` | admission control role (`off` disables; `prefill` enables per-rank HTTP `429` admission; `auto` enables only when `kv_transfer_config.is_kv_producer` is true) |
-| `VLLM_ADMIT_LONG_CUTOFF_TOKENS` | `65536` | uncached prompt-token threshold above which a request is classified as cold long |
+| `VLLM_ADMIT_LONG_CUTOFF_TOKENS` | `65536` | uncached prompt-token threshold above which a request is classified as cold long (`0` disables long classification) |
 | `VLLM_ADMIT_SHORT_MAX_TOKENS` | `0` | per-rank cap on remaining uncached tokens across short/warm requests (`0` disables short budget) |
 | `VLLM_ADMIT_LONG_MAX_INFLIGHT` | `0` | per-rank cap on concurrent in-flight cold long requests (`0` disables long count cap) |
 | `VLLM_ADMIT_LONG_YIELD_SHORT_TOKENS` | `0` | shed incoming cold longs when queued short uncached tokens exceed this per-rank watermark (`0` disables) |
@@ -118,22 +125,3 @@ all of them. The image needs no Python package upgrades.
 than `0.7.3.dev20261102`, dry-runs and applies the patches in order, and checks every touched file
 against `PATCHED-FILES.sha256`. Publish with
 `.github/workflows/publish-vllm-v0.1.0-kimi-k31-r5.yaml` from a merged commit on main.
-
-### Confidential-computing deployment notes for unpruned 896-expert DEP8
-
-- The bundled `ep8-perm/unpruned_lpt_schedule.json` configures mixed 3-bit and 2-bit routed MoE
-  layers (`4x112` anchor layers `L1,L2,L91,L92`, `28x36` high-sensitivity layers, and `60x24`
-  remaining layers; zero pure-2-bit layers) for full `327,680`-token NVFP4 MLA + KDA/Mamba KV
-  cache (`--kv-cache-memory-bytes 7355131494`, `--max-num-seqs 20`).
-- Set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,garbage_collection_threshold:0.8` to avoid
-  legacy power-of-2 allocator slab rounding across the unpruned weight tensors.
-- Runtime switches for confidential-computing DEP8: `VLLM_CONFIDENTIAL_COMPUTE=1`,
-  `VLLM_DISABLE_UVA=1`, `VLLM_KIMI_K3_W41_SPIN_US=200`, `--max-num-seqs 20`,
-  `--max-num-batched-tokens 5120`, `KIMI_DEP8_NF3_PREFILL_CHUNK=40960`,
-  `VLLM_KIMI_K3_W34_PREWARM_MAX_M=5120`, `VLLM_KIMI_K3_W34F_ROUTER_OVERLAP_MAX_T=5120`,
-  `VLLM_KIMI_K3_W45_OVERLAP_SD_MAX_T=5120`, `VLLM_KIMI_K3_W45_PREFILL_TBO=0`,
-  `VLLM_KIMI_K3_W45_PREFILL_FP8_DSA_PROJ=kv_inplace`, `TORCH_SYMM_MEM_DISABLE_MULTICAST=1`,
-  `NCCL_NVLS_ENABLE=0`, and `VLLM_KIMI_K3_W37_EP_ROUTED=1`.
-- Multi-LoRA co-hosting on DEP8 uses `--enable-lora --max-loras 1 --max-cpu-loras 1 --max-lora-rank 8
-  --lora-target-modules o_proj routed_expert_up_proj down_proj` with `--lora-modules` and
-  `"enable_adaptive_verification": false` in `--speculative-config`.

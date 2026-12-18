@@ -1,8 +1,10 @@
 """Unpruned Kimi-K3.1 DEP8 mixed 3-bit and 2-bit NVFP4(E4M3/16) runtime with SM100 PDL P2P ops."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import logging
 import os
 import sys
 from typing import Any
@@ -10,12 +12,12 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+_logger = logging.getLogger(__name__)
+
 _SHARE_DIR = "/usr/share/nearai/vllm-v0.1.0-kimi-k31-r5"
-_RT_DIR = os.environ.get("KIMI_DEP8_RUNTIME_DIR", f"{_SHARE_DIR}/unpruned-runtime")
-_HUM_DIR = os.environ.get("KIMI_DEP8_HUMMING_DIR", "")
-for _p in (_HUM_DIR, _RT_DIR):
-    if _p and os.path.isdir(_p) and _p not in sys.path:
-        sys.path.insert(0, _p)
+_RT_DIR = f"{_SHARE_DIR}/unpruned-runtime"
+if os.path.isdir(_RT_DIR) and _RT_DIR not in sys.path:
+    sys.path.insert(0, _RT_DIR)
 
 os.environ.setdefault("HUMMING_CACHE_DIR", "/root/.cache/vllm/humming")
 
@@ -27,14 +29,6 @@ from humming.schema import HummingInputSchema, HummingWeightSchema
 from humming.transform import prepare_layer_config, transform_humming_tensors
 from humming.tune import get_heuristics_config
 
-_DEP8_OPS = None
-_HUMMING_LOCKS = None
-_TC_CACHE: dict[tuple[int, int, int, int, int, int], str | None] = {}
-_WS = None
-_BIAS_PERM_CACHE: dict[int, tuple[list[int], list[int]]] | None = None
-_GLOBAL_PLAN_CACHE: dict[int, tuple[int, int]] | None = None
-_LAYER_CONFIGS: dict[tuple[str, int, int, int], tuple[LayerConfig, LayerConfig, str, str]] = {}
-_STAGING: dict[int, dict[str, Any]] = {}
 _PREQUANT_CACHE: dict[str, Any] = {}
 _PREQUANT_LAYERS: dict[int, dict[str, torch.Tensor | None]] = {}
 
@@ -81,9 +75,8 @@ _CC_GROUPED_STR = json.dumps({"gemm_type": "grouped_contiguous"})
 def _get_dep8_ops():
     global _OPS
     if _OPS is None:
-        so = os.environ.get("KIMI_DEP8_OPS_SO", f"{_RT_DIR}/dep8_v24_ops.so")
-        mod_name = os.path.splitext(os.path.basename(so))[0]
-        sp = importlib.util.spec_from_file_location(mod_name, so)
+        so = f"{_RT_DIR}/dep8_v24_ops.so"
+        sp = importlib.util.spec_from_file_location("dep8_v24_ops", so)
         m = importlib.util.module_from_spec(sp)
         sp.loader.exec_module(m)
         _OPS = m
@@ -211,11 +204,21 @@ def _get_layer_configs(mode: str, num_e: int, device: torch.device):
     return val
 
 
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _resolve_prequant_dir(model_dir: str) -> str | None:
     if "dir" in _PREQUANT_CACHE:
         return _PREQUANT_CACHE["dir"]
     cand = os.environ.get("KIMI_DEP8_PREQUANT_DIR", "").strip()
-    if cand and os.path.isfile(os.path.join(cand, "manifest.json")):
+    if cand:
+        if not os.path.isfile(os.path.join(cand, "manifest.json")):
+            raise FileNotFoundError(f"KIMI_DEP8_PREQUANT_DIR={cand!r} is missing manifest.json")
         _PREQUANT_CACHE["dir"] = cand
         return cand
     if model_dir:
@@ -223,24 +226,29 @@ def _resolve_prequant_dir(model_dir: str) -> str | None:
         if os.path.isfile(os.path.join(local_pq, "manifest.json")):
             _PREQUANT_CACHE["dir"] = local_pq
             return local_pq
-        try:
-            from huggingface_hub import snapshot_download
-            rev = os.environ.get("VLLM_MODEL_REVISION", "").strip() or None
-            if rev is None:
-                for i, arg in enumerate(sys.argv):
-                    if arg == "--revision" and i + 1 < len(sys.argv):
-                        rev = sys.argv[i + 1]
-                        break
-                    if arg.startswith("--revision="):
-                        rev = arg.split("=", 1)[1]
-                        break
-            snap = snapshot_download(model_dir, revision=rev, local_files_only=True)
-            snap_pq = os.path.join(snap, "dep8_prequant")
-            if os.path.isfile(os.path.join(snap_pq, "manifest.json")):
-                _PREQUANT_CACHE["dir"] = snap_pq
-                return snap_pq
-        except Exception:
-            pass
+        if not os.path.isdir(model_dir):
+            try:
+                from huggingface_hub import snapshot_download
+                rev = os.environ.get("VLLM_MODEL_REVISION", "").strip() or None
+                if rev is None:
+                    for i, arg in enumerate(sys.argv):
+                        if arg == "--revision" and i + 1 < len(sys.argv):
+                            rev = sys.argv[i + 1]
+                            break
+                        if arg.startswith("--revision="):
+                            rev = arg.split("=", 1)[1]
+                            break
+                snap = snapshot_download(model_dir, revision=rev, local_files_only=True)
+                snap_pq = os.path.join(snap, "dep8_prequant")
+                if os.path.isfile(os.path.join(snap_pq, "manifest.json")):
+                    _PREQUANT_CACHE["dir"] = snap_pq
+                    return snap_pq
+            except Exception as exc:
+                _logger.warning(
+                    "Local HuggingFace snapshot lookup failed for %r while probing dep8_prequant: %s",
+                    model_dir,
+                    exc,
+                )
     _PREQUANT_CACHE["dir"] = None
     return None
 
@@ -253,26 +261,45 @@ def _load_tier_plan(num_experts: int, model_dir: str = ""):
     _EHOT_CACHE = {}
     pq_dir = _resolve_prequant_dir(model_dir)
     env_cfg = os.environ.get("KIMI_DEP8_NF3_LPT_PERM", "").strip()
-    if env_cfg and os.path.exists(env_cfg):
+    if env_cfg:
+        if not os.path.isfile(env_cfg):
+            raise FileNotFoundError(f"KIMI_DEP8_NF3_LPT_PERM={env_cfg!r} does not exist")
         cfg = env_cfg
     elif pq_dir and os.path.isfile(os.path.join(pq_dir, "schedule.json")):
         cfg = os.path.join(pq_dir, "schedule.json")
     else:
         cfg = f"{_SHARE_DIR}/ep8-perm/unpruned_lpt_schedule.json"
-    if cfg and os.path.exists(cfg):
-        data = json.load(open(cfg))
-        layers = data.get("layers", data)
-        for k, v in layers.items():
-            if not isinstance(v, dict) or "phys_to_orig" not in v:
-                continue
-            p2o = [int(x) for x in v["phys_to_orig"]]
-            if len(p2o) == num_experts:
-                o2p = [0] * num_experts
-                for p_i, oe in enumerate(p2o):
-                    o2p[oe] = p_i
-                _BIAS_PERM_CACHE[int(k)] = (o2p, p2o)
-            if "e_hot" in v:
-                _EHOT_CACHE[int(k)] = int(v["e_hot"])
+    if not os.path.isfile(cfg):
+        raise FileNotFoundError(f"DEP8 mixed-bit schedule not found: {cfg!r}")
+    if pq_dir is not None:
+        manifest = json.load(open(os.path.join(pq_dir, "manifest.json")))
+        expected_sha = manifest.get("schedule_sha256")
+        if expected_sha:
+            pq_sched = os.path.join(pq_dir, "schedule.json")
+            if os.path.abspath(cfg) == os.path.abspath(pq_sched):
+                actual_sha = _sha256_file(cfg)
+                if actual_sha != expected_sha:
+                    raise RuntimeError(
+                        f"Prequant schedule SHA-256 mismatch for {cfg}: "
+                        f"got {actual_sha}, expected {expected_sha}"
+                    )
+    data = json.load(open(cfg))
+    layers = data.get("layers", data)
+    for k, v in layers.items():
+        if not isinstance(v, dict) or "phys_to_orig" not in v:
+            continue
+        p2o = [int(x) for x in v["phys_to_orig"]]
+        if len(p2o) != num_experts or sorted(p2o) != list(range(num_experts)):
+            raise ValueError(f"Invalid phys_to_orig permutation for layer {k} in {cfg}")
+        o2p = [0] * num_experts
+        for p_i, oe in enumerate(p2o):
+            o2p[oe] = p_i
+        _BIAS_PERM_CACHE[int(k)] = (o2p, p2o)
+        if "e_hot" not in v:
+            raise ValueError(f"Missing e_hot for layer {k} in {cfg}")
+        _EHOT_CACHE[int(k)] = int(v["e_hot"])
+    if not _BIAS_PERM_CACHE:
+        raise RuntimeError(f"No valid layer entries loaded from DEP8 schedule {cfg!r}")
     return _BIAS_PERM_CACHE, _EHOT_CACHE
 
 
@@ -368,20 +395,40 @@ class V22SupernovaNVFP4Dep8KimiExperts(torch.nn.Module):
         ep_group = get_ep_group()
         self.ep_rank = int(ep_group.rank_in_group)
         self.ep_size = int(ep_group.world_size)
-        assert self.num_experts % self.ep_size == 0
+        if self.num_experts % self.ep_size != 0:
+            raise ValueError(
+                f"num_experts={self.num_experts} not divisible by ep_size={self.ep_size}"
+            )
         self.local_num_experts = self.num_experts // self.ep_size
+        if not (1 <= self.local_num_experts <= 127):
+            raise ValueError(
+                f"DEP8 NVFP4 kernels require 1 <= local_num_experts <= 127, "
+                f"got {self.local_num_experts} (num_experts={self.num_experts}, ep_size={self.ep_size})"
+            )
+        if self.top_k != TOPK:
+            raise ValueError(f"DEP8 NVFP4 kernels require top_k={TOPK}, got {self.top_k}")
+        if self.hidden_size != D_LAT:
+            raise ValueError(
+                f"DEP8 NVFP4 kernels require hidden_size={D_LAT}, got {self.hidden_size}"
+            )
+        if self.intermediate_size != I_FULL:
+            raise ValueError(
+                f"DEP8 NVFP4 kernels require intermediate_size={I_FULL}, got {self.intermediate_size}"
+            )
         self.local_expert_offset = self.ep_rank * self.local_num_experts
 
         perm_map, ehot_map = _load_tier_plan(self.num_experts, self.model_dir)
-        if self.layer_idx in perm_map:
-            self.orig_to_phys, self.phys_to_orig = perm_map[self.layer_idx]
-        else:
-            self.orig_to_phys = list(range(self.num_experts))
-            self.phys_to_orig = list(range(self.num_experts))
-
-        self.e_hot = int(ehot_map.get(self.layer_idx, 40))
-        if self.e_hot > self.local_num_experts:
-            self.e_hot = self.local_num_experts
+        if self.layer_idx not in perm_map or self.layer_idx not in ehot_map:
+            raise KeyError(
+                f"Layer {self.layer_idx} missing from DEP8 mixed-bit schedule"
+            )
+        self.orig_to_phys, self.phys_to_orig = perm_map[self.layer_idx]
+        self.e_hot = int(ehot_map[self.layer_idx])
+        if self.e_hot < 0 or self.e_hot > self.local_num_experts:
+            raise ValueError(
+                f"Layer {self.layer_idx}: invalid e_hot={self.e_hot} for "
+                f"local_num_experts={self.local_num_experts}"
+            )
         self.e_cold = self.local_num_experts - self.e_hot
         self._gate_permuted = False
 
@@ -508,6 +555,14 @@ class V22SupernovaNVFP4Dep8KimiExperts(torch.nn.Module):
                 raise RuntimeError(f"Unsupported prequant format: {manifest.get('format')}")
             if int(manifest.get("ep_size", -1)) != self.ep_size:
                 raise RuntimeError(f"Prequant ep_size={manifest.get('ep_size')} != runtime ep_size={self.ep_size}")
+            if "num_experts" in manifest and int(manifest["num_experts"]) != self.num_experts:
+                raise RuntimeError(
+                    f"Prequant num_experts={manifest['num_experts']} != runtime {self.num_experts}"
+                )
+            if "local_num_experts" in manifest and int(manifest["local_num_experts"]) != self.local_num_experts:
+                raise RuntimeError(
+                    f"Prequant local_num_experts={manifest['local_num_experts']} != runtime {self.local_num_experts}"
+                )
             layer_to_group = {}
             for g_idx, lids in enumerate(manifest["groups"]):
                 for li in lids:
@@ -519,7 +574,24 @@ class V22SupernovaNVFP4Dep8KimiExperts(torch.nn.Module):
             g_idx = _PREQUANT_CACHE["layer_to_group"].get(self.layer_idx)
             if g_idx is None:
                 return False
-            shard_path = os.path.join(pq_dir, f"ep{self.ep_rank}_g{g_idx:02d}.safetensors")
+            shard_name = f"ep{self.ep_rank}_g{g_idx:02d}.safetensors"
+            shard_path = os.path.join(pq_dir, shard_name)
+            shards_meta = _PREQUANT_CACHE["manifest"].get("shards", {})
+            shard_info = shards_meta.get(f"dep8_prequant/{shard_name}") or shards_meta.get(shard_name)
+            if shard_info is not None:
+                expected_bytes = shard_info.get("bytes")
+                if expected_bytes is not None and os.path.getsize(shard_path) != int(expected_bytes):
+                    raise RuntimeError(
+                        f"Prequant shard size mismatch for {shard_path}: "
+                        f"got {os.path.getsize(shard_path)}, expected {expected_bytes}"
+                    )
+                if os.environ.get("KIMI_DEP8_VERIFY_SHARD_SHA256", "0") == "1" and shard_info.get("sha256"):
+                    actual_sha = _sha256_file(shard_path)
+                    if actual_sha != shard_info["sha256"]:
+                        raise RuntimeError(
+                            f"Prequant shard SHA-256 mismatch for {shard_path}: "
+                            f"got {actual_sha}, expected {shard_info['sha256']}"
+                        )
             from safetensors import safe_open
             with safe_open(shard_path, framework="pt", device=str(self.device)) as f:
                 meta = f.metadata() or {}
@@ -713,6 +785,20 @@ class V22SupernovaNVFP4Dep8KimiExperts(torch.nn.Module):
         )
         return q_fp8, s_ue8, tokens, m_pad
 
+    def _exact_local_pairs(
+        self, ops: Any, ids: torch.Tensor, offs: torch.Tensor, blk_cnts: torch.Tensor
+    ) -> int:
+        """Exact unclamped local expert-pair count so skewed routing never drops pairs."""
+        rows = int(ids.size(0))
+        if rows == 0:
+            return 0
+        if torch.cuda.is_current_stream_capturing():
+            return rows * TOPK
+        ops.ep_count_local_pairs(
+            ids, offs, blk_cnts, self.local_expert_offset, self.local_num_experts
+        )
+        return int(offs[self.local_num_experts].item())
+
     def _run_local_packed_nvfp4(
         self, packed: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor, out_bf16: torch.Tensor
     ) -> None:
@@ -722,9 +808,12 @@ class V22SupernovaNVFP4Dep8KimiExperts(torch.nn.Module):
         E = self.local_num_experts
         ws = _get_workspace(dev, E)
 
-        max_p = min(rows * TOPK, max(2048, (rows * 9) // 4 + 1024))
         offs = torch.empty((E + 1,), device=dev, dtype=torch.int32)
         blk_cnts = ws["blk_cnts"]
+        max_p = self._exact_local_pairs(ops, ids, offs, blk_cnts)
+        if max_p == 0:
+            out_bf16.zero_()
+            return
         slot = torch.empty((rows, TOPK), device=dev, dtype=torch.int32)
         xp = torch.empty((max_p, D_LAT // 2), device=dev, dtype=torch.uint8)
         sfp = torch.empty((max_p, D_LAT // 64), device=dev, dtype=torch.int32)
@@ -812,33 +901,37 @@ class V22SupernovaNVFP4Dep8KimiExperts(torch.nn.Module):
             dev = self.device
             E = self.local_num_experts
             ws = _get_workspace(dev, E)
-            max_p = min(total_rows * TOPK, max(2048, (total_rows * 9) // 4 + 1024))
             offs = torch.empty((E + 1,), device=dev, dtype=torch.int32)
             blk_cnts = ws["blk_cnts"]
-            slot = _empty_oom_safe((total_rows, TOPK), dev, torch.int32)
-            xp = _empty_oom_safe((max_p, D_LAT // 2), dev, torch.uint8)
-            sfp = _empty_oom_safe((max_p, D_LAT // 64), dev, torch.int32)
-            tsc = _empty_oom_safe((max_p, 1), dev, torch.float32)
-            ops.ep_nvfp4_p2p_permute(
-                packed_all, ti_all, offs, slot, xp, sfp, tsc.view(-1), blk_cnts,
-                self.local_expert_offset, E, D_LAT, 0,
-            )
-            tw_copy = tw_all.contiguous()
-            del packed_all, ti_all, tw_all
-            gu = _empty_oom_safe((max_p, 2 * I_FULL), dev, torch.bfloat16)
-            self._run_gemm(True, xp, sfp, tsc, offs, gu, total_rows, max_p)
-            del xp, sfp, tsc
-            ap = _empty_oom_safe((max_p, I_FULL // 2), dev, torch.uint8)
-            asf = _empty_oom_safe((max_p, I_FULL // 64), dev, torch.int32)
-            atsc = _empty_oom_safe((max_p, 1), dev, torch.float32)
-            ops.fused_situ_mul_nvfp4_r16_turbo(gu, offs, ap, asf, atsc.view(-1), max_p, 0)
-            del gu
-            yp = _empty_oom_safe((max_p, D_LAT), dev, torch.bfloat16)
-            self._run_gemm(False, ap, asf, atsc, offs, yp, total_rows, max_p)
-            del ap, asf, atsc
-            out_all = _empty_oom_safe((total_rows, D_LAT), dev, torch.bfloat16)
-            ops.ep_weighted_unpermute_bf16(yp, slot, tw_copy, out_all, 0)
-            del yp, slot, offs, tw_copy
+            max_p = self._exact_local_pairs(ops, ti_all, offs, blk_cnts)
+            if max_p == 0:
+                del packed_all, ti_all, tw_all, offs
+                out_all = torch.zeros((total_rows, D_LAT), device=dev, dtype=torch.bfloat16)
+            else:
+                slot = _empty_oom_safe((total_rows, TOPK), dev, torch.int32)
+                xp = _empty_oom_safe((max_p, D_LAT // 2), dev, torch.uint8)
+                sfp = _empty_oom_safe((max_p, D_LAT // 64), dev, torch.int32)
+                tsc = _empty_oom_safe((max_p, 1), dev, torch.float32)
+                ops.ep_nvfp4_p2p_permute(
+                    packed_all, ti_all, offs, slot, xp, sfp, tsc.view(-1), blk_cnts,
+                    self.local_expert_offset, E, D_LAT, 0,
+                )
+                tw_copy = tw_all.contiguous()
+                del packed_all, ti_all, tw_all
+                gu = _empty_oom_safe((max_p, 2 * I_FULL), dev, torch.bfloat16)
+                self._run_gemm(True, xp, sfp, tsc, offs, gu, total_rows, max_p)
+                del xp, sfp, tsc
+                ap = _empty_oom_safe((max_p, I_FULL // 2), dev, torch.uint8)
+                asf = _empty_oom_safe((max_p, I_FULL // 64), dev, torch.int32)
+                atsc = _empty_oom_safe((max_p, 1), dev, torch.float32)
+                ops.fused_situ_mul_nvfp4_r16_turbo(gu, offs, ap, asf, atsc.view(-1), max_p, 0)
+                del gu
+                yp = _empty_oom_safe((max_p, D_LAT), dev, torch.bfloat16)
+                self._run_gemm(False, ap, asf, atsc, offs, yp, total_rows, max_p)
+                del ap, asf, atsc
+                out_all = _empty_oom_safe((total_rows, D_LAT), dev, torch.bfloat16)
+                ops.ep_weighted_unpermute_bf16(yp, slot, tw_copy, out_all, 0)
+                del yp, slot, offs, tw_copy
         else:
             out_all = _empty_oom_safe((total_rows, D_LAT), self.device, torch.bfloat16)
             for s in range(0, total_rows, pchunk):
