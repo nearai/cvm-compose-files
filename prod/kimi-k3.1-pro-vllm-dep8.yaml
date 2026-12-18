@@ -45,7 +45,7 @@ services:
         echo "Downloading Inferact/Kimi-K3.1-Pro-DSpark..."
         uvx --from 'huggingface_hub[hf_xet]' hf download Inferact/Kimi-K3.1-Pro-DSpark --revision 50f5a10c9385fb9a225c534dda8f7a1f5ae87110
         echo "Downloading NEAR-AI/Kimi-K3.1-Pro-Cyber-Abliteration-LoRA..."
-        uvx --from 'huggingface_hub[hf_xet]' hf download NEAR-AI/Kimi-K3.1-Pro-Cyber-Abliteration-LoRA --revision 695dc57bfe9619df43851d8879eb9a770dff968a
+        uvx --from 'huggingface_hub[hf_xet]' hf download NEAR-AI/Kimi-K3.1-Pro-Cyber-Abliteration-LoRA --revision 6b4e75dcebc365d0ccd6bc1627dd93bd1ec73815
         echo "Download complete."
     volumes:
       - huggingface_cache:/root/.cache/huggingface
@@ -192,8 +192,8 @@ services:
       - TOKEN=${PROXY_TOKEN}${PROXY_TOKEN_NEXT:+,${PROXY_TOKEN_NEXT}}
       - VLLM_BACKEND_URLS=http://model-vllm-kimi-k3.1-pro-dep8:8000
       - VLLM_BACKEND_CONVERSATION_AFFINITY=1
-      # Node-wide decode slot ceiling (8 DP ranks x --max-num-seqs 20).
-      - VLLM_BACKEND_MAX_INFLIGHT=160
+      # Per-proxy inflight cap (128 base + 32 abliterated = 160 engine decode slots).
+      - VLLM_BACKEND_MAX_INFLIGHT=128
       - VLLM_PROXY_MAX_REQUEST_SIZE=104857600
       - VLLM_PROXY_POOL_IDLE_TIMEOUT_SECS=3
       - TLS_CERT_PATH=/etc/letsencrypt/live/completions.near.ai/fullchain.pem
@@ -237,8 +237,8 @@ services:
       - TOKEN=${PROXY_TOKEN}${PROXY_TOKEN_NEXT:+,${PROXY_TOKEN_NEXT}}
       - VLLM_BACKEND_URLS=http://model-vllm-kimi-k3.1-pro-dep8:8000
       - VLLM_BACKEND_CONVERSATION_AFFINITY=1
-      # Node-wide decode slot ceiling (8 DP ranks x --max-num-seqs 20).
-      - VLLM_BACKEND_MAX_INFLIGHT=160
+      # Per-proxy inflight cap (128 base + 32 abliterated = 160 engine decode slots).
+      - VLLM_BACKEND_MAX_INFLIGHT=32
       - VLLM_PROXY_MAX_REQUEST_SIZE=104857600
       - VLLM_PROXY_POOL_IDLE_TIMEOUT_SECS=3
       - TLS_CERT_PATH=/etc/letsencrypt/live/completions.near.ai/fullchain.pem
@@ -376,9 +376,9 @@ services:
       - VLLM_FASTSAFETENSORS_QUEUE_SIZE=-1
       - VLLM_FASTSAFETENSORS_MAX_BATCH_BYTES=4294967296
       - VLLM_FASTSAFETENSORS_DROP_PAGECACHE=1
-      # Class-aware per-rank HTTP 429 admission control (calibrated on 8x B200 DEP8).
+      # Per-rank class-aware HTTP 429 admission limits.
       - VLLM_ADMIT_ROLE=prefill
-      - VLLM_ADMIT_LONG_CUTOFF_TOKENS=32768
+      - VLLM_ADMIT_LONG_CUTOFF_TOKENS=28672
       - VLLM_ADMIT_SHORT_MAX_TOKENS=28672
       - VLLM_ADMIT_LONG_MAX_INFLIGHT=1
       - VLLM_ADMIT_LONG_YIELD_SHORT_TOKENS=8192
@@ -443,7 +443,7 @@ services:
       - routed_expert_up_proj
       - down_proj
       - --lora-modules
-      - '{"name":"moonshotai/kimi-k3.1-pro-abliterated","path":"/root/.cache/huggingface/hub/models--NEAR-AI--Kimi-K3.1-Pro-Cyber-Abliteration-LoRA/snapshots/695dc57bfe9619df43851d8879eb9a770dff968a","base_model_name":"moonshotai/kimi-k3.1-pro"}'
+      - '{"name":"moonshotai/kimi-k3.1-pro-abliterated","path":"/root/.cache/huggingface/hub/models--NEAR-AI--Kimi-K3.1-Pro-Cyber-Abliteration-LoRA/snapshots/6b4e75dcebc365d0ccd6bc1627dd93bd1ec73815","base_model_name":"moonshotai/kimi-k3.1-pro"}'
       - --renderer-num-workers
       - "8"
       - --disable-uvicorn-access-log
@@ -1123,13 +1123,13 @@ configs:
 
         case "$$status" in
           2*) return 0 ;;
-          503)
+          429|503)
             [ "$$STOPPING" -ne 0 ] && return 1
             if [ "$$allow_saturated" = true ] && check_backend_health "$$proxy_host"; then
-              echo "Backend returned 503 while proxy /healthz is 200; treating as saturated"
+              echo "Backend returned $$status while proxy /healthz is 200; treating as saturated"
               return 2
             fi
-            echo "Backend returned HTTP 503"
+            echo "Backend returned HTTP $$status"
             return 1
             ;;
           *)
