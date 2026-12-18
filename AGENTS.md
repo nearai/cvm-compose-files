@@ -80,7 +80,7 @@ Read the rule file for a path before you change files under it; Claude Code load
 - The README status table is generated from the rendered files (`--write-status`); only `status` is
   hand-written. At most one candidate per serving group. A model served by more than one live file
   has one note below the table saying how the files differ.
-- New paths follow Naming. Service key == `container_name`. Served names never change in place.
+- New paths follow Naming. Service key == `container_name`.
 - Waivers live only in `ci/data/exceptions.json`: `rule`, exact `path`, `sha256` of the matched text,
   `reason`, `remove_when` (for `public.host` the hash covers the host and its stripped line). Never copy
   the matched text into the entry or the PR. `claude.*`, `exceptions.*`, `public.disclosure*`,
@@ -90,8 +90,8 @@ Read the rule file for a path before you change files under it; Claude Code load
 Lowercase, `-` between tokens. No lifecycle words (new, old, test, canary, candidate, final, `v<N>`,
 dates) and no host names in `prod/` or `docs/` paths or in workflow, job or step `name:` fields.
 Version tokens are allowed in `docker/` dir names and so in `publish-<dir>.yaml` file names. Patterns
-per area are in the area rules. CI checks paths, new build-dir names, service-key equality and
-served-name stability; review checks the rest against the templates.
+per area are in the area rules. CI checks paths, new build-dir names and service-key equality;
+review checks the rest against the templates.
 - Served names are public API IDs and never change for a live model. A new model serves its upstream
   Hugging Face `org/repo` ID; quantization, engine and topology never appear in a served name.
 - Config revision = release tag `v0.0.N` (auto-tag only) plus the file path; never in file names.

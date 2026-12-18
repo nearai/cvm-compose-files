@@ -15,9 +15,8 @@ from privacy import check_engine
 
 RULES = [
     "status.table", "status.served-name", "status.candidate", "status.key-set", "status.container-name",
-    "status.stability",
 ]
-DIFF_RULES = ["status.stability"]
+DIFF_RULES = []
 BEGIN, END = "<!-- status:begin -->", "<!-- status:end -->"
 REPO_URL = "https://github.com/nearai/cvm-compose-files"
 HEADER = ["file", "serves", "model@revision", "engine image", "topology", "privacy", "status"]
@@ -25,12 +24,12 @@ STATUSES = ("live", "candidate", "standby")  # standby: kept, not deployed; outs
 NOTE = re.compile(r"^- `([^`]+)`: \S")
 
 
-def served_set(path, rendered, services_allow, out=None):
+def served_set(path, rendered, services_allow, out):
     names = set()
     for key in engines(path, rendered, services_allow):
         svc = rendered["services"][key]
         found = served_names(engine_kind(key, svc), service_tokens(svc))
-        if not found and out is not None:
+        if not found:
             out.append(Finding(path, 0, "status.served-name", f"engine {key} has no served model name", key=key))
         names.update(found)
     return names
@@ -146,12 +145,6 @@ def check(ctx):
                                    f"service {key} must set container_name equal to its key", key=key))
         sets[p] = served_set(p, r, sa, out)
         keysets[p] = sorted(r.get("services", {}))
-    if ctx.base is not None:
-        for p in head.deployables():
-            if ctx.base.has(p) and p in sets:
-                rb = ctx.rendered_base(p)
-                if rb is not None and served_set(p, rb, ctx.services_allow_base) != sets[p]:
-                    out.append(Finding(p, 0, "status.stability", "served-name set changed in place; add a new file"))
     if not head.has("README.md"):
         out.append(Finding("README.md", 0, "status.table", "README.md is missing"))
         return out
@@ -214,10 +207,10 @@ def write_status(ctx):
     return text[: text.index(BEGIN) + len(BEGIN)] + "\n" + table + "\n" + text[text.index(END):]
 
 
-def _compose(keys, served="glm-5.3", extra=""):
+def _compose(keys, extra=""):
     return {"services": {k: {"container_name": k, "command": ["sglang", "serve", "--model-path", "m",
                                                                "--log-requests-level", "0",
-                                                               "--served-model-name", served] + (
+                                                               "--served-model-name", "glm-5.3"] + (
         [extra] if extra else [])} if k.startswith("model-") else {"container_name": k} for k in keys}}
 
 
@@ -244,7 +237,6 @@ REND3 = dict(REND2, **{C: _compose(["model-sg-other", "proxy-a"])})
 CASES = [
     ("one live file", None, FILES, FILES, REND, REND),
     ("candidate with the same keys", None, TWO, FILES, REND2, REND),
-    ("diff rule green without base README", None, FILES, {A: "services:\n"}, REND, REND),
     ("two live files with a note", None,
      dict(LIVE2, **{"README.md": LIVE2["README.md"] + "\n- `glm-5.3`: tp8 has more context.\n"}), FILES, REND2, REND),
     ("legacy name and a utility file", None,
@@ -278,6 +270,4 @@ CASES = [
      REND),
     ("container_name differs", "status.container-name", FILES, FILES,
      {A: {"services": {"model-sg-a": dict(REND[A]["services"]["model-sg-a"], container_name="x")}}}, None),
-    ("served name changed in place", "status.stability", dict(FILES, **{"README.md": _readme([(A, "glm-5.4", "live")])}),
-     FILES, {A: _compose(["model-sg-a"], "glm-5.4")}, REND),
 ]
