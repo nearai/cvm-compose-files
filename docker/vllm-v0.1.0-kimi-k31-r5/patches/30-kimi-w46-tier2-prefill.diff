@@ -1,0 +1,296 @@
+diff --git a/vllm/models/kimi_k3/nvidia/kda.py b/vllm/models/kimi_k3/nvidia/kda.py
+index a26233c..b8e8ba9 100644
+--- a/vllm/models/kimi_k3/nvidia/kda.py
++++ b/vllm/models/kimi_k3/nvidia/kda.py
+@@ -468,6 +468,7 @@ def _flashinfer_kda_prefill(
+     seq_order: torch.Tensor | None = None,
+     prefill_workspace: object | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
++    _init_s = initial_state.contiguous()  # MOON_W46A_FLASHINFER_INIT_CONTIG_V1
+     output, _ = flashinfer_recurrent_kda(
+         q=q.contiguous(),
+         k=k.contiguous(),
+@@ -477,7 +478,7 @@ def _flashinfer_kda_prefill(
+         A_log=A_log.contiguous(),
+         dt_bias=dt_bias.contiguous(),
+         scale=q.shape[-1] ** -0.5,
+-        initial_state=initial_state.contiguous(),
++        initial_state=_init_s,
+         output_final_state=False,
+         use_qk_l2norm_in_kernel=True,
+         use_gate_in_kernel=True,
+@@ -489,7 +490,7 @@ def _flashinfer_kda_prefill(
+         prefill_workspace=prefill_workspace,
+         backend="auto",
+     )
+-    return output, initial_state
++    return output, _init_s
+ 
+ 
+ def resolve_kda_prefill_backend(
+@@ -989,6 +990,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
+             dtype=hidden_states.dtype,
+             device=hidden_states.device,
+         )
++        # MOON_W46C_FUSED_KDA_ONORM_QUANT_V1 / MOON_W46C_FUSED_KDA_ONORM_STATIC_V2: compile-safe static KDA o_norm(D=128,sigmoid) + o_proj MXFP8!
+         self._forward(
+             mixed_qkv=mixed_qkv,
+             g1=g1,
+@@ -997,6 +999,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
+             core_attn_out=core_attn_out,
+         )
+         core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
++        if getattr(self, '_w46c_enabled', False):
++            return self.o_proj.quant_method.apply_kda_onorm_fused(
++                self.o_proj, core_attn_out, g_proj_states, self.o_norm.weight, float(self.o_norm.eps)
++            )
+         # KIMI_LORA_KDA_GEMM_AR_v1
+         if (
+             self.gemm_rs_ar is not None
+@@ -1143,7 +1149,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
+             conv_state = conv_state.transpose(-1, -2)
+ 
+         if (
+-            self.kda_spec_decode_backend == "flashinfer"
++            not getattr(self, '_w46c_enabled', False)
++            and self.kda_spec_decode_backend == "flashinfer"
+             and has_spec_decode
+             and m.num_prefills == 0
+             and m.num_decodes == 0
+@@ -1176,7 +1183,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
+             return
+ 
+         if (
+-            self.kda_decode_backend != "triton"
++            not getattr(self, '_w46c_enabled', False)
++            and self.kda_decode_backend != "triton"
+             and self.decode_conv1d_weight is not None
+             and self.decode_norm_weight is not None
+             and not has_spec_decode
+@@ -1566,4 +1574,5 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
+             assert core_attn_out_spec is not None
+         # Triton normalizes in place, so this is a self-copy with no device
+         # work. Keep it for the out-of-place native implementation.
+-        core_attn_out.copy_(self.o_norm(core_attn_out, g2))
++        if not getattr(self, '_w46c_enabled', False):
++            core_attn_out.copy_(self.o_norm(core_attn_out, g2))
+diff --git a/vllm/models/kimi_k3/nvidia/model.py b/vllm/models/kimi_k3/nvidia/model.py
+index 704efa8..79d9c7b 100644
+--- a/vllm/models/kimi_k3/nvidia/model.py
++++ b/vllm/models/kimi_k3/nvidia/model.py
+@@ -800,6 +800,34 @@ class KimiMoE(nn.Module):
+                 else:
+                     _ro = self.experts(_routed_x, router_output, topk_ids)
+                     return self.routed_expert_norm(_ro) if self.routed_expert_norm is not None else _ro
++            # MOON_W46D_FUSED_ROUTED_NORM_QUANT_V1: fuse routed_expert_norm(3584) + _w34f_routed_up MXFP8(1x32) quant (-92 launches!)
++            def _run_routed_up_fused():
++                _ru = self._w34f_routed_up
++                _ru_qm = getattr(_ru, 'quant_method', None)
++                _env_ok = getattr(self, '_w46d_env_on', None)
++                if _env_ok is None:
++                    _env_ok = (__import__('os').environ.get('VLLM_KIMI_K3_W46_FUSED_ROUTED_NORM', '1') == '1')
++                    self._w46d_env_on = _env_ok
++                if (
++                    _env_ok
++                    and not _use_ep_decode
++                    and self.routed_expert_norm is not None
++                    and (int(self.routed_expert_norm.weight.numel()) % 128) == 0
++                    and int(self.routed_expert_norm.weight.numel()) <= 8192
++                    and bool(getattr(_ru_qm, 'is_w4a8', False))
++                    and not bool(getattr(_ru_qm, '_use_w4a4', False))
++                    and hasattr(_ru_qm, 'apply_rmsnorm_fused')
++                ):
++                    _ro = (
++                        self.experts(hidden_states=_routed_x, router_logits=router_output)
++                        if _is_ep_mode
++                        else self.experts(_routed_x, router_output, topk_ids)
++                    )
++                    return _ru_qm.apply_rmsnorm_fused(
++                        _ru, _ro, self.routed_expert_norm.weight,
++                        float(getattr(self.routed_expert_norm, 'variance_epsilon', 1e-5)),
++                    )
++                return _ru(_run_routed_and_norm())
+             _w45_need_aux_join = bool(_use_s)
+             if getattr(self, '_w34f_overlap_sd', False):
+                 _ov_max_t = getattr(self, '_w45_ov_max_t', None)
+@@ -820,8 +848,7 @@ class KimiMoE(nn.Module):
+                             )
+                             _w45_ev_record(_ev_s1, self._down_proj_stream)
+                         try:
+-                            _routed_out = _run_routed_and_norm()
+-                            _out = self._w34f_routed_up(_routed_out)
++                            _out = _run_routed_up_fused()
+                         finally:
+                             _ms_sd.wait_event(_ev_s1)
+                         del _q_sd, _s_sd
+@@ -832,8 +859,7 @@ class KimiMoE(nn.Module):
+                             _q_sd, _s_sd, num_tokens, _m_pad_sd, hidden_states.dtype
+                         )
+                         del _q_sd, _s_sd
+-                        _routed_out = _run_routed_and_norm()
+-                        _out = self._w34f_routed_up(_routed_out)
++                        _out = _run_routed_up_fused()
+                         _out.add_(_shared_out)
+                 else:
+                     _shared_act = self.shared_experts.act_fn(_front[:, :_sf].contiguous())
+@@ -848,8 +874,7 @@ class KimiMoE(nn.Module):
+                             _shared_out = self._w34f_shared_down(_shared_act)
+                             _w45_ev_record(_ev_s1, self._down_proj_stream)
+                         try:
+-                            _routed_out = _run_routed_and_norm()
+-                            _out = self._w34f_routed_up(_routed_out)
++                            _out = _run_routed_up_fused()
+                         finally:
+                             _ms_sd.wait_event(_ev_s1)
+                         del _shared_act
+@@ -858,8 +883,7 @@ class KimiMoE(nn.Module):
+                     else:
+                         _shared_out = self._w34f_shared_down(_shared_act)
+                         del _shared_act
+-                        _routed_out = _run_routed_and_norm()
+-                        _out = self._w34f_routed_up(_routed_out)
++                        _out = _run_routed_up_fused()
+                         _out.add_(_shared_out)
+             elif getattr(self._w34f_back, '_w34f_fused_mid_ok', False):
+                 _routed_out = _run_routed_and_norm()
+diff --git a/vllm/models/kimi_k3/nvidia/ops/dsa_indexer.py b/vllm/models/kimi_k3/nvidia/ops/dsa_indexer.py
+index fec20e5..ce5e737 100644
+--- a/vllm/models/kimi_k3/nvidia/ops/dsa_indexer.py
++++ b/vllm/models/kimi_k3/nvidia/ops/dsa_indexer.py
+@@ -188,21 +188,38 @@ def _indexer_q_quant_fold_weights_kernel(
+     w_out_ptr,
+     w_out_stride,
+     weight_scale,
++    num_heads,
+     HEAD_DIM: tl.constexpr,
++    HEADS_PER_PROGRAM: tl.constexpr,
++    EVEN_HEADS: tl.constexpr,
+     FP8_MAX: tl.constexpr,
+     USE_FNUZ: tl.constexpr,
+ ):
++    """MOON_W46B_FP8_INDEXER_Q_MULTIHEAD_V1: Multi-head FP8 UE8M0 query quant + weight fold (16x fewer CTAs @ prefill!)."""
++    HB: tl.constexpr = HEADS_PER_PROGRAM
+     tok = tl.program_id(0).to(tl.int64)
+-    head = tl.program_id(1)
+-    offs = tl.arange(0, HEAD_DIM)
+-    q = tl.load(q_ptr + tok * q_stride0 + head * q_stride1 + offs).to(tl.float32)
+-    # Same math as per_token_group_quant_fp8(use_ue8m0=True) (eps=1e-10).
+-    scale = _ue8m0_scale(tl.max(tl.abs(q), axis=0), 1e-10, FP8_MAX)
++    head0 = tl.program_id(1) * HB
++    heads = head0 + tl.arange(0, HB)
++    offs_d = tl.arange(0, HEAD_DIM)
++    q_ptrs = q_ptr + tok * q_stride0 + heads[:, None] * q_stride1 + offs_d[None, :]
++    if EVEN_HEADS:
++        q = tl.load(q_ptrs).to(tl.float32)
++    else:
++        q = tl.load(q_ptrs, mask=(heads < num_heads)[:, None], other=0.0).to(tl.float32)
++    # Exact same math as 1-head kernel: per_token_group_quant_fp8(use_ue8m0=True) (eps=1e-10).
++    scale = _ue8m0_scale(tl.max(tl.abs(q), axis=1), 1e-10, FP8_MAX)
+     fp8_dtype = tl.float8e4b8 if USE_FNUZ else tl.float8e4nv
+-    q_fp8 = tl.clamp(tl.div_rn(q, scale), -FP8_MAX, FP8_MAX).to(fp8_dtype)
+-    tl.store(q_fp8_ptr + tok * q_fp8_stride0 + head * q_fp8_stride1 + offs, q_fp8)
+-    w = tl.load(w_ptr + tok * w_stride + head).to(tl.float32)
+-    tl.store(w_out_ptr + tok * w_out_stride + head, w * scale * weight_scale)
++    q_fp8 = tl.clamp(tl.div_rn(q, scale[:, None]), -FP8_MAX, FP8_MAX).to(fp8_dtype)
++    q_out_ptrs = q_fp8_ptr + tok * q_fp8_stride0 + heads[:, None] * q_fp8_stride1 + offs_d[None, :]
++    if EVEN_HEADS:
++        tl.store(q_out_ptrs, q_fp8)
++        w = tl.load(w_ptr + tok * w_stride + heads).to(tl.float32)
++        tl.store(w_out_ptr + tok * w_out_stride + heads, w * scale * weight_scale)
++    else:
++        h_mask = heads < num_heads
++        tl.store(q_out_ptrs, q_fp8, mask=h_mask[:, None])
++        w = tl.load(w_ptr + tok * w_stride + heads, mask=h_mask, other=0.0).to(tl.float32)
++        tl.store(w_out_ptr + tok * w_out_stride + heads, w * scale * weight_scale, mask=h_mask)
+ 
+ 
+ def indexer_q_quant_fold_weights(
+@@ -213,10 +230,7 @@ def indexer_q_quant_fold_weights(
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Quantize ``index_q`` ``[T, H, D]`` to FP8 per head (ue8m0 scales) and
+     fold each head's scale into ``index_weights`` ``[T, H]`` together with
+-    ``weight_scale``.
+-
+-    Returns ``(q_fp8 [T, P, D], weights [T, P] fp32)`` where ``P =
+-    padded_num_heads``; heads ``[H, P)`` are zero.
++    ``weight_scale`` (Wave 46B: packs up to 16 heads/CTA, cutting prefill grid 16x!).
+     """
+     num_tokens, num_heads, head_dim = index_q.shape
+     assert index_q.stride(-1) == 1
+@@ -233,6 +247,31 @@ def indexer_q_quant_fold_weights(
+     )
+     if num_tokens == 0:
+         return q_fp8, weights
++    hb = 2 if num_tokens < 128 else 8 if num_tokens < 1024 else 16
++    heads_per_program = min(hb, triton.next_power_of_2(num_heads))
++    num_warps = 1 if heads_per_program <= 2 else (2 if heads_per_program <= 8 else 4)
++    grid = (num_tokens, triton.cdiv(num_heads, heads_per_program))
++    _indexer_q_quant_fold_weights_kernel[grid](
++        index_q,
++        index_q.stride(0),
++        index_q.stride(1),
++        index_weights,
++        index_weights.stride(0),
++        q_fp8,
++        q_fp8.stride(0),
++        q_fp8.stride(1),
++        weights,
++        weights.stride(0),
++        weight_scale,
++        num_heads,
++        HEAD_DIM=head_dim,
++        HEADS_PER_PROGRAM=heads_per_program,
++        EVEN_HEADS=(num_heads % heads_per_program) == 0,
++        FP8_MAX=_FP8_MAX,
++        USE_FNUZ=_USE_FNUZ,
++        num_warps=num_warps,
++    )
++    return q_fp8, weights
+     _indexer_q_quant_fold_weights_kernel[(num_tokens, num_heads)](
+         index_q,
+         index_q.stride(0),
+diff --git a/vllm/models/kimi_k3/nvidia/ops/kda_conv.py b/vllm/models/kimi_k3/nvidia/ops/kda_conv.py
+index 748cfe2..9a8a365 100644
+--- a/vllm/models/kimi_k3/nvidia/ops/kda_conv.py
++++ b/vllm/models/kimi_k3/nvidia/ops/kda_conv.py
+@@ -246,9 +246,10 @@ def _packed_causal_conv1d_fwd_kernel(
+             stride_state_token,
+             STATE_LEN,
+         )
+-        tl.store(state_base + 0 * stride_state_token, n0)
+-        tl.store(state_base + 1 * stride_state_token, n1)
+-        tl.store(state_base + 2 * stride_state_token, n2)
++        # MOON_W46A_BF16_PACKED_CONV_V1: cast FP32 state rows to state_ptr dtype (FP32 or BF16)
++        tl.store(state_base + 0 * stride_state_token, n0.to(state_ptr.dtype.element_ty))
++        tl.store(state_base + 1 * stride_state_token, n1.to(state_ptr.dtype.element_ty))
++        tl.store(state_base + 2 * stride_state_token, n2.to(state_ptr.dtype.element_ty))
+ 
+ 
+ @triton.jit
+@@ -268,7 +269,7 @@ def _history_row(
+             state_base + (STATE_LEN + pos) * stride_state_token,
+             mask=(pos < 0) & load_init,
+             other=0.0,
+-        ),
++        ).to(tl.float32),
+     )
+ 
+ 
+@@ -291,7 +292,7 @@ def _new_state_row(
+             state_base + (t + seqlen) * stride_state_token,
+             mask=(src < 0) & load_init,
+             other=0.0,
+-        ),
++        ).to(tl.float32),
+     )
+ 
+ 
+@@ -310,7 +311,7 @@ def packed_causal_conv1d_supported(
+         and x.dim() == 2
+         and x.stride(1) == 1
+         and x.dtype in (torch.bfloat16, torch.float16, torch.float32)
+-        and conv_states.dtype == torch.float32
++        and conv_states.dtype in (torch.float32, torch.bfloat16)
+         and weight.dtype == torch.float32
+         and weight.dim() == 2
+         and weight.size(0) == x.size(1)
