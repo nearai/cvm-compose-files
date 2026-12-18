@@ -60,7 +60,9 @@ I_FULL = 3072
 TOPK = 16
 PKT_STRIDE = 2048  # [0..1792) x_fp4, [1792..2016) sf_i32 (56 x int32), [2016..2020) float tok_sc
 MAX_DECODE_ROWS = 1280
-MAX_DECODE_PAIRS = 4096
+# Exact worst-case bound (every token routing all TOPK experts to one rank), so
+# decode pairs can never be silently dropped under routing skew.
+MAX_DECODE_PAIRS = MAX_DECODE_ROWS * TOPK
 
 _OPS = None
 _LOCKS: dict[int, torch.Tensor] = {}
@@ -632,6 +634,10 @@ class V22SupernovaNVFP4Dep8KimiExperts(torch.nn.Module):
                 _pc[self.local_num_experts] = peers
         lay = ep_routed.buffers.layout
         rows = ep_routed.ranks * row_stride
+        if rows > MAX_DECODE_ROWS:
+            raise ValueError(
+                f"EP decode rows {rows} exceeds MAX_DECODE_ROWS={MAX_DECODE_ROWS}"
+            )
         E = self.local_num_experts
         ws = _get_workspace(dev, E)
 

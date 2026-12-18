@@ -219,12 +219,111 @@
          return JSONResponse(
 --- a/vllm/entrypoints/openai/completion/serving.py
 +++ b/vllm/entrypoints/openai/completion/serving.py
-@@ -206,6 +206,22 @@
-                     session_id=session_id,
-                     priority=self._get_priority(request, raw_request),
+@@ -159,66 +159,86 @@
+         # Schedule the request and get the result generator.
+         max_model_len = self.model_config.max_model_len
+         generators: list[AsyncGenerator[RequestOutput, None]] = []
+-        for i, engine_input in enumerate(engine_inputs):
+-            max_tokens = get_max_tokens(
+-                max_model_len,
+-                request.max_tokens,
+-                self._extract_prompt_len(engine_input),
+-                self.default_sampling_params,
+-                self.override_max_tokens,
+-                truncate_prompt_tokens=request.truncate_prompt_tokens,
+-            )
+-
+-            sampling_params: SamplingParams | BeamSearchParams
+-            if request.use_beam_search:
+-                sampling_params = request.to_beam_search_params(
+-                    max_tokens, self.default_sampling_params
+-                )
+-            else:
+-                sampling_params = request.to_sampling_params(
+-                    max_tokens,
++        started_request_ids: list[str] = []
++        try:
++            for i, engine_input in enumerate(engine_inputs):
++                max_tokens = get_max_tokens(
++                    max_model_len,
++                    request.max_tokens,
++                    self._extract_prompt_len(engine_input),
+                     self.default_sampling_params,
++                    self.override_max_tokens,
++                    truncate_prompt_tokens=request.truncate_prompt_tokens,
                  )
-+            elif request.stream and hasattr(self.engine_client, "start_generate"):
-+                try:
+ 
+-            request_id_item = f"{request_id}-{i}"
++                sampling_params: SamplingParams | BeamSearchParams
++                if request.use_beam_search:
++                    sampling_params = request.to_beam_search_params(
++                        max_tokens, self.default_sampling_params
++                    )
++                else:
++                    sampling_params = request.to_sampling_params(
++                        max_tokens,
++                        self.default_sampling_params,
++                    )
++
++                request_id_item = f"{request_id}-{i}"
+ 
+-            self._log_inputs(
+-                request_id_item,
+-                engine_input,
+-                params=sampling_params,
+-                lora_request=lora_request,
+-            )
+-
+-            trace_headers = (
+-                None
+-                if raw_request is None
+-                else await self._get_trace_headers(raw_request.headers)
+-            )
+-            session_id = self._get_session_id(request, raw_request)
+-
+-            if isinstance(sampling_params, BeamSearchParams):
+-                generator = self.beam_search(
+-                    prompt=engine_input,
+-                    request_id=request_id,
++                self._log_inputs(
++                    request_id_item,
++                    engine_input,
+                     params=sampling_params,
+                     lora_request=lora_request,
+-                    trace_headers=trace_headers,
+-                    session_id=session_id,
+-                    priority=self._get_priority(request, raw_request),
+                 )
+-            else:
+-                generator = self.engine_client.generate(
+-                    engine_input,
+-                    sampling_params,
+-                    request_id_item,
+-                    lora_request=lora_request,
+-                    trace_headers=trace_headers,
+-                    priority=self._get_priority(request, raw_request),
+-                    data_parallel_rank=data_parallel_rank,
+-                    session_id=session_id,
++
++                trace_headers = (
++                    None
++                    if raw_request is None
++                    else await self._get_trace_headers(raw_request.headers)
+                 )
++                session_id = self._get_session_id(request, raw_request)
+ 
+-            generators.append(generator)
++                if isinstance(sampling_params, BeamSearchParams):
++                    generator = self.beam_search(
++                        prompt=engine_input,
++                        request_id=request_id,
++                        params=sampling_params,
++                        lora_request=lora_request,
++                        trace_headers=trace_headers,
++                        session_id=session_id,
++                        priority=self._get_priority(request, raw_request),
++                    )
++                elif request.stream and hasattr(self.engine_client, "start_generate"):
 +                    generator = await self.engine_client.start_generate(
 +                        engine_input,
 +                        sampling_params,
@@ -235,13 +334,29 @@
 +                        data_parallel_rank=data_parallel_rank,
 +                        session_id=session_id,
 +                    )
-+                except BaseException:
-+                    for prev in generators:
-+                        await prev.aclose()
-+                    raise
-             else:
-                 generator = self.engine_client.generate(
-                     engine_input,
++                    started_request_ids.append(request_id_item)
++                else:
++                    generator = self.engine_client.generate(
++                        engine_input,
++                        sampling_params,
++                        request_id_item,
++                        lora_request=lora_request,
++                        trace_headers=trace_headers,
++                        priority=self._get_priority(request, raw_request),
++                        data_parallel_rank=data_parallel_rank,
++                        session_id=session_id,
++                    )
++
++                generators.append(generator)
++        except BaseException:
++            if started_request_ids and hasattr(self.engine_client, "abort"):
++                await self.engine_client.abort(started_request_ids)
++            for prev in generators:
++                await prev.aclose()
++            raise
+ 
+         result_generator = merge_async_iterators(*generators)
+ 
 --- a/vllm/entrypoints/openai/responses/api_router.py
 +++ b/vllm/entrypoints/openai/responses/api_router.py
 @@ -15,6 +15,9 @@
