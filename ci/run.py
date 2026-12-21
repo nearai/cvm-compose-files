@@ -29,6 +29,7 @@ import layout
 import names
 import nginx
 import pins
+import portblock
 import privacy
 import public
 import stack
@@ -38,7 +39,7 @@ from common import (
     git_history, load_json, render_dir, sha256,
 )
 
-GUARDS = [layout, status, pins, privacy, public, frozen, claude, stack, nginx, docker, names]
+GUARDS = [layout, status, pins, privacy, public, frozen, claude, stack, portblock, nginx, docker, names]
 RULES = ["run.render", "exceptions.format", "exceptions.unused", "exceptions.counts"]
 ALL_RULES = RULES + [r for g in GUARDS for r in g.RULES]
 ENTRY_KEYS = {"rule", "path", "sha256", "reason", "remove_when"}
