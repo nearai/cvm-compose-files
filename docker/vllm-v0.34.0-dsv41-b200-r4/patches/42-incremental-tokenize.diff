@@ -1,0 +1,426 @@
+--- a/vllm/renderers/base.py
++++ b/vllm/renderers/base.py
+@@ -62,6 +62,7 @@
+     SingletonTokPrompt,
+     TokPrompt,
+ )
++from .incremental_tokenize import get_incremental_tokenizer
+ from .inputs.preprocess import extract_target_prompt
+ from .params import ChatParams, TokenizeParams
+ 
+@@ -677,6 +678,13 @@
+         kwargs = params.get_encode_kwargs()
+         if want_offsets:
+             kwargs = {**kwargs, "return_offsets_mapping": True}
++        elif (
++            (inc := get_incremental_tokenizer()) is not None
++            and not prompt.get("multi_modal_data")
++            and not prompt.get("multi_modal_uuids")
++            and (ids := inc.tokenize(tokenizer, prompt["prompt"], kwargs)) is not None
++        ):
++            return self._build_tokens_prompt(ids, prompt)
+         encoding = tokenizer(prompt["prompt"], **kwargs)
+         return self._build_tokens_prompt(
+             encoding["input_ids"],
+--- /dev/null
++++ b/vllm/renderers/incremental_tokenize.py
+@@ -0,0 +1,399 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Incremental prompt tokenization (opt-in, default off).
++
++A chat prompt is rendered to one string and then tokenized. In an agent loop
++the next request's string starts with the previous request's string, so
++tokenizing the whole of it again is mostly repeated work.
++
++This module keeps a bounded per-process cache from a hash of a rendered prefix
++to the token ids of that prefix. The prefix always ends immediately after a
++cut token (an added special token such as a role marker or end-of-sentence).
++For an added token T that has no lstrip/rstrip/single_word flag and overlaps
++no other added token, the tokenizer splits the input on T before it normalizes
++or pre-tokenizes anything, so::
++
++    encode(A + T + B) == encode(A + T) + encode(B)
++
++On a request the longest cached cut prefix of the new string is found, only the
++rest is tokenized, and the two id lists are joined. Every other case (no
++prefix, unknown encode arguments, truncation to a shorter length, offsets,
++multimodal input, an error) falls back to the ordinary full tokenization, so
++the cache can only change speed, never the ids. Cuts are never made inside
++plain text, because byte-level pre-tokenization and BPE merges cross such a
++cut.
++
++Keys are hashes of the rendered text; the cache stores token ids only in
++process memory. Nothing about a prompt is logged and metrics carry no labels.
++
++Environment (all read once, at first use):
++
++- ``VLLM_INCREMENTAL_TOKENIZE=1``                enable (default off)
++- ``VLLM_INCREMENTAL_TOKENIZE_CACHE_MB``         byte cap of the cache (default 512)
++- ``VLLM_INCREMENTAL_TOKENIZE_CUT_TOKENS``       comma separated candidate cut
++  tokens; only tokens that pass the tokenizer safety check are used
++- ``VLLM_INCREMENTAL_TOKENIZE_REGISTER_LAST``    cut points registered per
++  request (default 16)
++- ``VLLM_INCREMENTAL_TOKENIZE_MIN_CHARS``        shorter prompts are tokenized
++  in full (default 16384)
++- ``VLLM_INCREMENTAL_TOKENIZE_SHADOW_RATE``      fraction of cache hits whose
++  ids are re-checked against a full tokenization in a background thread
++  (default 0.01). A mismatch turns the cache off for the process.
++"""
++
++import hashlib
++import json
++import os
++import random
++import re
++import threading
++from collections import OrderedDict
++from concurrent.futures import ThreadPoolExecutor
++from functools import lru_cache
++from typing import Any
++
++import numpy as np
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++DEFAULT_CUT_TOKENS = (
++    # DeepSeek V4.1
++    "<｜User｜>",
++    "<｜Assistant｜>",
++    "<｜end▁of▁sentence｜>",
++    # GLM
++    "<|user|>",
++    "<|assistant|>",
++    "<|observation|>",
++    "<|system|>",
++)
++_ENCODE_KEYS = {"truncation", "max_length", "add_special_tokens"}
++
++
++def _env_bool(name: str) -> bool:
++    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
++
++
++def _env_num(name: str, default: float) -> float:
++    try:
++        return float(os.environ[name])
++    except (KeyError, ValueError):
++        return default
++
++
++# Registered lazily for the same reason as vllm/renderers/metrics.py.
++@lru_cache(maxsize=1)
++def _metrics() -> dict[str, Any]:
++    from prometheus_client import Counter, Gauge
++
++    def c(name: str, doc: str) -> Any:
++        return Counter(name=f"vllm:incremental_tokenize_{name}", documentation=doc)
++
++    def g(name: str, doc: str) -> Any:
++        return Gauge(
++            name=f"vllm:incremental_tokenize_{name}",
++            documentation=doc,
++            multiprocess_mode="livesum",
++        )
++
++    return dict(
++        hits=c("hits_total", "Prompts tokenized from a cached prefix."),
++        misses=c("misses_total", "Prompts tokenized in full with the cache on."),
++        bypass=c("bypass_total", "Prompts the cache did not handle."),
++        reused=c("tokens_reused_total", "Prompt tokens taken from the cache."),
++        fresh=c("tokens_tokenized_total", "Prompt tokens tokenized."),
++        evictions=c("evictions_total", "Cache entries evicted for size."),
++        shadow=c("shadow_checks_total", "Hits checked against a full tokenization."),
++        mismatch=c("shadow_mismatch_total", "Shadow checks that found different ids."),
++        bytes=g("cache_bytes", "Bytes of token ids held by the cache."),
++        entries=g("cache_entries", "Cache entries."),
++    )
++
++
++class _Slab:
++    """The ids of one request, shared by the entries registered from it."""
++
++    __slots__ = ("ids", "refs")
++
++    def __init__(self, ids: np.ndarray) -> None:
++        self.ids = ids
++        self.refs = 0
++
++
++def safe_cut_tokens(tokenizer: Any, candidates: tuple[str, ...]) -> dict[str, int]:
++    """The candidate tokens for which ``enc(A+T+B) == enc(A+T) + enc(B)`` holds.
++
++    A token qualifies when it is an added token with lstrip, rstrip and
++    single_word off; it is not normalized, or the normalizer is empty; and no
++    other added token can match across its edges (a longer token containing
++    it, or an overlap of the end of one token with the start of the other).
++    Returns ``{}`` when the tokenizer does not expose the information.
++    """
++    backend = getattr(tokenizer, "_tokenizer", None)
++    if backend is None or not hasattr(backend, "get_added_tokens_decoder"):
++        return {}
++    try:
++        decoder = backend.get_added_tokens_decoder()
++        norm = json.loads(backend.to_str()).get("normalizer")
++    except Exception:
++        return {}
++    empty_norm = norm is None or (
++        norm.get("type") == "Sequence" and not norm.get("normalizers")
++    )
++    added = {int(i): a for i, a in decoder.items()}
++    contents = [a.content for a in added.values()]
++    out: dict[str, int] = {}
++    for tid, a in added.items():
++        t = a.content
++        if t not in candidates:
++            continue
++        if a.lstrip or a.rstrip or a.single_word or (a.normalized and not empty_norm):
++            continue
++        ok = True
++        for u in contents:
++            if u == t:
++                continue
++            if t in u or u in t:
++                ok = False
++                break
++        if ok:
++            for u in contents:
++                # u starts inside t and runs past it, or ends inside t after
++                # starting before it; includes u == t (self-overlap).
++                for k in range(1, len(t)):
++                    if len(u) > k and u[:k] == t[-k:]:
++                        ok = False
++                    if len(u) > k and u[-k:] == t[:k]:
++                        ok = False
++        if ok:
++            out[t] = tid
++    return out
++
++
++class IncrementalTokenizer:
++    def __init__(
++        self,
++        *,
++        cache_bytes: int = 512 << 20,
++        register_last: int = 16,
++        min_chars: int = 16384,
++        shadow_rate: float = 0.01,
++        candidates: tuple[str, ...] = DEFAULT_CUT_TOKENS,
++        shadow_sync: bool = False,
++    ) -> None:
++        self.cache_bytes = cache_bytes
++        self.register_last = register_last
++        self.min_chars = min_chars
++        self.shadow_rate = shadow_rate
++        self.candidates = candidates
++        self.shadow_sync = shadow_sync
++        self.disabled = False
++        self._lock = threading.Lock()
++        self._d: OrderedDict[bytes, tuple[_Slab, int]] = OrderedDict()
++        self._bytes = 0
++        self._tokenizer_id: int | None = None
++        self._cut_re: re.Pattern[str] | None = None
++        self._cut_ids: np.ndarray | None = None
++        self._cut_set: frozenset[int] = frozenset()
++        self._shadow_pool: ThreadPoolExecutor | None = None
++        self._shadow_pending = 0
++        self._rng = random.Random()
++        # plain ints, for tests and metrics export
++        self.stats = dict(hit=0, miss=0, bypass=0, reused=0, fresh=0, evict=0,
++                          shadow=0, mismatch=0)
++
++    # ---- setup -------------------------------------------------------------
++    def _prepare(self, tokenizer: Any) -> bool:
++        if self._tokenizer_id == id(tokenizer):
++            return self._cut_re is not None
++        with self._lock:
++            self._tokenizer_id = id(tokenizer)
++            self._d.clear()
++            self._bytes = 0
++            cuts = safe_cut_tokens(tokenizer, self.candidates)
++            if not cuts:
++                self._cut_re = None
++                logger.warning("Incremental tokenization: no safe cut token; off")
++                return False
++            self._cut_re = re.compile(
++                "|".join(re.escape(t) for t in sorted(cuts, key=len, reverse=True))
++            )
++            self._cut_ids = np.array(sorted(cuts.values()), dtype=np.int32)
++            self._cut_set = frozenset(cuts.values())
++            logger.info("Incremental tokenization on with %d cut tokens", len(cuts))
++            return True
++
++    # ---- public ------------------------------------------------------------
++    def tokenize(self, tokenizer: Any, text: str, kwargs: dict[str, Any]) -> list[int] | None:
++        """Ids equal to ``tokenizer(text, **kwargs)["input_ids"]``, or None to
++        make the caller tokenize in full."""
++        m = _metrics()
++        if (
++            self.disabled
++            or len(text) < self.min_chars
++            or not set(kwargs) <= _ENCODE_KEYS
++            or kwargs.get("add_special_tokens", True)
++            or getattr(tokenizer, "truncation_side", "right") not in ("left", "right")
++            or not self._prepare(tokenizer)
++        ):
++            self.stats["bypass"] += 1
++            m["bypass"].inc()
++            return None
++        try:
++            return self._tokenize(tokenizer, text, kwargs, m)
++        except UnicodeEncodeError:  # lone surrogates cannot be hashed
++            self.stats["bypass"] += 1
++            m["bypass"].inc()
++            return None
++
++    # ---- internals ---------------------------------------------------------
++    def _tokenize(self, tokenizer: Any, text: str, kwargs: dict[str, Any], m: dict[str, Any]) -> list[int]:
++        assert self._cut_re is not None and self._cut_ids is not None
++        cuts = [mt.end() for mt in self._cut_re.finditer(text)]
++        h = hashlib.blake2b(digest_size=32)
++        digests: list[bytes] = []
++        prev = 0
++        for c in cuts:
++            h.update(text[prev:c].encode())
++            prev = c
++            digests.append(h.copy().digest())
++        hit_j = -1
++        pref: np.ndarray | None = None
++        with self._lock:
++            for j in range(len(cuts) - 1, -1, -1):
++                e = self._d.get(digests[j])
++                if e is not None:
++                    slab, n = e
++                    # sanity: the cached prefix must end with a cut token id
++                    if n > 0 and int(slab.ids[n - 1]) in self._cut_set:
++                        self._d.move_to_end(digests[j])
++                        hit_j, pref = j, slab.ids[:n]
++                    break
++        max_len = kwargs.get("max_length") if kwargs.get("truncation") else None
++        if pref is not None:
++            sub = dict(kwargs, truncation=False)
++            sub.pop("max_length", None)
++            suffix = np.asarray(
++                tokenizer(text[cuts[hit_j]:], **sub)["input_ids"], dtype=np.int32
++            )
++            ids = np.concatenate([pref, suffix])
++            base = len(pref)
++            first_new = hit_j + 1
++        else:
++            ids = np.asarray(tokenizer(text, **kwargs)["input_ids"], dtype=np.int32)
++            suffix = ids
++            base = 0
++            first_new = 0
++        truncated = max_len is not None and len(ids) > max_len
++        if truncated:
++            ids = (
++                ids[-max_len:]
++                if getattr(tokenizer, "truncation_side", "right") == "left"
++                else ids[:max_len]
++            )
++        else:
++            # the i-th cut token in the text is the i-th cut id in the ids
++            pos = np.flatnonzero(np.isin(suffix, self._cut_ids)) + base
++            if len(pos) == len(cuts) - first_new and len(pos):
++                self._register(ids, digests, pos, first_new)
++        reused = min(base, len(ids))
++        self.stats["hit" if pref is not None else "miss"] += 1
++        self.stats["reused"] += reused
++        self.stats["fresh"] += len(ids) - reused
++        m["hits" if pref is not None else "misses"].inc()
++        m["reused"].inc(reused)
++        m["fresh"].inc(len(ids) - reused)
++        if pref is not None and not truncated:
++            self._maybe_shadow(tokenizer, text, kwargs, ids, m)
++        return ids.tolist()
++
++    def _register(self, ids: np.ndarray, digests: list[bytes], pos: np.ndarray, first_new: int) -> None:
++        n_cuts = first_new + len(pos)
++        lo = max(0, n_cuts - self.register_last)
++        m = _metrics()
++        with self._lock:
++            new = [j for j in range(max(lo, first_new), n_cuts) if digests[j] not in self._d]
++            if not new:
++                return
++            keep = int(pos[new[-1] - first_new]) + 1
++            slab = _Slab(ids[:keep])
++            if slab.ids.nbytes > self.cache_bytes:
++                return
++            for j in new:
++                self._d[digests[j]] = (slab, int(pos[j - first_new]) + 1)
++                slab.refs += 1
++            self._bytes += slab.ids.nbytes
++            while self._bytes > self.cache_bytes and self._d:
++                _, (old, _n) = self._d.popitem(last=False)
++                old.refs -= 1
++                if old.refs == 0:
++                    self._bytes -= old.ids.nbytes
++                self.stats["evict"] += 1
++                m["evictions"].inc()
++            m["bytes"].set(self._bytes)
++            m["entries"].set(len(self._d))
++
++    def _maybe_shadow(self, tokenizer: Any, text: str, kwargs: dict[str, Any], ids: np.ndarray, m: dict[str, Any]) -> None:
++        if self.shadow_rate <= 0 or self._rng.random() >= self.shadow_rate:
++            return
++
++        def check() -> None:
++            try:
++                full = np.asarray(tokenizer(text, **kwargs)["input_ids"], dtype=np.int32)
++                ok = np.array_equal(full, ids)
++            except Exception:
++                ok = False
++            self.stats["shadow"] += 1
++            m["shadow"].inc()
++            if not ok:
++                self.stats["mismatch"] += 1
++                m["mismatch"].inc()
++                self.disabled = True
++                logger.error(
++                    "Incremental tokenization turned off: shadow check found "
++                    "different ids (%d prompt tokens)", len(ids)
++                )
++            with self._lock:
++                self._shadow_pending -= 1
++
++        with self._lock:
++            if self._shadow_pending >= 2:
++                return
++            self._shadow_pending += 1
++        if self.shadow_sync:
++            check()
++            return
++        if self._shadow_pool is None:
++            self._shadow_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="inctok-shadow")
++        self._shadow_pool.submit(check)
++
++    # ---- introspection -----------------------------------------------------
++    def memory(self) -> tuple[int, int]:
++        with self._lock:
++            return self._bytes, len(self._d)
++
++
++_instance: IncrementalTokenizer | None = None
++_instance_lock = threading.Lock()
++
++
++def get_incremental_tokenizer() -> IncrementalTokenizer | None:
++    """The process-wide instance, or None while the feature is off."""
++    global _instance
++    if _instance is not None:
++        return _instance
++    if not _env_bool("VLLM_INCREMENTAL_TOKENIZE"):
++        return None
++    with _instance_lock:
++        if _instance is None:
++            cand = os.environ.get("VLLM_INCREMENTAL_TOKENIZE_CUT_TOKENS")
++            _instance = IncrementalTokenizer(
++                cache_bytes=int(_env_num("VLLM_INCREMENTAL_TOKENIZE_CACHE_MB", 512) * (1 << 20)),
++                register_last=int(_env_num("VLLM_INCREMENTAL_TOKENIZE_REGISTER_LAST", 16)),
++                min_chars=int(_env_num("VLLM_INCREMENTAL_TOKENIZE_MIN_CHARS", 16384)),
++                shadow_rate=_env_num("VLLM_INCREMENTAL_TOKENIZE_SHADOW_RATE", 0.01),
++                candidates=tuple(c for c in cand.split(",") if c) if cand else DEFAULT_CUT_TOKENS,
++            )
++    return _instance

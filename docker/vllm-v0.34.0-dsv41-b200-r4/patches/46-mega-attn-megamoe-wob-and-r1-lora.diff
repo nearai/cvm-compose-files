@@ -1,0 +1,513 @@
+--- a/vllm/config/lora.py
++++ b/vllm/config/lora.py
+@@ -129,9 +129,16 @@
+         return self
+ 
+     def verify_with_kernel_config(self, kernel_config: KernelConfig) -> None:
+-        """Reject MegaMoE backends, which do not support LoRA."""
++        """Reject MegaMoE backends when LoRA targets MoE modules."""
++        import os as _os
+         moe_backend = kernel_config.moe_backend
+-        if moe_backend in MEGA_MOE_BACKENDS or moe_backend == "aiter_mega_moe":
++        _allow_nonmoe = _os.environ.get("DS41F_MEGAMOE_WOB_LORA", "0") == "1"
++        _targets = getattr(self, "target_modules", None) or ()
++        if isinstance(_targets, str):
++            _targets = [s.strip() for s in _targets.split(",") if s.strip()]
++        _moe_names = {"w1", "w2", "w3", "w13", "gate_proj", "up_proj", "down_proj", "experts", "w13_weight", "w2_weight"}
++        _targets_moe = (not _allow_nonmoe) or (not _targets) or any(str(m).strip() in _moe_names for m in _targets)
++        if _targets_moe and (moe_backend in MEGA_MOE_BACKENDS or moe_backend == "aiter_mega_moe"):
+             raise ValueError(
+                 f"LoRA is not supported with moe_backend={moe_backend!r}. "
+                 "Disable LoRA or select a MoE backend that supports LoRA."
+--- a/vllm/models/deepseek_v41/nvidia/model.py
++++ b/vllm/models/deepseek_v41/nvidia/model.py
+@@ -243,11 +243,10 @@
+             return DeepseekV4FlashInferSM120Attention
+         return DeepseekV4FlashInferMLAAttention
+     if backend is AttentionBackendEnum.FLASHMLA_MEGA_ATTN_DSV41:
+-        # FlashMLA mega attention reads the grouped ``wo_a`` weight directly
+-        # from its fused quantized output. LoRA wraps that layer after model
+-        # construction, so use the split-KV path whose grouped projection
+-        # explicitly applies the adapter delta.
+-        if vllm_config.lora_config is not None:
++        # MegaAttn non-attention-LoRA guard: allow SM100 MegaAttn
++        # when LoRA targets ONLY wo_b (never wo_a or wq_b), verified fail-closed post-LoRA!
++        from vllm_near_dsv41_r1_lora import ds41f_mega_attn_lora_compatible as _near_mega_ok
++        if not _near_mega_ok(vllm_config):
+             return DeepseekV4FlashMLAAttention
+         return DeepseekV4MegaAttnAttention
+     if backend in (
+@@ -265,7 +264,8 @@
+     # implementation itself stores. It declines topologies it cannot serve
+     # (non-SM100, TP that leaves fewer than WV_GROUP_SIZE heads per wo_a
+     # group, a build without the kernel), which then fall through to FlashMLA.
+-    if vllm_config.lora_config is None and DeepseekV4MegaAttnAttention.is_available_for(
++    from vllm_near_dsv41_r1_lora import ds41f_mega_attn_lora_compatible as _near_mega_ok2
++    if _near_mega_ok2(vllm_config) and DeepseekV4MegaAttnAttention.is_available_for(
+         vllm_config
+     ):
+         return DeepseekV4MegaAttnAttention
+@@ -1285,6 +1285,11 @@
+                             ].copy_(gathered_hashes)
+ 
+         full_num_tokens = positions.shape[0]
++        # Rank-1 LoRA epilogue fusion: post-LoRA install of meta-safe r=1 LoRA fusion + fail-closed MegaAttn check
++        if not getattr(self, '_ds41f_a1_post_lora_checked', False):
++            self._ds41f_a1_post_lora_checked = True
++            from vllm_near_dsv41_r1_lora import ds41f_install_r1_lora_fusion_on_model as _near_r1_install
++            _near_r1_install(self, rank=int(os.environ.get('DS_DP_RANK', '0')))
+         if self.use_sequence_parallel:
+             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
+                 forward_context = get_forward_context()
+--- /dev/null
++++ b/vllm_near_dsv41_r1_lora.py
+@@ -0,0 +1,449 @@
++# Rank-1 LoRA epilogue fusion: Meta-safe Rank-1 (r=1) LoRA Triton kernel + fail-closed MegaAttn guard
++from __future__ import annotations
++
++import os
++import torch
++
++_R1_KERNEL = None
++
++
++def _get_r1_kernel():
++    global _R1_KERNEL
++    if _R1_KERNEL is not None:
++        return _R1_KERNEL
++    import triton
++    import triton.language as tl
++
++    @triton.jit
++    def _ds41f_r1_lora_meta_kernel(
++        x_ptr,              # [M_pad, K] bf16/fp16, unit inner stride
++        y_ptr,              # [M_pad, N] bf16/fp16, unit inner stride (in-place add!)
++        a_ptr,              # [NUM_LORAS, K] live view of lora_a_stacked[0][:, 0, :]
++        b_ptr,              # [NUM_LORAS, N] live view of lora_b_stacked[0] slice 0
++        scale_val,          # fp32 scalar scale
++        sorted_tok_ptr,     # [M_pad] int32/int64 token_indices_sorted_by_lora_ids
++        num_toks_ptr,       # [MAX_LORAS + 1] int32 num_tokens_per_lora
++        start_loc_ptr,      # [MAX_LORAS + 2] int32 lora_token_start_loc
++        active_lora_ptr,    # [MAX_LORAS + 1] int32 active_lora_ids (-1 = inactive)
++        M_pad,
++        K: tl.constexpr,
++        N: tl.constexpr,
++        stride_xm,
++        stride_ym,
++        stride_al,
++        stride_ak,
++        stride_bl,
++        stride_bn,
++        BLOCK_M: tl.constexpr,
++        BLOCK_K: tl.constexpr,
++        BLOCK_N: tl.constexpr,
++    ):
++        """Meta-safe fused r=1 LoRA using Punica token_mapping_meta:
++          - Never touches padded rows (>= num_actual_tokens): ZERO OOB / Xid 31!
++          - Uses decoder_replay_layers's exact remapped token_mapping_meta!
++          - Reuses a[lora_id, :] and b[lora_id, :] across BLOCK_M tokens!
++          - Splits N across program_id(1) for full B200 SM occupancy on small decode!
++        """
++        pid_m = tl.program_id(0).to(tl.int64)
++        pid_n = tl.program_id(1).to(tl.int64)
++        lora_slot = tl.program_id(2).to(tl.int64)
++
++        lora_id = tl.load(active_lora_ptr + lora_slot).to(tl.int64)
++        if lora_id < 0:
++            return
++        if scale_val == 0.0:
++            return
++        lora_m_size = tl.load(num_toks_ptr + lora_slot).to(tl.int64)
++        m_base = pid_m * BLOCK_M
++        if m_base >= lora_m_size:
++            return
++        start = tl.load(start_loc_ptr + lora_slot).to(tl.int64)
++
++        offs_m = m_base + tl.arange(0, BLOCK_M).to(tl.int64)
++        mmask = offs_m < lora_m_size
++        tok_ids = tl.load(sorted_tok_ptr + start + offs_m, mask=mmask, other=0).to(tl.int64)
++        # Belt-and-suspenders bounds guard
++        valid_m = mmask & (tok_ids >= 0) & (tok_ids < M_pad)
++
++        # Pass 1: dot(x[tok_ids, :], a[lora_id, :]) in FP32, reusing a[lora_id] across BLOCK_M rows
++        acc = tl.zeros([BLOCK_M], dtype=tl.float32)
++        a_row = a_ptr + lora_id * stride_al
++        for k0 in range(0, K, BLOCK_K):
++            offs_k = k0 + tl.arange(0, BLOCK_K).to(tl.int64)
++            kmask = offs_k < K
++            av = tl.load(a_row + offs_k * stride_ak, mask=kmask, other=0.0).to(tl.float32)
++            xv = tl.load(
++                x_ptr + tok_ids[:, None] * stride_xm + offs_k[None, :],
++                mask=valid_m[:, None] & kmask[None, :],
++                other=0.0,
++            ).to(tl.float32)
++            acc += tl.sum(xv * av[None, :], axis=1)
++        coeffs = acc * scale_val
++
++        # Pass 2: fused axpy on this CTA's N tile, reusing b[lora_id, n_tile] across BLOCK_M rows
++        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N).to(tl.int64)
++        nmask = offs_n < N
++        b_row = b_ptr + lora_id * stride_bl
++        bv = tl.load(b_row + offs_n * stride_bn, mask=nmask, other=0.0).to(tl.float32)
++        y_ptrs = y_ptr + tok_ids[:, None] * stride_ym + offs_n[None, :]
++        ymask = valid_m[:, None] & nmask[None, :]
++        yv = tl.load(y_ptrs, mask=ymask, other=0.0).to(tl.float32)
++        out = yv + coeffs[:, None] * bv[None, :]
++        tl.store(y_ptrs, out.to(y_ptr.dtype.element_ty), mask=ymask)
++
++    _R1_KERNEL = _ds41f_r1_lora_meta_kernel
++    return _R1_KERNEL
++
++
++def ds41f_r1_lora_meta_ref(
++    x: torch.Tensor,
++    y: torch.Tensor,
++    a_vecs: torch.Tensor,
++    b_vecs: torch.Tensor,
++    scale: float,
++    sorted_tok_ids: torch.Tensor,
++    num_tokens_per_lora: torch.Tensor,
++    lora_token_start_loc: torch.Tensor,
++    active_lora_ids: torch.Tensor,
++    num_active_loras: int,
++) -> torch.Tensor:
++    """Exact FP32 reference implementation using Punica token_mapping_meta."""
++    out = y.to(torch.float32).clone()
++    if scale == 0.0 or num_active_loras <= 0:
++        return y.clone()
++    m_pad = int(x.shape[0])
++    for slot in range(int(num_active_loras)):
++        lid = int(active_lora_ids[slot].item())
++        if lid < 0:
++            continue
++        cnt = int(num_tokens_per_lora[slot].item())
++        if cnt <= 0:
++            continue
++        st = int(lora_token_start_loc[slot].item())
++        av = a_vecs[lid].to(torch.float32)
++        bv = b_vecs[lid].to(torch.float32)
++        for j in range(cnt):
++            tid = int(sorted_tok_ids[st + j].item())
++            if 0 <= tid < m_pad:
++                coeff = float(torch.dot(x[tid].to(torch.float32), av).item()) * float(scale)
++                out[tid] = out[tid] + coeff * bv
++    return out.to(y.dtype)
++
++
++def ds41f_r1_lora_meta_add_(
++    x: torch.Tensor,
++    y: torch.Tensor,
++    a_vecs: torch.Tensor,
++    b_vecs: torch.Tensor,
++    scale: float,
++    sorted_tok_ids: torch.Tensor,
++    num_tokens_per_lora: torch.Tensor,
++    lora_token_start_loc: torch.Tensor,
++    active_lora_ids: torch.Tensor,
++    num_active_loras: int,
++) -> torch.Tensor:
++    """In-place meta-safe fused r=1 LoRA update on CUDA (Triton) or exact reference on CPU."""
++    m_pad, k = int(x.shape[0]), int(x.shape[1])
++    n = int(y.shape[1])
++    if m_pad == 0 or scale == 0.0 or num_active_loras <= 0:
++        return y
++    if not x.is_cuda:
++        y.copy_(
++            ds41f_r1_lora_meta_ref(
++                x, y, a_vecs, b_vecs, scale,
++                sorted_tok_ids, num_tokens_per_lora, lora_token_start_loc,
++                active_lora_ids, num_active_loras,
++            )
++        )
++        return y
++    import triton
++    kern = _get_r1_kernel()
++    # Decode (M <= 64): BLOCK_M=1 + split N across 5..10 CTAs for high B200 SM occupancy.
++    # Prefill (M > 64): BLOCK_M=16 reuses a[lid] & b[lid] 16x across tokens!
++    block_m = 1 if m_pad <= 64 else 16
++    block_n = 512 if m_pad <= 64 else 1024
++    block_k = 1024 if block_m == 1 else 256
++    grid = (triton.cdiv(m_pad, block_m), triton.cdiv(n, block_n), int(num_active_loras))
++    kern[grid](
++        x, y, a_vecs, b_vecs, float(scale),
++        sorted_tok_ids, num_tokens_per_lora, lora_token_start_loc, active_lora_ids,
++        m_pad, K=k, N=n,
++        stride_xm=x.stride(0), stride_ym=y.stride(0),
++        stride_al=a_vecs.stride(0), stride_ak=a_vecs.stride(1),
++        stride_bl=b_vecs.stride(0), stride_bn=b_vecs.stride(1),
++        BLOCK_M=block_m, BLOCK_K=block_k, BLOCK_N=block_n,
++        num_warps=4 if block_m == 1 else 8,
++    )
++    return y
++
++
++def _resolve_r1_views(
++    a_t: torch.Tensor, b_t: torch.Tensor, k: int, n: int
++) -> tuple[torch.Tensor, torch.Tensor, int] | None:
++    """Resolve zero-copy rank-0 views `(a_view [L, K], b_view [L, N], max_r)`.
++    Handles both vLLM B layouts: `[L, (1,) N, R]` and `[L, (1,) R, N]`.
++    """
++    a_3d = a_t.squeeze(1) if a_t.ndim == 4 and a_t.shape[1] == 1 else a_t
++    b_3d = b_t.squeeze(1) if b_t.ndim == 4 and b_t.shape[1] == 1 else b_t
++    if a_3d.ndim != 3 or b_3d.ndim != 3:
++        return None
++    if int(a_3d.shape[2]) != k:
++        return None
++    max_r = int(a_3d.shape[1])
++    a_view = a_3d[:, 0, :]
++    if int(b_3d.shape[1]) == n and int(b_3d.shape[2]) == max_r:
++        b_view = b_3d[:, :, 0]
++    elif int(b_3d.shape[1]) == max_r and int(b_3d.shape[2]) == n:
++        b_view = b_3d[:, 0, :]
++    else:
++        return None
++    return a_view, b_view, max_r
++
++
++def _is_lora_wrapped(mod) -> bool:
++    return mod is not None and (hasattr(mod, "punica_wrapper") or "LoRA" in type(mod).__name__)
++
++
++def ds41f_install_r1_lora_fusion_on_model(model, *, rank: int = 0) -> int:
++    """Post-LoRA install (invoked lazily on first `DeepseekV4Model.forward`, AFTER `create_lora_manager`!):
++      1. Fail-closed verification: EVERY `MegaAttn` child module OTHER than `wo_b` (including raw-read
++         `wo_a` and row-permuted `wq_b`!) MUST NOT be LoRA-wrapped!
++      2. Enforces `max_lora_rank == 1` (`--max-lora-rank 1`) before enabling CUDA-graph-captured r=1
++         fusion (eliminates r > 1 graph truncation AND guarantees stride_bn == 1!).
++      3. Hooks `wo_b.set_lora` with ZERO GPU syncs to detect real non-dummy adapter load for our
++         non-vacuous Step-1 live parity check vs stock Punica.
++      4. Hooks `punica_wrapper.add_lora_linear` consuming `punica.token_mapping_meta`.
++    """
++    mega_layers = 0
++    wob_wrapped = 0
++    want_r1 = os.environ.get("DS41F_R1_LORA_FUSE", "0") == "1"
++    allow_higher_max_r = os.environ.get("DS41F_R1_ALLOW_HIGHER_MAX_RANK", "0") == "1"
++    r1_ptrs: set[tuple[int, int]] = set()
++    pw_seen: dict[int, object] = {}
++    verify_state = {"real_lora_loaded": False, "done": False, "disabled": False}
++    rejected_max_r = 0
++
++    layers = getattr(model, "layers", [])
++    for idx, layer in enumerate(layers):
++        attn = getattr(layer, "attn", None)
++        if attn is None:
++            continue
++        cls_name = type(attn).__name__
++        if "MegaAttn" in cls_name:
++            mega_layers += 1
++            # Fail-closed check: EVERY attention child other than `wo_b` (esp. `wo_a` & permuted `wq_b`)
++            # MUST NOT be LoRA-wrapped!
++            for child_name in ("wo_a", "wq_b", "wq_a", "wkv_a", "wkv_b", "fused_wqa_wkv"):
++                ch = getattr(attn, child_name, None)
++                if _is_lora_wrapped(ch):
++                    raise RuntimeError(
++                        f"[near_dsv41][FATAL] Layer {idx} uses {cls_name} but attn.{child_name} "
++                        f"IS LoRA-wrapped ({type(ch).__name__})! MegaAttn only permits wo_b LoRA!"
++                    )
++        wo_b = getattr(attn, "wo_b", None)
++        if wo_b is not None and hasattr(wo_b, "punica_wrapper"):
++            wob_wrapped += 1
++            pw = getattr(wo_b, "punica_wrapper", None)
++            a_st = getattr(wo_b, "lora_a_stacked", None)
++            b_st = getattr(wo_b, "lora_b_stacked", None)
++            if want_r1 and pw is not None and a_st and b_st and len(a_st) == 1 and len(b_st) == 1:
++                a_t, b_t = a_st[0], b_st[0]
++                a_3d = a_t.squeeze(1) if a_t.ndim == 4 and a_t.shape[1] == 1 else a_t
++                max_r = int(a_3d.shape[1]) if a_3d.ndim == 3 else 0
++                if max_r == 1 or (max_r > 1 and allow_higher_max_r):
++                    pw_seen[id(pw)] = pw
++                    r1_ptrs.add((int(a_t.data_ptr()), int(b_t.data_ptr())))
++                    # Single zero-GPU-sync set_lora tracker (detects real adapter load + guards r > 1!)
++                    if not getattr(wo_b, "_ds41f_r1_tracked", False):
++                        orig_set = getattr(wo_b, "set_lora", None)
++                        if callable(orig_set):
++                            def _make_set_tracker(_orig, _max_r):
++                                def _tracked_set(index, lora_a, lora_b, *args, **kwargs):
++                                    # Check rank purely from input tensor shape (0 GPU syncs!)
++                                    la = lora_a[0] if isinstance(lora_a, (tuple, list)) else lora_a
++                                    if isinstance(la, torch.Tensor) and la.ndim >= 2 and int(la.shape[0]) > 1:
++                                        raise RuntimeError(
++                                            f"[near_dsv41][FATAL] Attempted to load rank-{int(la.shape[0])} "
++                                            f"LoRA into DS41F_R1_LORA_FUSE=1 (captured for r=1 only)!"
++                                        )
++                                    ret = _orig(index, lora_a, lora_b, *args, **kwargs)
++                                    # Mark real non-dummy LoRA loaded (CPU-side / non-capturing load path)
++                                    if isinstance(la, torch.Tensor) and not (la.is_cuda and torch.cuda.is_current_stream_capturing()):
++                                        if bool((la != 0).any().item()):
++                                            verify_state["real_lora_loaded"] = True
++                                    return ret
++                                return _tracked_set
++                            wo_b.set_lora = _make_set_tracker(orig_set, max_r)
++                        wo_b._ds41f_r1_tracked = True
++                else:
++                    rejected_max_r = max_r
++
++    if want_r1 and wob_wrapped > 0 and not r1_ptrs and rank == 0:
++        print(
++            f"[near_dsv41][r1_lora][INFO] Skipping r=1 fusion because max_lora_rank={rejected_max_r} != 1 "
++            f"(pass --max-lora-rank 1 for stride-1 coalesced r=1 fusion with zero CUDA-graph truncation risk).",
++            flush=True,
++        )
++
++    hooked_pws = 0
++    if want_r1 and pw_seen and r1_ptrs:
++        for pw in pw_seen.values():
++            if getattr(pw, "_ds41f_r1_pw_hooked", False):
++                continue
++            orig_add = getattr(pw, "add_lora_linear", None)
++            if not callable(orig_add):
++                continue
++
++            def _make_add_lora_linear(_pw, _orig):
++                def _fast_add_lora_linear(
++                    y: torch.Tensor,
++                    x: torch.Tensor,
++                    lora_a_stacked: tuple[torch.Tensor, ...],
++                    lora_b_stacked: tuple[torch.Tensor, ...],
++                    scale: float,
++                    output_slices: tuple[int, ...],
++                    *args,
++                    **kwargs,
++                ):
++                    add_inputs = kwargs.get("add_inputs", True)
++                    if (
++                        not verify_state["disabled"]
++                        and add_inputs
++                        and len(lora_a_stacked) == 1
++                        and len(lora_b_stacked) == 1
++                        and len(output_slices) == 1
++                        and x.ndim == 2
++                        and y.ndim == 2
++                        and x.stride(1) == 1
++                        and y.stride(1) == 1
++                    ):
++                        a_t, b_t = lora_a_stacked[0], lora_b_stacked[0]
++                        if (int(a_t.data_ptr()), int(b_t.data_ptr())) in r1_ptrs:
++                            meta_obj = getattr(_pw, "token_mapping_meta", None)
++                            if meta_obj is not None:
++                                spec_active = bool(getattr(getattr(_pw, "lora_config", None), "specialize_active_lora", False))
++                                (
++                                    _tok_map,
++                                    sorted_tok,
++                                    num_toks,
++                                    start_loc,
++                                    active_ids,
++                                    no_lora_cpu,
++                                    num_active_loras,
++                                ) = meta_obj.meta_args(int(x.size(0)), spec_active)
++                                # Base-only batch or num_active_loras==0 graph: ZERO kernel launches!
++                                if bool(no_lora_cpu.item()):
++                                    return
++                                n_act = int(num_active_loras.item()) if isinstance(num_active_loras, torch.Tensor) else int(num_active_loras)
++                                if n_act <= 0:
++                                    return
++                                views = _resolve_r1_views(a_t, b_t, int(x.shape[1]), int(y.shape[1]))
++                                if views is not None:
++                                    a_view, b_view, _ = views
++                                    # Non-vacuous Step-1 live parity check ONLY after real LoRA weights load!
++                                    if (
++                                        rank == 0
++                                        and verify_state["real_lora_loaded"]
++                                        and not verify_state["done"]
++                                        and os.environ.get("DS41F_R1_LORA_VERIFY_FIRST", "1") == "1"
++                                        and not (x.is_cuda and torch.cuda.is_current_stream_capturing())
++                                    ):
++                                        y_in = y.clone()
++                                        y_ref = y.clone()
++                                        _orig(y_ref, x, lora_a_stacked, lora_b_stacked, scale, output_slices, *args, **kwargs)
++                                        ds41f_r1_lora_meta_add_(
++                                            x, y, a_view, b_view, float(scale),
++                                            sorted_tok, num_toks, start_loc, active_ids, n_act,
++                                        )
++                                        ref_delta = float((y_ref.float() - y_in.float()).abs().max().item())
++                                        if ref_delta > 0.0:
++                                            live_err = float((y.float() - y_ref.float()).abs().max().item())
++                                            verify_state["done"] = True
++                                            if live_err >= 5e-2:
++                                                verify_state["disabled"] = True
++                                                y.copy_(y_ref)
++                                                print(
++                                                    f"[near_dsv41][r1_lora][WARN] Non-vacuous Step-1 parity mismatch "
++                                                    f"(max_abs={live_err:.5f}, ref_delta={ref_delta:.5f}); auto-disabling!",
++                                                    flush=True,
++                                                )
++                                                return
++                                            print(
++                                                f"[near_dsv41][r1_lora] Non-vacuous Step-1 live parity PASSED "
++                                                f"(max_abs={live_err:.5f}, ref_delta={ref_delta:.5f}, M={x.shape[0]})!",
++                                                flush=True,
++                                            )
++                                        return
++                                    ds41f_r1_lora_meta_add_(
++                                        x, y, a_view, b_view, float(scale),
++                                        sorted_tok, num_toks, start_loc, active_ids, n_act,
++                                    )
++                                    return
++                    return _orig(y, x, lora_a_stacked, lora_b_stacked, scale, output_slices, *args, **kwargs)
++
++                return _fast_add_lora_linear
++
++            pw.add_lora_linear = _make_add_lora_linear(pw, orig_add)
++            pw._ds41f_r1_pw_hooked = True
++            hooked_pws += 1
++
++    # 5. Rank-0 synthetic boot parity + padded-row OOB + mixed-batch isolation selftest
++    st_msg = "selftest=skipped"
++    if rank == 0 and want_r1 and torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing():
++        dev = torch.cuda.current_device()
++        g = torch.Generator(device=dev).manual_seed(41)
++        # 24 padded rows, only first 16 are real (rows 16..23 are CUDA-graph padding!)
++        x = torch.randn((24, 8192), dtype=torch.bfloat16, device=dev, generator=g)
++        y0 = torch.randn((24, 5120), dtype=torch.bfloat16, device=dev, generator=g)
++        a_v = torch.randn((2, 8192), dtype=torch.bfloat16, device=dev, generator=g) * 0.02
++        b_v = torch.randn((2, 5120), dtype=torch.bfloat16, device=dev, generator=g) * 0.02
++        # Active rows: adapter 0 on [1,5,9,13], adapter 1 on [3,7,11,15]; even rows 0..14=base; 16..23=pad
++        sorted_tok = torch.tensor([1, 5, 9, 13, 3, 7, 11, 15] + [999999] * 16, dtype=torch.int32, device=dev)
++        num_toks = torch.tensor([4, 4, 0], dtype=torch.int32, device=dev)
++        start_loc = torch.tensor([0, 4, 8, 8], dtype=torch.int32, device=dev)
++        active_ids = torch.tensor([0, 1, -1], dtype=torch.int32, device=dev)
++        y_fused = y0.clone()
++        ds41f_r1_lora_meta_add_(x, y_fused, a_v, b_v, 1.0, sorted_tok, num_toks, start_loc, active_ids, 2)
++        y_ref = ds41f_r1_lora_meta_ref(x, y0, a_v, b_v, 1.0, sorted_tok, num_toks, start_loc, active_ids, 2)
++        max_abs = float((y_fused.float() - y_ref.float()).abs().max().item())
++        base_diff = float((y_fused[0:16:2].float() - y0[0:16:2].float()).abs().max().item())
++        pad_diff = float((y_fused[16:].float() - y0[16:].float()).abs().max().item())
++        lora_diff = float((y_fused[1:16:2].float() - y0[1:16:2].float()).abs().max().item())
++        if max_abs >= 2e-2 or base_diff != 0.0 or pad_diff != 0.0 or lora_diff == 0.0:
++            raise RuntimeError(
++                f"[near_dsv41][r1_lora][selftest] FAILED: max_abs={max_abs:.6f} "
++                f"base_diff={base_diff:.6f} pad_diff={pad_diff:.6f} lora_diff={lora_diff:.6f}"
++            )
++        st_msg = f"r1_lora_max_abs={max_abs:.5f} base_iso={base_diff:.1f} pad_iso={pad_diff:.1f} lora_delta={lora_diff:.4f}"
++
++    if rank == 0:
++        print(
++            f"[near_dsv41][mega+r1_lora] mega_attn_layers={mega_layers} "
++            f"wob_lora_layers={wob_wrapped} punica_hooked={hooked_pws} {st_msg}",
++            flush=True,
++        )
++    return wob_wrapped
++
++
++def ds41f_mega_attn_lora_compatible(vllm_config) -> bool:
++    """Fail-closed MegaAttn compatibility gate:
++    Returns True iff either no LoRA, OR DS41F_MEGA_ATTN_WOB_LORA=1 AND LoRAConfig's
++    explicit `target_modules` / `lora_target_modules` is non-empty and a subset of `{"wo_b"}`.
++    NEVER accepts `target_modules is None` (which means wrap ALL modules in vLLM!).
++    """
++    lc = getattr(vllm_config, "lora_config", None)
++    if lc is None:
++        return True
++    if os.environ.get("DS41F_MEGA_ATTN_WOB_LORA", "0") != "1":
++        return False
++    targets = getattr(lc, "lora_target_modules", None)
++    if targets is None:
++        targets = getattr(lc, "target_modules", None)
++    if targets is None:
++        return False
++    if isinstance(targets, str):
++        targets = [s.strip() for s in targets.split(",") if s.strip()]
++    tset = {str(t).strip() for t in targets}
++    if not tset:
++        return False
++    return tset.issubset({"wo_b"})
