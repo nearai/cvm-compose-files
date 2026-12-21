@@ -138,7 +138,7 @@ services:
       - VLLM_BACKEND_CONVERSATION_AFFINITY=1
       - VLLM_BACKEND_AFFINITY_MAX_IMBALANCE=64
       # Per pair (one pd-router = one backend); keep at or below the engines' --max-num-seqs.
-      - VLLM_BACKEND_MAX_INFLIGHT=64
+      - VLLM_BACKEND_MAX_INFLIGHT=128
       - VLLM_PROXY_MAX_REQUEST_SIZE=104857600
       - VLLM_PROXY_POOL_IDLE_TIMEOUT_SECS=3
       - TLS_CERT_PATH=/etc/letsencrypt/live/completions.near.ai/fullchain.pem
@@ -225,6 +225,7 @@ services:
       - VLLM_NEAR_DISABLE_UVA=1
       - VLLM_USE_V2_MODEL_RUNNER=1
       - VLLM_CONFIDENTIAL_COMPUTE=1
+      - VLLM_LATTICE_E8_MLA_CUDA=1
       - VLLM_NEAR_KDA_FP8=1
       - VLLM_NEAR_KDA_SLICE=1
       - CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -244,12 +245,12 @@ services:
       - UCX_LOG_LEVEL=info
       - UCX_PROTO_INFO=y
       - VLLM_ADMIT_ROLE=prefill
-      - VLLM_ADMIT_LONG_CUTOFF_TOKENS=32768
+      - VLLM_ADMIT_LONG_CUTOFF_TOKENS=65536
       - VLLM_ADMIT_SHORT_MAX_TOKENS=81920
-      - VLLM_ADMIT_LONG_MAX_INFLIGHT=1
+      - VLLM_ADMIT_LONG_MAX_INFLIGHT=3
       - VLLM_ADMIT_LONG_YIELD_SHORT_TOKENS=20480
       - VLLM_ADMIT_RETRY_AFTER_SHORT_S=1
-      - VLLM_ADMIT_RETRY_AFTER_LONG_S=10
+      - VLLM_ADMIT_RETRY_AFTER_LONG_S=4
       # Prompt and stable-prefix Mamba/KDA checkpoints and Mamba-aware eviction (image patches 31-33);
       # 154827 is the chat template's first user-turn role token. Set on both engines.
       - VLLM_NEAR_ONEPASS_CKPT=1
@@ -281,8 +282,8 @@ services:
       --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
       --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","prefill_cudagraph_capture_token_sizes":[64,128,192,256,384,512,640,768,896,1024]}'
       --moe-backend humming
-      --attention-backend FLASHMLA_SPARSE
-      --kv-cache-dtype auto
+      --attention-backend CUSTOM
+      --kv-cache-dtype lattice_e8_mla3
       --mamba-ssm-cache-dtype bfloat16
       --no-disable-hybrid-kv-cache-manager
       --enable-prefix-caching
@@ -293,7 +294,7 @@ services:
       --host 0.0.0.0
       --port 9100
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:prefill","gpu:0,1","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-pgraph1024-img4-vid0"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:prefill","gpu:0,1","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-pgraph1024-img4-vid0"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -311,7 +312,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-pgraph1024-img4-vid0"
+      nearai.otel.config_variant: "vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-pgraph1024-img4-vid0"
 
   model-vllm-glm53-a-decode0:
     <<: *glm53-engine-common
@@ -347,6 +348,7 @@ services:
       - VLLM_NEAR_DISABLE_UVA=1
       - VLLM_USE_V2_MODEL_RUNNER=1
       - VLLM_CONFIDENTIAL_COMPUTE=1
+      - VLLM_LATTICE_E8_MLA_CUDA=1
       - VLLM_NEAR_KDA_FP8=1
       - VLLM_NEAR_KDA_SLICE=1
       - CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -400,8 +402,8 @@ services:
       --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
       --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[1,2,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256,272,288,304,320,336,352,368,384,400,416,432,448,464,480,496,512,576,640,704,768,832,896,960,1024,1152,1280,1408,1536,1664,1792,1920,2048]}'
       --moe-backend humming
-      --attention-backend FLASHMLA_SPARSE
-      --kv-cache-dtype auto
+      --attention-backend CUSTOM
+      --kv-cache-dtype lattice_e8_mla3
       --mamba-ssm-cache-dtype bfloat16
       --no-disable-hybrid-kv-cache-manager
       --enable-prefix-caching
@@ -412,7 +414,7 @@ services:
       --host 0.0.0.0
       --port 9110
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:decode","gpu:2,3","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:a","pd_role:decode","gpu:2,3","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -430,7 +432,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
+      nearai.otel.config_variant: "vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
 
   sidecar-glm53-netns-b:
     image: curlimages/curl@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17
@@ -485,6 +487,7 @@ services:
       - VLLM_NEAR_DISABLE_UVA=1
       - VLLM_USE_V2_MODEL_RUNNER=1
       - VLLM_CONFIDENTIAL_COMPUTE=1
+      - VLLM_LATTICE_E8_MLA_CUDA=1
       - VLLM_NEAR_KDA_FP8=1
       - VLLM_NEAR_KDA_SLICE=1
       - CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -504,12 +507,12 @@ services:
       - UCX_LOG_LEVEL=info
       - UCX_PROTO_INFO=y
       - VLLM_ADMIT_ROLE=prefill
-      - VLLM_ADMIT_LONG_CUTOFF_TOKENS=32768
+      - VLLM_ADMIT_LONG_CUTOFF_TOKENS=65536
       - VLLM_ADMIT_SHORT_MAX_TOKENS=81920
-      - VLLM_ADMIT_LONG_MAX_INFLIGHT=1
+      - VLLM_ADMIT_LONG_MAX_INFLIGHT=3
       - VLLM_ADMIT_LONG_YIELD_SHORT_TOKENS=20480
       - VLLM_ADMIT_RETRY_AFTER_SHORT_S=1
-      - VLLM_ADMIT_RETRY_AFTER_LONG_S=10
+      - VLLM_ADMIT_RETRY_AFTER_LONG_S=4
       # Prompt and stable-prefix Mamba/KDA checkpoints and Mamba-aware eviction (image patches 31-33);
       # 154827 is the chat template's first user-turn role token. Set on both engines.
       - VLLM_NEAR_ONEPASS_CKPT=1
@@ -541,8 +544,8 @@ services:
       --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
       --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'
       --moe-backend humming
-      --attention-backend FLASHMLA_SPARSE
-      --kv-cache-dtype auto
+      --attention-backend CUSTOM
+      --kv-cache-dtype lattice_e8_mla3
       --mamba-ssm-cache-dtype bfloat16
       --no-disable-hybrid-kv-cache-manager
       --enable-prefix-caching
@@ -553,7 +556,7 @@ services:
       --host 0.0.0.0
       --port 9120
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:b","pd_role:prefill","gpu:4,5","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:b","pd_role:prefill","gpu:4,5","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -571,7 +574,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
+      nearai.otel.config_variant: "vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
 
   model-vllm-glm53-b-decode0:
     <<: *glm53-engine-common
@@ -607,6 +610,7 @@ services:
       - VLLM_NEAR_DISABLE_UVA=1
       - VLLM_USE_V2_MODEL_RUNNER=1
       - VLLM_CONFIDENTIAL_COMPUTE=1
+      - VLLM_LATTICE_E8_MLA_CUDA=1
       - VLLM_NEAR_KDA_FP8=1
       - VLLM_NEAR_KDA_SLICE=1
       - CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -660,8 +664,8 @@ services:
       --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
       --compilation-config '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[1,2,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256,272,288,304,320,336,352,368,384,400,416,432,448,464,480,496,512,576,640,704,768,832,896,960,1024,1152,1280,1408,1536,1664,1792,1920,2048]}'
       --moe-backend humming
-      --attention-backend FLASHMLA_SPARSE
-      --kv-cache-dtype auto
+      --attention-backend CUSTOM
+      --kv-cache-dtype lattice_e8_mla3
       --mamba-ssm-cache-dtype bfloat16
       --no-disable-hybrid-kv-cache-manager
       --enable-prefix-caching
@@ -672,7 +676,7 @@ services:
       --host 0.0.0.0
       --port 9130
     labels:
-      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:b","pd_role:decode","gpu:6,7","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"]}]'
+      com.datadoghq.ad.logs: '[{"source":"vllm","service":"vllm","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","replica:b","pd_role:decode","gpu:6,7","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "vllm"
       nearai.otel.service: "vllm"
@@ -690,7 +694,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
+      nearai.otel.config_variant: "vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
 
   pd-router-glm53-a:
     # One router per prefill/decode pair.
@@ -720,7 +724,7 @@ services:
       - PD_KV_TIMEOUT_S=20
       - PD_DECODE_MAX_S=300
       - PD_HEALTH_TIMEOUT_S=2
-      - PD_MAX_IMBALANCE=64
+      - PD_MAX_IMBALANCE=128
       - PD_STATS_LOG_S=60
       # Decode-direct: a chat follow-up with a short new tail goes straight to the decode rank that served the
       # conversation; the decoders' admission gate refuses one that is too long and the router falls back to P/D.
@@ -749,7 +753,7 @@ services:
     restart: unless-stopped
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"]}]'
+      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "pd-router"
       nearai.otel.service: "pd-router"
@@ -765,7 +769,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
+      nearai.otel.config_variant: "vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
 
   pd-router-glm53-b:
     # One router per prefill/decode pair.
@@ -795,7 +799,7 @@ services:
       - PD_KV_TIMEOUT_S=20
       - PD_DECODE_MAX_S=300
       - PD_HEALTH_TIMEOUT_S=2
-      - PD_MAX_IMBALANCE=64
+      - PD_MAX_IMBALANCE=128
       - PD_STATS_LOG_S=60
       # Decode-direct: a chat follow-up with a short new tail goes straight to the decode rank that served the
       # conversation; the decoders' admission gate refuses one that is too long and the router falls back to P/D.
@@ -824,7 +828,7 @@ services:
     restart: unless-stopped
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"]}]'
+      com.datadoghq.ad.logs: '[{"source":"pd-router","service":"pd-router","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "pd-router"
       nearai.otel.service: "pd-router"
@@ -840,7 +844,7 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
+      nearai.otel.config_variant: "vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
 
   dcgm-glm53:
     image: nvcr.io/nvidia/k8s/dcgm-exporter@sha256:ed594cf53fe6942e84b07b0740cdcbb249fa4b39cb21feeebf93881ae51f0b5e
@@ -1242,7 +1246,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-pgraph1024-img4-vid0"
+                      config_variant: "vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-pgraph1024-img4-vid0"
               - job_name: vllm-model-vllm-glm53-a-decode0
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -1333,7 +1337,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
+                      config_variant: "vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
               - job_name: vllm-model-vllm-glm53-b-prefill0
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -1416,7 +1420,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
+                      config_variant: "vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
               - job_name: vllm-model-vllm-glm53-b-decode0
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -1507,7 +1511,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
+                      config_variant: "vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
               - job_name: pd-router-pd-router-glm53-a
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -1534,7 +1538,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
+                      config_variant: "vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
               # A router answers 503 while any engine rank is down, so a missed scrape is expected then.
               # Only the router's own series are kept; its aggregated engine series are scraped directly.
               - job_name: pd-router-pd-router-glm53-b
@@ -1563,7 +1567,7 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
-                      config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
+                      config_variant: "vllm0340-e8r1-w4afp8-e8mla3-custom-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
               - job_name: dcgm-dcgm-glm53
                 scrape_interval: 30s
                 metrics_path: /metrics
