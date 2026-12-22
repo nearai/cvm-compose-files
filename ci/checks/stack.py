@@ -1,4 +1,4 @@
-"""stack: engine isolation, proxy wiring, registrar auth and OTel labels, from the un-interpolated render.
+"""stack: engine isolation, serving flags, proxy wiring, registrar auth and OTel labels.
 
 The checks read the render with `interpolate=False`: anchors are resolved, while the deploy-time
 markers and `$$` escapes stay as written.
@@ -10,14 +10,18 @@ import re
 import shlex
 
 from privacy import SENTINEL
-from common import SERVICES, Finding, YamlError, parse_yaml, variable_upstreams
+from common import (
+    SERVICES, Finding, YamlError, engine_kind, flag_values, parse_yaml, service_tokens, variable_upstreams,
+)
 
 RULES = [
     "stack.engine-network", "stack.engine-member", "stack.engine-backend", "stack.engine-pending",
     "stack.proxy-depends", "stack.proxy-env", "stack.registrar-auth",
     "stack.otel-collector", "stack.otel-logs", "stack.otel-scrape", "stack.dcgm-csv", "stack.node-exporter",
+    "stack.engine-cache-report", "stack.engine-prefix-cache", "stack.engine-metrics", "stack.engine-uva",
+    "stack.engine-shared-kv", "stack.proxy-usage", "stack.proxy-model", "stack.proxy-nofile", "stack.config-variant",
 ]
-DIFF_RULES = []
+DIFF_RULES = ["stack.config-variant"]
 
 ENGINE_IMAGE = re.compile(r"^(docker\.io/)?(lmsysorg/sglang|vllm/vllm-openai|nearaidev/sglang|nearaidev/vllm)[@:]")
 PROXY_IMAGE = re.compile(r"^(docker\.io/)?nearaidev/vllm-proxy-rs[@:]")
@@ -58,6 +62,16 @@ DCGM_FIELD = re.compile(r"^DCGM_(FI|EXP)_[A-Z0-9_]+$")
 NODE_EXPORTER_IMAGE = re.compile(r"^(docker\.io/)?prom/node-exporter[@:]")
 # The reviewed node-exporter collectors; any other one needs a review of the series it adds.
 NODE_EXPORTER_COLLECTORS = ("cpu", "stat", "loadavg", "meminfo", "vmstat", "pressure")
+
+# Serving engines: flags that billing, metrics and the cached-token report depend on.
+CACHE_REPORT_FLAG = {"vllm": "--enable-prompt-tokens-details", "sglang": "--enable-cache-report"}
+PREFIX_CACHE_OFF = ("--no-enable-prefix-caching", "--enable-prefix-caching=false", "--enable-prefix-caching=False",
+                    "--disable-radix-cache")
+POOLING_FLAGS = ("--is-embedding",)
+POOLING_VALUES = {"--runner": ("pooling",), "--task": ("embed", "embedding", "score", "classify", "reward")}
+USAGE_TOKEN_ENV = "${CLOUD_API_USAGE_TOKEN}"
+MIN_PROXY_NOFILE = 65535
+CONFIG_VARIANT = "nearai.otel.config_variant"
 
 
 def _s(v):
@@ -699,6 +713,202 @@ def check_node_exporter(path, services, out):
                                    key=f"{name}:{m.group(1)}"))
 
 
+# ---------------------------------------------------------------- serving engines
+
+def is_serving_engine(name, svc):
+    """A model-* service on an engine image: it serves requests, unlike routers and sidecars."""
+    return is_model_name(name) and name != "model-downloader" and bool(ENGINE_IMAGE.match(image_of(svc)))
+
+
+def _has_flag(toks, flags):
+    return any(t in flags for t in toks)
+
+
+def is_pooling(toks):
+    if _has_flag(toks, POOLING_FLAGS):
+        return True
+    return any(v in values for flag, values in POOLING_VALUES.items() for v in flag_values(toks, flag))
+
+
+def _multi_values(toks, flag):
+    """Values of a flag that takes one or more arguments, up to the next flag."""
+    out = []
+    for i, t in enumerate(toks):
+        if t == flag:
+            for v in toks[i + 1:]:
+                if v.startswith("--"):
+                    break
+                out.append(v)
+        elif t.startswith(flag + "="):
+            out.append(t[len(flag) + 1:])
+    return out
+
+
+def _lora_name(value):
+    value = value.strip()
+    if value.startswith("{"):
+        try:
+            return str(json.loads(value).get("name") or "") or None
+        except (ValueError, AttributeError):
+            m = re.search(r'name"?\s*:\s*"?([^",}]+)', value)
+            return m.group(1).strip() if m else None
+    return value.partition("=")[0] if "=" in value else value
+
+
+def served_names(kind, toks):
+    """(base names, LoRA names) an engine answers to."""
+    names = _multi_values(toks, "--served-model-name")
+    if not names:
+        if kind == "sglang":
+            names = flag_values(toks, "--model-path")[:1]
+        else:
+            names = flag_values(toks, "--model")[:1]
+            if not names:
+                rest = toks[toks.index("serve") + 1:] if "serve" in toks else toks
+                names = [t for t in rest[:1] if not t.startswith("-")]
+    loras = [_lora_name(v) for flag in ("--lora-modules", "--lora-paths") for v in _multi_values(toks, flag)]
+    return names, [n for n in loras if n]
+
+
+def gpu_set(svc):
+    """Physical GPU ids an engine runs on, or None when it takes every GPU or the ids are not literal."""
+    ids = []
+    for d in (((svc.get("deploy") or {}).get("resources") or {}).get("reservations") or {}).get("devices") or []:
+        ids += [str(i) for i in as_list(d.get("device_ids"))]
+    if not ids:
+        return None
+    visible = env_of(svc).get("CUDA_VISIBLE_DEVICES")
+    if visible and re.fullmatch(r"\d+(,\d+)*", visible):
+        picked = [ids[int(i)] for i in visible.split(",") if int(i) < len(ids)]
+        return set(picked) or None
+    return set(ids)
+
+
+def check_engines(path, services, out):
+    engines = {n: s for n, s in services.items() if is_serving_engine(n, s)}
+    info = {}
+    for name, svc in engines.items():
+        toks = service_tokens(svc)
+        kind = engine_kind(name, svc)
+        info[name] = (kind, toks, served_names(kind, toks))
+        env = env_of(svc)
+        if kind in CACHE_REPORT_FLAG and not is_pooling(toks) and CACHE_REPORT_FLAG[kind] not in toks:
+            out.append(Finding(path, 0, "stack.engine-cache-report",
+                               f"{path}: services.{name} must set {CACHE_REPORT_FLAG[kind]} "
+                               f"so usage reports cached tokens",
+                               key=f"{name}:cache-report"))
+        if _has_flag(toks, PREFIX_CACHE_OFF):
+            out.append(Finding(path, 0, "stack.engine-prefix-cache",
+                               f"{path}: services.{name} turns the prefix cache off", key=f"{name}:prefix-cache"))
+        if kind == "sglang" and "--enable-metrics" not in toks:
+            out.append(Finding(path, 0, "stack.engine-metrics",
+                               f"{path}: services.{name} must set --enable-metrics", key=f"{name}:metrics"))
+        if kind == "vllm" and env.get("VLLM_USE_V2_MODEL_RUNNER") != "0" and env.get("VLLM_NEAR_DISABLE_UVA") != "1":
+            out.append(Finding(path, 0, "stack.engine-uva",
+                               f"{path}: services.{name} must set VLLM_NEAR_DISABLE_UVA=1", key=f"{name}:uva"))
+    # A vLLM engine that shares a GPU with another model sizes its KV cache from free memory at start,
+    # which depends on what the other model holds; it must give the size explicitly.
+    gpus = {n: gpu_set(s) for n, s in engines.items()}
+    for name, (kind, toks, (names, _)) in info.items():
+        if kind != "vllm" or not gpus[name] or flag_values(toks, "--kv-cache-memory-bytes"):
+            continue
+        others = [o for o, (_, _, (onames, _)) in info.items()
+                  if o != name and gpus[o] and gpus[o] & gpus[name] and set(onames) != set(names)]
+        if others:
+            out.append(Finding(path, 0, "stack.engine-shared-kv",
+                               f"{path}: services.{name} shares a GPU with {', '.join(sorted(others))} "
+                               f"and must set --kv-cache-memory-bytes", key=f"{name}:shared-kv"))
+    return info
+
+
+def check_proxy_serving(path, services, info, out):
+    """Usage reaches cloud-api under a name an engine serves, and every LoRA name has a proxy."""
+    proxied = set()
+    for name, svc in services.items():
+        if not (PROXY_IMAGE.match(image_of(svc)) or ("MODEL_NAME" in env_of(svc) and "CLOUD_API_URL" in env_of(svc))):
+            continue
+        env = env_of(svc)
+        missing = [v for v in ("CLOUD_API_URL",) if not env.get(v)]
+        if env.get("CLOUD_API_USAGE_TOKEN") != USAGE_TOKEN_ENV:
+            missing.append("CLOUD_API_USAGE_TOKEN")
+        if missing:
+            out.append(Finding(path, 0, "stack.proxy-usage",
+                               f"{path}: services.{name}.environment must set {', '.join(missing)} for usage reports",
+                               key=f"{name}:usage"))
+        nofile = (svc.get("ulimits") or {}).get("nofile")
+        limits = [nofile.get("soft"), nofile.get("hard")] if isinstance(nofile, dict) else [nofile]
+        if not all(isinstance(v, int) and v >= MIN_PROXY_NOFILE for v in limits):
+            out.append(Finding(path, 0, "stack.proxy-nofile",
+                               f"{path}: services.{name}.ulimits.nofile must be at least {MIN_PROXY_NOFILE}",
+                               key=f"{name}:nofile"))
+        model_name = env.get("MODEL_NAME")
+        if not model_name:
+            continue
+        proxied.add(model_name)
+        names = set()
+        routed = False
+        for b in _proxy_backends_of(svc, services):
+            bsvc = services[b]
+            if not ENGINE_IMAGE.match(image_of(bsvc)):
+                continue
+            if b in info:
+                names |= {n for group in info[b][2] for n in group}
+                continue
+            toks = service_tokens(bsvc)
+            if "--served-model-name" in toks:
+                names |= {n for group in served_names(engine_kind(b, bsvc), toks) for n in group}
+            else:
+                routed = True  # a router in front of the file's engines
+        if routed and not names:
+            names = {n for e in info.values() for group in e[2] for n in group}
+        if names and model_name not in names:
+            out.append(Finding(path, 0, "stack.proxy-model",
+                               f"{path}: services.{name} MODEL_NAME is not a served or LoRA name of its engines",
+                               key=f"{name}:model"))
+    for name, (_, _, (_, loras)) in info.items():
+        for lora in loras:
+            if proxied and lora not in proxied:
+                out.append(Finding(path, 0, "stack.proxy-model",
+                                   f"{path}: services.{name} serves a LoRA name that no proxy reports usage for",
+                                   key=f"{name}:{lora}"))
+
+
+def _proxy_backends_of(svc, services):
+    by_container = {_s(s.get("container_name")): n for n, s in services.items()}
+    env = env_of(svc)
+    out = []
+    for key in BACKEND_ENV:
+        for raw in (env.get(key) or "").split(","):
+            raw = re.sub(r"^\$\{[A-Za-z0-9_]+:-(.*)\}$", r"\1", raw.strip())
+            m = BACKEND_URL.fullmatch(raw)
+            host = m.group(1) if m else None
+            backend = host if host in services else by_container.get(host)
+            if backend:
+                out.append(backend)
+    return out
+
+
+def check_config_variant(ctx, path, out):
+    """An engine's config_variant label changes whenever its image, command or environment changes."""
+    if ctx.base is None or not ctx.base.has(path):
+        return
+    head, base = ctx.rendered(path), ctx.rendered_base(path)
+    if head is None or base is None:
+        return
+    for name, svc in (head.get("services") or {}).items():
+        old = (base.get("services") or {}).get(name)
+        labels = svc.get("labels") or {}
+        if old is None or not isinstance(labels, dict) or CONFIG_VARIANT not in labels:
+            continue
+        if not is_serving_engine(name, svc):
+            continue
+        changed = [k for k in ("image", "entrypoint", "command", "environment") if svc.get(k) != old.get(k)]
+        if changed and (old.get("labels") or {}).get(CONFIG_VARIANT) == labels.get(CONFIG_VARIANT):
+            out.append(Finding(path, 0, "stack.config-variant",
+                               f"{path}: services.{name} changed {', '.join(changed)} but kept {CONFIG_VARIANT}",
+                               key=name))
+
+
 def otel_scope(services):
     """Files that run a stack whose logs and metrics we collect: a collector, an engine or a proxy."""
     return any(n == "otelcol-contrib" or is_proxy_name(n) or ENGINE_IMAGE.match(image_of(s))
@@ -728,6 +938,9 @@ def check(ctx):
         check_registrar(path, model, services, out)
         check_dcgm_csv(path, model, services, out)
         check_node_exporter(path, services, out)
+        if path.startswith("prod/"):
+            check_proxy_serving(path, services, check_engines(path, services, out), out)
+            check_config_variant(ctx, path, out)
         if otel_scope(services):
             # A collector config of an unexpected shape is a finding, never a crash.
             try:
@@ -780,7 +993,9 @@ PROXY_ENV = ["VLLM_BASE_URL=http://e:8000", "MODEL_NAME=m", "CLOUD_API_URL=u",
              "WEB_CONTEXT_SEARCH_URL=https://api.search.brave.com/res/v1/llm/context",
              "WEB_CONTEXT_SEARCH_API_KEY=${WEB_CONTEXT_SEARCH_API_KEY}",
              "VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}",
-             "VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}"]
+             "VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}",
+             "CLOUD_API_USAGE_TOKEN=${CLOUD_API_USAGE_TOKEN}"]
+NOFILE = {"nofile": {"soft": 65535, "hard": 65535}}
 GOOD = {
     "networks": {"eng": {"internal": True}},
     "volumes": {"otelcol_app_storage": {}},
@@ -797,7 +1012,7 @@ GOOD = {
                          "nearai.otel.deployment": "d", "nearai.otel.env": "prod", "nearai.otel.host": "h",
                          "nearai.otel.host_machine": "h", "nearai.otel.cvm_name": "c",
                          "nearai.otel.ip": "ci-ip", "nearai.otel.port": "8000", "nearai.otel.path": "/metrics"}},
-        "proxy-x": {"image": PROXY_IMG, "networks": ["default", "eng"], "environment": PROXY_ENV},
+        "proxy-x": {"image": PROXY_IMG, "networks": ["default", "eng"], "environment": PROXY_ENV, "ulimits": NOFILE},
         "otelcol-contrib": {"image": COLLECTOR_IMG, "networks": ["default"],
                             "environment": ["MONITORING_INGEST_TOKEN=${MONITORING_INGEST_TOKEN:-}",
                                             "CVM_NAME=${CVM_NAME:-unknown}", "CVM_HOST=${CVM_HOST:-unknown}",
@@ -851,6 +1066,37 @@ DCGM = {"image": "nvcr.io/nvidia/k8s/dcgm-exporter@sha256:" + "0" * 64, "network
 NODE_EXPORTER = {"image": "prom/node-exporter@sha256:" + "0" * 64, "networks": ["default"],
                  "command": ["--collector.disable-defaults", "--collector.cpu", "--collector.vmstat",
                              "--collector.vmstat.fields=^(oom_kill)$$"]}
+VLLM_IMG = "nearaidev/vllm@sha256:" + "0" * 64
+VLLM_CMD = ["m", "--served-model-name", "m", "--enable-prompt-tokens-details",
+            "--lora-modules", '{"name":"m-lora","path":"/a"}']
+SG_CMD = ["sglang", "serve", "--model-path", "/w", "--served-model-name", "m", "--enable-cache-report",
+          "--enable-metrics", "--lora-paths", "m-lora=/a"]
+VLLM_ENGINE = {"image": VLLM_IMG, "networks": ["eng"], "command": VLLM_CMD,
+               "environment": ["HF_HUB_OFFLINE=1", "VLLM_NEAR_DISABLE_UVA=1"],
+               "deploy": {"resources": {"reservations": {"devices": [{"driver": "nvidia", "device_ids": ["0"],
+                                                                      "capabilities": ["gpu"]}]}}}}
+SG_ENGINE = dict(VLLM_ENGINE, image=ENGINE_IMG, command=SG_CMD, environment=["HF_HUB_OFFLINE=1"])
+LORA_PROXY = {"image": PROXY_IMG, "networks": ["default", "eng"], "ulimits": NOFILE,
+              "environment": [v.replace("MODEL_NAME=m", "MODEL_NAME=m-lora") for v in PROXY_ENV]}
+
+
+def _serving(*steps, engine=VLLM_ENGINE, proxy_env=None, extra=None):
+    """GOOD with proxy-x sending to one serving engine, model-x, and a proxy for its LoRA name."""
+    env = [v.replace("http://e:8000", "http://model-x:8000") for v in (proxy_env or PROXY_ENV)]
+    lora = dict(LORA_PROXY, environment=[v.replace("http://e:8000", "http://model-x:8000")
+                                         for v in LORA_PROXY["environment"]])
+    base = [(("services", "model-x"), engine), (("services", "proxy-x", "environment"), env),
+            (("services", "proxy-lora"), lora)]
+    return _mut(*base, *(extra or ()), *steps)
+
+
+def _cmd(cmd, drop=(), add=()):
+    return [t for t in cmd if t not in drop] + list(add)
+
+
+CV_LABELS = {CONFIG_VARIANT: "r1"}
+CV_BASE = {P: {"services": {"model-x": dict(VLLM_ENGINE, labels=CV_LABELS)}}}
+SERVING_FILES = NOT_ISOLATED
 CASES = [
     ("compliant model", None, FILES, None, None, None, {"raw": {P: GOOD}}),
     ("engine in a sidecar's network namespace", None, FILES, None, None, None, {"raw": {P: _mut(*SHARED)}}),
@@ -993,4 +1239,72 @@ CASES = [
     _case("node-exporter shell entrypoint with an extra collector", "stack.node-exporter",
           _mut((("services", "node-exporter"),
                 dict(NODE_EXPORTER, entrypoint=["/bin/sh", "-c", "exec /bin/node_exporter --collector.systemd \"$$@\"", "--"])))),
+    _case("vLLM engine with the serving flags", None, _serving(), SERVING_FILES),
+    _case("SGLang engine with the serving flags", None,
+          _serving(engine=SG_ENGINE), SERVING_FILES),
+    _case("pooling engine without a cache report", None,
+          _serving(engine=dict(VLLM_ENGINE, command=_cmd(VLLM_CMD, ["--enable-prompt-tokens-details"], ["--runner", "pooling"]))),
+          SERVING_FILES),
+    _case("vLLM engine without the cached-token flag", "stack.engine-cache-report",
+          _serving(engine=dict(VLLM_ENGINE, command=_cmd(VLLM_CMD, ["--enable-prompt-tokens-details"]))), SERVING_FILES),
+    _case("SGLang engine without the cache report", "stack.engine-cache-report",
+          _serving(engine=dict(SG_ENGINE, command=_cmd(SG_CMD, ["--enable-cache-report"]))), SERVING_FILES),
+    _case("vLLM engine turns the prefix cache off", "stack.engine-prefix-cache",
+          _serving(engine=dict(VLLM_ENGINE, command=_cmd(VLLM_CMD, add=["--no-enable-prefix-caching"]))), SERVING_FILES),
+    _case("SGLang engine turns the radix cache off", "stack.engine-prefix-cache",
+          _serving(engine=dict(SG_ENGINE, command=_cmd(SG_CMD, add=["--disable-radix-cache"]))), SERVING_FILES),
+    _case("SGLang engine without metrics", "stack.engine-metrics",
+          _serving(engine=dict(SG_ENGINE, command=_cmd(SG_CMD, ["--enable-metrics"]))), SERVING_FILES),
+    _case("vLLM engine without the UVA setting", "stack.engine-uva",
+          _serving(engine=dict(VLLM_ENGINE, environment=["HF_HUB_OFFLINE=1"])), SERVING_FILES),
+    _case("vLLM engine on the V1 runner without the UVA setting", None,
+          _serving(engine=dict(VLLM_ENGINE, environment=["HF_HUB_OFFLINE=1", "VLLM_USE_V2_MODEL_RUNNER=0"])), SERVING_FILES),
+    _case("vLLM engine shares a GPU with another model", "stack.engine-shared-kv",
+          _serving(extra=[(("services", "model-y"), dict(SG_ENGINE, command=SG_CMD[:5] + ["n"] + SG_CMD[6:]))]),
+          SERVING_FILES),
+    _case("vLLM engine shares a GPU with another model and sets its KV size", None,
+          _serving(engine=dict(VLLM_ENGINE, command=VLLM_CMD + ["--kv-cache-memory-bytes", "8589934592"]),
+                   extra=[(("services", "model-y"), dict(SG_ENGINE, command=SG_CMD[:5] + ["n"] + SG_CMD[6:]))]),
+          SERVING_FILES),
+    _case("engines of one model on the same GPU", None,
+          _serving(extra=[(("services", "model-y"), SG_ENGINE)]), SERVING_FILES),
+    _case("vLLM engine pinned to another GPU of the device list", None,
+          _serving(engine=dict(VLLM_ENGINE, environment=["HF_HUB_OFFLINE=1", "VLLM_NEAR_DISABLE_UVA=1",
+                                                  "CUDA_VISIBLE_DEVICES=1"],
+                        deploy={"resources": {"reservations": {"devices": [
+                            {"driver": "nvidia", "device_ids": ["0", "1"], "capabilities": ["gpu"]}]}}}),
+                   extra=[(("services", "model-y"), dict(SG_ENGINE, command=SG_CMD[:5] + ["n"] + SG_CMD[6:]))]),
+          SERVING_FILES),
+    _case("proxy without the usage token", "stack.proxy-usage",
+          _serving(proxy_env=[v for v in PROXY_ENV if not v.startswith("CLOUD_API_USAGE_TOKEN=")]), SERVING_FILES),
+    _case("proxy with an empty cloud-api URL", "stack.proxy-usage",
+          _serving(proxy_env=[v.replace("CLOUD_API_URL=u", "CLOUD_API_URL=") for v in PROXY_ENV]), SERVING_FILES),
+    _case("proxy without an open-files limit", "stack.proxy-nofile",
+          _serving((("services", "proxy-x", "ulimits"), None)), SERVING_FILES),
+    _case("proxy with a low open-files limit", "stack.proxy-nofile",
+          _serving((("services", "proxy-x", "ulimits"), {"nofile": 4096})), SERVING_FILES),
+    _case("proxy model name not served", "stack.proxy-model",
+          _serving(proxy_env=[v.replace("MODEL_NAME=m", "MODEL_NAME=other") for v in PROXY_ENV]), SERVING_FILES),
+    _case("LoRA name without a proxy", "stack.proxy-model",
+          _serving((("services", "proxy-lora"), None)), SERVING_FILES),
+    _case("proxy to an engine outside the model- names", None,
+          _serving(extra=[(("services", "engine-z"), dict(VLLM_ENGINE, command=["z", "--served-model-name", "z"]))],
+                   proxy_env=[v.replace("http://e:8000", "http://engine-z:8000").replace("MODEL_NAME=m", "MODEL_NAME=z")
+                              for v in PROXY_ENV]), SERVING_FILES),
+    _case("proxy behind a router", None,
+          _serving(extra=[(("services", "router"), {"image": VLLM_IMG, "networks": ["eng"]})],
+                   proxy_env=[v.replace("http://e:8000", "http://router:9200") for v in PROXY_ENV]), SERVING_FILES),
+    ("engine changed with a new config_variant", None, SERVING_FILES, SERVING_FILES,
+     {P: {"services": {"model-x": dict(VLLM_ENGINE, image=ENGINE_IMG, labels={CONFIG_VARIANT: "r2"})}}}, CV_BASE,
+     {"raw": {P: GOOD}}),
+    ("engine changed with the same config_variant", "stack.config-variant", SERVING_FILES, SERVING_FILES,
+     {P: {"services": {"model-x": dict(VLLM_ENGINE, command=VLLM_CMD + ["--max-num-seqs", "8"], labels=CV_LABELS)}}},
+     CV_BASE, {"raw": {P: GOOD}}),
+    ("router environment change keeps config_variant", None, SERVING_FILES, SERVING_FILES,
+     {P: {"services": {"router": {"image": VLLM_IMG, "environment": ["B=2"], "labels": CV_LABELS}}}},
+     {P: {"services": {"router": {"image": VLLM_IMG, "environment": ["B=1"], "labels": CV_LABELS}}}},
+     {"raw": {P: GOOD}}),
+    ("label-only change keeps config_variant", None, SERVING_FILES, SERVING_FILES,
+     {P: {"services": {"model-x": dict(VLLM_ENGINE, labels=dict(CV_LABELS, other="x"))}}}, CV_BASE,
+     {"raw": {P: GOOD}}),
 ]
