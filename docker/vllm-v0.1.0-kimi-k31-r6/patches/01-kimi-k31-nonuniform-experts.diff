@@ -1,0 +1,29 @@
+--- a/vllm/models/kimi_k3/nvidia/model.py
++++ b/vllm/models/kimi_k3/nvidia/model.py
+@@ -378,6 +378,13 @@
+         hidden_size = config.hidden_size
+         moe_intermediate_size = config.moe_intermediate_size
+         num_experts = config.num_experts
++        # non-uniform expert pruning: routed experts of this layer
++        num_experts_per_layer = getattr(config, "num_experts_per_layer", None)
++        if num_experts_per_layer is not None:
++            num_experts = int(num_experts_per_layer[layer_idx])
++            assert not vllm_config.parallel_config.enable_eplb, (
++                "EPLB is not supported with num_experts_per_layer"
++            )
+         num_experts_per_token = config.num_experts_per_token
+         assert moe_intermediate_size is not None
+         assert num_experts is not None
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/__init__.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/__init__.py
+@@ -131,6 +131,10 @@
+     checks = (
+         (not current_platform.is_device_capability_family(100), "this GPU (SM100/103)"),
+         (
++            getattr(text, "num_experts_per_layer", None) is not None,
++            "non-uniformly expert-pruned checkpoints (num_experts_per_layer)",
++        ),
++        (
+             moe != ("situ", 4.0, 25.0, 896, 16, 1, 1, "sigmoid"),
+             "MoE configs but the one-group sigmoid top-16 SiTU MoE of Kimi K3",
+         ),

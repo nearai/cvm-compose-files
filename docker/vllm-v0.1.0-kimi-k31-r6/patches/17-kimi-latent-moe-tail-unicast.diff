@@ -1,0 +1,529 @@
+diff --git a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/allreduce_rmsnorm_reduce_scatter_early_exit.py b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/allreduce_rmsnorm_reduce_scatter_early_exit.py
+--- a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/allreduce_rmsnorm_reduce_scatter_early_exit.py
++++ b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/allreduce_rmsnorm_reduce_scatter_early_exit.py
+@@ -43,6 +43,8 @@
+     warp_sum_specialized,
+ )
+ 
++from .unicast import unicast_enabled
++
+ _SEVEN_CTA_MAX_M = 4
+ 
+ 
+@@ -209,6 +211,7 @@
+         include_reduce_scatter: bool = True,
+         include_routed: bool = True,
+         top_k: int = 0,
++        unicast: bool = False,
+     ):
+         validate_shape(
+             tp_size=tp_size,
+@@ -281,6 +284,9 @@
+         self.include_reduce_scatter = include_reduce_scatter
+         self.include_routed = include_routed
+         self.top_k = top_k
++        # Unicast build: shared_peer_ptrs carries 2 * tp_size entries, the
++        # shared workspace peers then the routed workspace peers.
++        self.unicast = unicast
+ 
+     @cute.jit
+     def __call__(
+@@ -521,10 +527,28 @@
+                 )
+                 * 2
+             )
+-            stmc_bf16x8(
+-                latent_multicast_ptr + multicast_offset,
+-                local_packed,
+-            )
++            if cutlass.const_expr(self.unicast):
++                # One store per peer into slot ``rank`` of that peer's
++                # routed workspace, as the shared role below does. Readers
++                # never poll their own slot, so this rank's copy is
++                # skipped. Starting at rank + 1 spreads the ranks over
++                # different peers.
++                for step in cutlass.range_constexpr(1, self.tp_size):
++                    peer = (self.rank + step) % self.tp_size
++                    peer_base = cute.arch.load(
++                        (shared_peer_ptrs.iterator + (self.tp_size + peer)).llvm_ptr,
++                        Int64,
++                    )
++                    store_global_u32x4(
++                        peer_base + multicast_offset,
++                        local_packed,
++                        volatile=True,
++                    )
++            else:
++                stmc_bf16x8(
++                    latent_multicast_ptr + multicast_offset,
++                    local_packed,
++                )
+             cute.arch.griddepcontrol_launch_dependents()
+ 
+             if cutlass.const_expr(not self.single_token_geometry):
+@@ -919,6 +943,7 @@
+         include_reduce_scatter,
+         include_routed,
+         top_k,
++        unicast_enabled(),
+     )
+ 
+ 
+@@ -1016,6 +1041,7 @@
+         include_reduce_scatter=include_reduce_scatter,
+         include_routed=include_routed,
+         top_k=top_k,
++        unicast=unicast_enabled(),
+     )
+     _COMPILED[key] = cute.compile(
+         kernel,
+@@ -1187,10 +1213,27 @@
+             dtype=torch.uint32,
+             device=device,
+         )
+-        routed_multicast_ptr = self._routed_symm_mem.multicast_ptr
+-        if routed_multicast_ptr is None or routed_multicast_ptr == 0:
+-            raise RuntimeError("routed NVLS multicast mapping is unavailable")
+-        self._routed_multicast_ptr = int(routed_multicast_ptr)
++        routed_peer_ptrs: list[int] = []
++        if unicast_enabled():
++            routed_peer_ptrs = [
++                self._routed_symm_mem.get_buffer(
++                    peer,
++                    self._routed_workspace.shape,
++                    torch.float32,
++                ).data_ptr()
++                for peer in range(tp_size)
++            ]
++            if any(pointer == 0 for pointer in routed_peer_ptrs):
++                raise RuntimeError("routed LSA peer mapping is unavailable")
++            self._routed_multicast_ptr = 0
++        else:
++            routed_multicast_ptr = self._routed_symm_mem.multicast_ptr
++            if routed_multicast_ptr is None or routed_multicast_ptr == 0:
++                raise RuntimeError(
++                    "routed NVLS multicast mapping is unavailable "
++                    "(VLLM_KIMI_K3_TAIL_UNICAST=1 selects per-peer stores)"
++                )
++            self._routed_multicast_ptr = int(routed_multicast_ptr)
+ 
+         self._latent_output = torch.empty(
+             (max_m, latent_dim), dtype=torch.bfloat16, device=device
+@@ -1222,8 +1265,9 @@
+         ]
+         if any(pointer == 0 for pointer in peer_ptrs):
+             raise RuntimeError("shared LSA peer mapping is unavailable")
++        # Unicast build: the routed peers follow the shared peers.
+         self._shared_peer_ptrs = torch.tensor(
+-            peer_ptrs, dtype=torch.int64, device=device
++            peer_ptrs + routed_peer_ptrs, dtype=torch.int64, device=device
+         )
+ 
+         torch.accelerator.synchronize(device)
+diff --git a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/fused_add_multicast_gemm.py b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/fused_add_multicast_gemm.py
+--- a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/fused_add_multicast_gemm.py
++++ b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/fused_add_multicast_gemm.py
+@@ -54,6 +54,7 @@
+ 
+ from vllm.models.common.ops.moe_tail_fusion.primitives import CUDAGraphCompatibleWrapper
+ 
++from .unicast import unicast_enabled
+ from .fused_add_multicast_skinny_gemm import (
+     FusedAddMulticastSkinnyGemmKernel,
+ )
+@@ -1144,10 +1145,36 @@
+         )
+         self._mailbox_symm_mem = symm_mem.rendezvous(self._mailbox, group)
+         self._mailbox.view(torch.int32).fill_(-0x80000000)
+-        multicast_ptr = self._mailbox_symm_mem.multicast_ptr
+-        if multicast_ptr is None or multicast_ptr == 0:
+-            raise RuntimeError("mailbox NVLS multicast mapping is unavailable")
+-        self._mailbox_multicast_ptr = int(multicast_ptr)
++        # Peer mailbox bases, for the unicast LamportCopy; None in the
++        # multicast build.
++        self.mailbox_peer_ptrs: torch.Tensor | None = None
++        if unicast_enabled():
++            # Unicast build: both GEMMs store this rank's shard into the
++            # local mailbox only (the address below replaces the multicast
++            # VA, with the same layout), and LamportCopy forwards the shard
++            # to the peers.
++            peer_ptrs = [
++                self._mailbox_symm_mem.get_buffer(
++                    peer,
++                    self._mailbox.shape,
++                    torch.bfloat16,
++                ).data_ptr()
++                for peer in range(tp_size)
++            ]
++            if any(pointer == 0 for pointer in peer_ptrs):
++                raise RuntimeError("mailbox LSA peer mapping is unavailable")
++            self.mailbox_peer_ptrs = torch.tensor(
++                peer_ptrs, dtype=torch.int64, device=device
++            )
++            self._mailbox_multicast_ptr = self._mailbox.data_ptr()
++        else:
++            multicast_ptr = self._mailbox_symm_mem.multicast_ptr
++            if multicast_ptr is None or multicast_ptr == 0:
++                raise RuntimeError(
++                    "mailbox NVLS multicast mapping is unavailable "
++                    "(VLLM_KIMI_K3_TAIL_UNICAST=1 selects per-peer stores)"
++                )
++            self._mailbox_multicast_ptr = int(multicast_ptr)
+ 
+         cluster_size = math.prod(cluster_shape_mn)
+         self._max_active_clusters = utils.HardwareInfo().get_max_active_clusters(
+diff --git a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/lamport_copy.py b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/lamport_copy.py
+--- a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/lamport_copy.py
++++ b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/lamport_copy.py
+@@ -172,6 +172,234 @@
+     )
+ 
+ 
++class LamportCopyUnicast:
++    """Unicast build of LamportCopy: forward this rank's shard, then consume.
++
++    Without a multicast mapping the up-projection stores only this rank's shard,
++    into the local mailbox. Phase 1 walks that shard: it waits for the local
++    GEMM's fragment, stores it at the same offset of every peer's mailbox,
++    copies it out and resets it. One thread does all four steps for a fragment,
++    so no other thread can reset a fragment before it is forwarded. Phase 2
++    consumes the other ranks' shards as the multicast build does. Phase 1 waits
++    only on this GPU's GEMM, so a rank forwards its whole shard without first
++    waiting on any peer.
++    """
++
++    def __init__(
++        self,
++        hidden_dim: int,
++        ctas: int,
++        threads: int,
++        rank: int,
++        tp_size: int,
++    ):
++        self.hidden_dim = hidden_dim
++        self.ctas = ctas
++        self.threads = threads
++        self.rank = rank
++        self.tp_size = tp_size
++        self.row_vectors = hidden_dim // VEC_BF16
++        self.shard_vectors = self.row_vectors // tp_size
++
++    @cute.jit
++    def __call__(
++        self,
++        symmetric_mailbox: cute.Tensor,
++        local_output: cute.Tensor,
++        peer_ptrs: cute.Tensor,
++        m: cutlass.Int32,
++        stream: cuda.CUstream,
++    ):
++        fragments = m * cutlass.Int32(self.row_vectors)
++        grid_ctas = cutlass.min(
++            cutlass.Int32(self.ctas),
++            cute.ceil_div(fragments, self.threads),
++        )
++        self.kernel(symmetric_mailbox, local_output, peer_ptrs, m).launch(
++            grid=(grid_ctas, 1, 1),
++            block=(self.threads, 1, 1),
++            stream=stream,
++            use_pdl=True,
++        )
++
++    @cute.kernel
++    def kernel(
++        self,
++        symmetric_mailbox: cute.Tensor,
++        local_output: cute.Tensor,
++        peer_ptrs: cute.Tensor,
++        m: cutlass.Int32,
++    ):
++        # As in LamportCopy: the Lamport marker carries producer readiness.
++        cute.arch.griddepcontrol_launch_dependents()
++
++        tidx, _, _ = cute.arch.thread_idx()
++        block, _, _ = cute.arch.block_idx()
++        grid_x, _, _ = cute.arch.grid_dim()
++        thread = cutlass.Int64(block * self.threads + tidx)
++        stride = cutlass.Int64(grid_x * self.threads)
++        shard_vectors = cutlass.Int64(self.shard_vectors)
++        row_vectors = cutlass.Int64(self.row_vectors)
++        own_first_vector = cutlass.Int64(self.rank * self.shard_vectors)
++
++        # Phase 1: this rank's shard, written by the local up-projection.
++        own_fragments = cutlass.Int64(m) * shard_vectors
++        fragment = thread
++        while fragment < own_fragments:
++            token = fragment // shard_vectors
++            vector = fragment - token * shard_vectors
++            element = (token * row_vectors + own_first_vector + vector) * VEC_BF16
++            source = cute.make_ptr(
++                cutlass.BFloat16,
++                (symmetric_mailbox.iterator + element).llvm_ptr,
++                cute.AddressSpace.gmem,
++                assumed_align=16,
++            )
++            packed = load_global_u32x4(source, volatile=True)
++            while fragment_is_dirty(packed):
++                packed = load_global_u32x4(source, volatile=True)
++
++            # Same offset in every peer's mailbox; start at rank + 1 so the
++            # ranks spread over different peers.
++            for step in cutlass.range_constexpr(1, self.tp_size):
++                peer = (self.rank + step) % self.tp_size
++                peer_base = cute.arch.load(
++                    (peer_ptrs.iterator + peer).llvm_ptr,
++                    cutlass.Int64,
++                )
++                store_global_u32x4(peer_base + element * 2, packed, volatile=True)
++
++            destination = cutlass.Int64((local_output.iterator + element).toint())
++            store_global_u32x4(destination, packed, volatile=False)
++            store_lamport_sentinel_128(source)
++            fragment = fragment + stride
++
++        # Phase 2: the other ranks' shards, written by their phase 1.
++        fragments = cutlass.Int64(m) * row_vectors
++        fragment = thread
++        while fragment < fragments:
++            column_vector = fragment % row_vectors
++            if column_vector // shard_vectors != cutlass.Int64(self.rank):
++                element = fragment * VEC_BF16
++                source = cute.make_ptr(
++                    cutlass.BFloat16,
++                    (symmetric_mailbox.iterator + element).llvm_ptr,
++                    cute.AddressSpace.gmem,
++                    assumed_align=16,
++                )
++                packed = load_global_u32x4(source, volatile=True)
++                while fragment_is_dirty(packed):
++                    packed = load_global_u32x4(source, volatile=True)
++
++                destination = cutlass.Int64((local_output.iterator + element).toint())
++                store_global_u32x4(destination, packed, volatile=False)
++                store_lamport_sentinel_128(source)
++            fragment = fragment + stride
++
++
++@functools.cache
++def compile_kernel_unicast(
++    hidden_dim: int,
++    max_m: int,
++    ctas: int,
++    threads: int,
++    rank: int,
++    tp_size: int,
++    device_index: int,
++):
++    if hidden_dim <= 0 or hidden_dim % VEC_BF16:
++        raise ValueError("hidden_dim must be a positive multiple of 8")
++    if tp_size <= 0 or hidden_dim % (tp_size * VEC_BF16):
++        raise ValueError("hidden_dim / tp_size must be a positive multiple of 8")
++    if not 0 <= rank < tp_size:
++        raise ValueError(f"rank must be in [0,{tp_size}), got {rank}")
++    if max_m <= 0:
++        raise ValueError("max_m must be positive")
++    if ctas <= 0:
++        raise ValueError("Lamport copy ctas must be positive")
++    if not 1 <= threads <= 1024:
++        raise ValueError("Lamport copy threads must be in [1, 1024]")
++    with torch.accelerator.device_index(device_index):
++        mailbox = make_fake_compact_tensor(
++            cutlass.BFloat16, (max_m * hidden_dim,), assumed_align=16
++        )
++        output = make_fake_compact_tensor(
++            cutlass.BFloat16,
++            (cute.sym_int32(divisibility=VEC_BF16),),
++            assumed_align=16,
++        )
++        peers = make_fake_compact_tensor(cutlass.Int64, (tp_size,), assumed_align=16)
++        return cute.compile(
++            LamportCopyUnicast(hidden_dim, ctas, threads, rank, tp_size),
++            mailbox,
++            output,
++            peers,
++            cutlass.Int32(max_m),
++            make_fake_stream(),
++        )
++
++
++def launch_unicast(
++    symmetric_mailbox: torch.Tensor,
++    local_output: torch.Tensor,
++    peer_ptrs: torch.Tensor,
++    *,
++    m: int,
++    hidden_dim: int,
++    max_m: int,
++    ctas: int,
++    threads: int,
++    rank: int,
++    tp_size: int,
++) -> None:
++    if not 1 <= m <= max_m:
++        raise ValueError(f"runtime M={m} must be in [1, {max_m}]")
++    if (
++        symmetric_mailbox.ndim != 3
++        or symmetric_mailbox.dtype != torch.bfloat16
++        or not symmetric_mailbox.is_cuda
++        or not symmetric_mailbox.is_contiguous()
++        or symmetric_mailbox.shape[0] != 1
++        or symmetric_mailbox.shape[2] != hidden_dim
++    ):
++        raise ValueError(
++            f"symmetric_mailbox must be contiguous CUDA BF16 [1,M,{hidden_dim}]"
++        )
++    if symmetric_mailbox.shape[1] != max_m:
++        raise ValueError("symmetric mailbox must retain its full max_m capacity")
++    if (
++        local_output.shape != (1, m, hidden_dim)
++        or local_output.dtype != torch.bfloat16
++        or local_output.device != symmetric_mailbox.device
++        or not local_output.is_contiguous()
++    ):
++        raise ValueError("local_output must be contiguous CUDA BF16 [1,M,H]")
++    if (
++        peer_ptrs.shape != (tp_size,)
++        or peer_ptrs.dtype != torch.int64
++        or peer_ptrs.device != symmetric_mailbox.device
++    ):
++        raise ValueError("peer_ptrs must be CUDA int64 [tp_size]")
++
++    device_index = symmetric_mailbox.device.index
++    stream = cuda.CUstream(
++        torch.cuda.current_stream(symmetric_mailbox.device).cuda_stream
++    )
++    compile_kernel_unicast(
++        hidden_dim, max_m, ctas, threads, rank, tp_size, device_index
++    )(
++        to_cute(symmetric_mailbox.flatten(), 16),
++        to_cute_dynamic_m(
++            local_output.flatten(),
++            mode=0,
++            assumed_align=16,
++        ),
++        to_cute(peer_ptrs, 16),
++        cutlass.Int32(m),
++        stream,
++    )
++
++
+ class LamportCopyKernel:
+     """Copy a borrowed symmetric mailbox into a fresh local tensor."""
+ 
+@@ -182,18 +410,38 @@
+         max_m: int,
+         ctas: int,
+         threads: int,
++        rank: int = 0,
++        tp_size: int = 1,
++        peer_ptrs: torch.Tensor | None = None,
+     ) -> None:
+         self.hidden_dim = hidden_dim
+         self.max_m = max_m
+         self.ctas = ctas
+         self.threads = threads
+-        compile_kernel(
+-            hidden_dim,
+-            max_m,
+-            ctas,
+-            threads,
+-            torch.accelerator.current_device_index(),
+-        )
++        # Unicast build when the up-projection hands over a peer table.
++        self.rank = rank
++        self.tp_size = tp_size
++        self.peer_ptrs = peer_ptrs
++        if peer_ptrs is not None:
++            if peer_ptrs.shape != (tp_size,) or peer_ptrs.dtype != torch.int64:
++                raise ValueError("peer_ptrs must be int64 [tp_size]")
++            compile_kernel_unicast(
++                hidden_dim,
++                max_m,
++                ctas,
++                threads,
++                rank,
++                tp_size,
++                torch.accelerator.current_device_index(),
++            )
++        else:
++            compile_kernel(
++                hidden_dim,
++                max_m,
++                ctas,
++                threads,
++                torch.accelerator.current_device_index(),
++            )
+ 
+     def __call__(self, symmetric_mailbox: torch.Tensor, *, m: int) -> torch.Tensor:
+         if not symmetric_mailbox.is_cuda:
+@@ -205,13 +453,27 @@
+                 dtype=torch.bfloat16,
+                 device=device,
+             )
+-            launch(
+-                symmetric_mailbox,
+-                output,
+-                m=m,
+-                hidden_dim=self.hidden_dim,
+-                max_m=self.max_m,
+-                ctas=self.ctas,
+-                threads=self.threads,
+-            )
++            if self.peer_ptrs is not None:
++                launch_unicast(
++                    symmetric_mailbox,
++                    output,
++                    self.peer_ptrs,
++                    m=m,
++                    hidden_dim=self.hidden_dim,
++                    max_m=self.max_m,
++                    ctas=self.ctas,
++                    threads=self.threads,
++                    rank=self.rank,
++                    tp_size=self.tp_size,
++                )
++            else:
++                launch(
++                    symmetric_mailbox,
++                    output,
++                    m=m,
++                    hidden_dim=self.hidden_dim,
++                    max_m=self.max_m,
++                    ctas=self.ctas,
++                    threads=self.threads,
++                )
+         return output
+diff --git a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/unicast.py b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/unicast.py
+--- a/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/unicast.py
++++ b/vllm/models/kimi_k3/nvidia/ops/cute_dsl/latent_moe_tail/unicast.py
+@@ -0,0 +1,17 @@
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++"""Unicast build switch for the K3 latent-MoE tail kernels.
++
++``VLLM_KIMI_K3_TAIL_UNICAST=1`` replaces the two NVLink multicast stores of the
++tail (the routed AllReduce publish and the up-projection AllGather) with one
++store per peer into that peer's symmetric buffer. It is meant for platforms
++whose symmetric memory has no multicast mapping, such as multi-GPU confidential
++computing, which reports no multicast support. The Lamport protocol, the poll
++side and the reductions are unchanged.
++"""
++
++import os
++
++
++def unicast_enabled() -> bool:
++    return os.environ.get("VLLM_KIMI_K3_TAIL_UNICAST", "0") == "1"
+diff --git a/vllm/models/kimi_k3/nvidia/ops/latent_moe_tail.py b/vllm/models/kimi_k3/nvidia/ops/latent_moe_tail.py
+--- a/vllm/models/kimi_k3/nvidia/ops/latent_moe_tail.py
++++ b/vllm/models/kimi_k3/nvidia/ops/latent_moe_tail.py
+@@ -165,6 +165,9 @@
+                 max_m=contract.max_num_tokens,
+                 ctas=_LAMPORT_COPY_CTAS,
+                 threads=_LAMPORT_COPY_THREADS,
++                rank=self.rank,
++                tp_size=contract.tp_size,
++                peer_ptrs=self._up_projection.mailbox_peer_ptrs,
+             )
+         register_cutedsl_warmup_provider(self)
+ 

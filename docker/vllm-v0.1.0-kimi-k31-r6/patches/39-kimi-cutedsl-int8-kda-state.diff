@@ -1,0 +1,2907 @@
+--- /dev/null
++++ b/kimi_exp81_kda_int8_cutedsl.py
+@@ -0,0 +1,1679 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Native Blackwell SM100 CuTe-DSL Per-Row INT8+FP32 KDA RecoverSSM Verify & Commit."""
++from __future__ import annotations
++
++import math
++
++import cutlass
++import cutlass.cute as cute
++from cutlass import Float32, Int32, Int64, Uint8, Uint32, Uint64
++
++from vllm.models.kimi_k3.nvidia.recoverssm.cutedsl.commit import (
++    KEYS_PER_LANE,
++    LANES_PER_ROW,
++    MAX_HEADS_PER_CTA,
++    PASSES,
++    ROWS_PER_PASS,
++    _COMMIT_EVICT,
++    _COMMIT_TURBO,
++    bulk_done,
++    bulk_read_done,
++    load_bf16_cs,
++    load_f32_cs,
++    proxy_fence as commit_proxy_fence,
++    store_bulk,
++)
++from vllm.models.kimi_k3.nvidia.recoverssm.cutedsl.verify import (
++    A_KGROUP_BYTES,
++    B_KGROUP_BYTES,
++    PROBES,
++    K,
++    bf16_split,
++    proxy_fence,
++    reset_counter,
++    smem_desc,
++    take_ticket,
++    tc_fence_after,
++    tc_fence_before,
++    tmem_alloc,
++    tmem_dealloc,
++    tmem_load_row,
++    tmem_relinquish,
++    umma,
++    umma_commit,
++)
++from vllm.models.kimi_k3.nvidia.recoverssm.cutedsl.verify_ws import (
++    BETA_TID,
++    CONSUMERS,
++    CONV_W,
++    EPS,
++    PRODUCER,
++    THREADS as WS_THREADS,
++    _EVICT_FIRST,
++    _KDA_TC_TURBO,
++    arrive,
++    arrive_expect,
++    at_address,
++    at_ptr,
++    bf16_word,
++    bulk_load,
++    bulk_load_evict,
++    consumer_sync,
++    div_full,
++    store_bf16_cs,
++    store_f32_cs,
++    wait_bar,
++)
++from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.primitives import (
++    alloc,
++    asm,
++    at,
++    bf16,
++    copy_g2s,
++    div_rn,
++    fma,
++    init_barriers,
++    launch,
++    load_words,
++    prefetch_bytes,
++    rcp_approx,
++    shared_address,
++    sigmoid,
++    store_words,
++    wait,
++    warp_sum,
++)
++
++# Planar per-head INT8+FP32 state geometry (all multiples of 128 bytes):
++#   [0 .. 16383]: int8[128, 128] (row stride 128 B)
++#   [16384 .. 16895]: float32[128] row scales (512 B)
++I8_MAT_BYTES = K * K  # 16,384
++SCALE_BYTES = K * 4  # 512
++PAGE_BYTES_I8 = I8_MAT_BYTES + SCALE_BYTES  # 16,896 (= 132 * 128)
++
++
++@asm((Uint32, Uint32), pure=True)
++def i8x4_to_bf16x4(word):
++    """Unpack 4 signed int8 in `word` into two bf16x2 u32 words (exact integer conversion)."""
++    code = (
++        "{ .reg .s32 i0,i1,i2,i3; .reg .f32 f0,f1,f2,f3; "
++        "bfe.s32 i0,$2,0,8; bfe.s32 i1,$2,8,8; bfe.s32 i2,$2,16,8; bfe.s32 i3,$2,24,8; "
++        "cvt.rn.f32.s32 f0,i0; cvt.rn.f32.s32 f1,i1; cvt.rn.f32.s32 f2,i2; cvt.rn.f32.s32 f3,i3; "
++        "cvt.rn.bf16x2.f32 $0,f1,f0; cvt.rn.bf16x2.f32 $1,f3,f2; }"
++    )
++    return code, "=r,=r,r", (Uint32(word),)
++
++
++@asm((Float32, Float32, Float32, Float32), pure=True)
++def i8x4_to_f32x4(word):
++    """Unpack 4 signed int8 in `word` into 4 FP32 values."""
++    code = (
++        "{ .reg .s32 i0,i1,i2,i3; "
++        "bfe.s32 i0,$4,0,8; bfe.s32 i1,$4,8,8; bfe.s32 i2,$4,16,8; bfe.s32 i3,$4,24,8; "
++        "cvt.rn.f32.s32 $0,i0; cvt.rn.f32.s32 $1,i1; cvt.rn.f32.s32 $2,i2; cvt.rn.f32.s32 $3,i3; }"
++    )
++    return code, "=f,=f,=f,=f,r", (Uint32(word),)
++
++
++@asm(Uint32, pure=True)
++def pack_i8x4(f0, f1, f2, f3, inv_scale):
++    """Quantize 4 FP32 values via inv_scale -> clamped [-127, 127] round-nearest-even -> int8x4."""
++    code = (
++        "{ .reg .f32 v0,v1,v2,v3; .reg .s32 q0,q1,q2,q3; .reg .b32 b0,b1,b2,b3; "
++        "mul.rn.f32 v0,$1,$5; mul.rn.f32 v1,$2,$5; mul.rn.f32 v2,$3,$5; mul.rn.f32 v3,$4,$5; "
++        "max.f32 v0,v0,0fC2FE0000; min.f32 v0,v0,0f42FE0000; "
++        "max.f32 v1,v1,0fC2FE0000; min.f32 v1,v1,0f42FE0000; "
++        "max.f32 v2,v2,0fC2FE0000; min.f32 v2,v2,0f42FE0000; "
++        "max.f32 v3,v3,0fC2FE0000; min.f32 v3,v3,0f42FE0000; "
++        "cvt.rni.s32.f32 q0,v0; cvt.rni.s32.f32 q1,v1; cvt.rni.s32.f32 q2,v2; cvt.rni.s32.f32 q3,v3; "
++        "and.b32 b0,q0,0xff; and.b32 b1,q1,0xff; and.b32 b2,q2,0xff; and.b32 b3,q3,0xff; "
++        "shl.b32 b1,b1,8; shl.b32 b2,b2,16; shl.b32 b3,b3,24; "
++        "or.b32 b0,b0,b1; or.b32 b2,b2,b3; or.b32 $0,b0,b2; }"
++    )
++    return code, "=r,f,f,f,f,f", (
++        Float32(f0),
++        Float32(f1),
++        Float32(f2),
++        Float32(f3),
++        Float32(inv_scale),
++    )
++
++
++@asm(Float32, pure=True)
++def fmax_abs(acc, val):
++    return "{ .reg .f32 x; abs.f32 x,$2; max.f32 $0,$1,x; }", "=f,f,f", (Float32(acc), Float32(val))
++
++
++@asm(Float32, pure=True)
++def fmax2(a, b):
++    return "max.f32 $0,$1,$2;", "=f,f,f", (Float32(a), Float32(b))
++
++
++@asm(Float32)
++def load_f32_smem(ptr):
++    return "ld.shared.f32 $0, [$1];", "=f,r", (ptr,)
++
++
++@asm()
++def store_f32_smem(ptr, val):
++    return "st.shared.f32 [$0], $1;", "r,f,~{memory}", (ptr, Float32(val))
++
++
++@asm()
++def store_f32_gmem(addr, val):
++    return "st.global.f32 [$0], $1;", "l,f,~{memory}", (Int64(addr), Float32(val))
++
++
++class KdaTcVerify2Int8:
++    """5-warp warp-specialized SM100 tcgen05 verify reading planar [slots, H, 132, 128] uint8."""
++
++    def __init__(self, heads: int, window: int, ctas: int, conv_weight_f32: bool):
++        assert 1 <= window <= 8
++        self.heads, self.window, self.ctas = heads, window, ctas
++        self.conv_weight_f32 = conv_weight_f32
++
++    @cute.jit
++    def __call__(self, *args):
++        items = args[10].shape[0] * self.heads
++        self.kernel(args[:-1]).launch(
++            grid=(cutlass.min(items, self.ctas), 1, 1),
++            block=(WS_THREADS, 1, 1),
++            stream=args[-1],
++            use_pdl=True,
++        )
++
++    @cute.jit
++    def load_state_int8(self, state, a_tile, row_scale_s, barrier, slot, head, lane):
++        """Warp-wide: bulk-copy 16,384 B int8 + 512 B fp32 row scales on `barrier`."""
++        if lane == 0:
++            head_addr = at_address(state, slot, head, 0, 0)
++            arrive_expect(barrier, PAGE_BYTES_I8)
++            if cutlass.const_expr(_EVICT_FIRST):
++                bulk_load_evict(
++                    shared_address(a_tile.iterator), head_addr, I8_MAT_BYTES, barrier
++                )
++                bulk_load_evict(
++                    shared_address(row_scale_s.iterator),
++                    head_addr + Int64(I8_MAT_BYTES),
++                    SCALE_BYTES,
++                    barrier,
++                )
++            else:
++                bulk_load(
++                    shared_address(a_tile.iterator), head_addr, I8_MAT_BYTES, barrier
++                )
++                bulk_load(
++                    shared_address(row_scale_s.iterator),
++                    head_addr + Int64(I8_MAT_BYTES),
++                    SCALE_BYTES,
++                    barrier,
++                )
++        cute.arch.sync_warp()
++
++    @cute.kernel
++    def kernel(self, args):
++        qkv, raw_g, raw_beta, a_log, dt_bias, state, corr, kg, out = args[:9]
++        query_start, slots, conv_state, conv_w, accepted = args[9:14]
++        counter, lower_bound, null_slot = args[-3], args[-2], args[-1]
++        Q: cutlass.Constexpr = self.window
++        H: cutlass.Constexpr = self.heads
++        S: cutlass.Constexpr = Q + 2
++        W32: cutlass.Constexpr = self.conv_weight_f32
++        tid, _, _ = cute.arch.thread_idx()
++        cta, _, _ = cute.arch.block_idx()
++        ctas, _, _ = cute.arch.grid_dim()
++        warp, lane = tid // 32, tid % 32
++        items = slots.shape[0] * H
++
++        smem = cutlass.utils.SmemAllocator()
++        a_tile = alloc(smem, cutlass.BFloat16, (K * K,), align=1024)
++        row_scale_s = alloc(smem, Float32, (K,), align=128)
++        b_hi = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP_BYTES // 2,), align=128)
++        b_lo = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP_BYTES // 2,), align=128)
++        qkv_s = alloc(smem, cutlass.BFloat16, (3, Q, K), align=128)
++        g_s = alloc(smem, cutlass.BFloat16, (Q, K), align=128)
++        conv_s = alloc(smem, cutlass.BFloat16, (3, K * S), align=128)
++        w_dtype = Float32 if W32 else cutlass.BFloat16
++        w_s = alloc(smem, w_dtype, (3, K, CONV_W), align=128)
++        bias_s = alloc(smem, Float32, (K,), align=128)
++        meta = alloc(smem, Int32, (2, 8))
++        meta_f = alloc(smem, Float32, (2, 8))
++        specs = [(0, t, i) for t in range(Q) for i in range(t)]
++        specs += [(1, t, i) for t in range(Q) for i in range(t + 1)]
++        NC = len(specs)
++        specs += [(2, t, 0) for t in range(Q)] + [(3, t, 0) for t in range(Q)]
++        NV = len(specs)
++        ROUNDS: cutlass.Constexpr = (NV + 31) // 32
++        partial = alloc(smem, Float32, (ROUNDS, 4, 32))
++        coef = alloc(smem, Float32, (2 * Q * Q,))
++        scales = alloc(smem, Float32, (2 * Q,))
++        betas = alloc(smem, Float32, (8,))
++        table = alloc(smem, Int32, (NV,))
++        bars = alloc(smem, cutlass.Int64, (4,), align=8)
++        tmem_base = alloc(smem, Uint32, (1,), align=4)
++        act_full = bars.iterator
++        act_empty = bars.iterator + 1
++        state_full = bars.iterator + 2
++        mma_done = bars.iterator + 3
++
++        if warp == 0:
++            cute.arch.sync_warp()
++            tmem_alloc(tmem_base.iterator)
++            tmem_relinquish()
++        if tid == 0:
++            cute.arch.mbarrier_init(act_full, 2)
++            cute.arch.mbarrier_init(act_empty, 1)
++            cute.arch.mbarrier_init(state_full, 1)
++            cute.arch.mbarrier_init(mma_done, 1)
++            cute.arch.mbarrier_init_fence()
++        if tid < CONSUMERS:
++            b_offset = (tid // 8) * (B_KGROUP_BYTES // 2) + tid % 8
++            for n in cutlass.range_constexpr(2 * Q, PROBES):
++                b_hi[b_offset + n * 8] = cutlass.BFloat16(0)
++                b_lo[b_offset + n * 8] = cutlass.BFloat16(0)
++            if tid < NC:
++                code = Int32(0)
++                for j in cutlass.range_constexpr(NC):
++                    kind, t, i = specs[j]
++                    na = NC + i
++                    nb = NC + t if kind == 0 else NC + Q + t
++                    word = (kind * Q * Q + t * Q + i) | (na << 8) | (nb << 16)
++                    if tid == j:
++                        code = Int32(word)
++                table[tid] = code
++        proxy_fence()
++        tc_fence_before()
++        cute.arch.barrier()
++        tc_fence_after()
++        tmem = tmem_base[0]
++
++        if warp == PRODUCER:
++            T = qkv.shape[0]
++            item = cta
++            request = item // H
++            c_slot = Int64(slots[request])
++            c_bos = query_start[request]
++            c_end = query_start[request + 1]
++            c_first = accepted[request] - 1
++            c_a = a_log[item % H].to(Float32)
++            issued = Int32(0)
++            loads = Int32(0)
++            p_store = Int32(0)
++            p_slot = Int64(0)
++            p_head = Int32(0)
++            while item < items:
++                ticket = Int32(0)
++                if cutlass.const_expr(_KDA_TC_TURBO):
++                    if items > ctas:
++                        if lane == 0:
++                            ticket = Int32(take_ticket(Int64(counter.iterator.toint())))
++                            if ticket == items - 1:
++                                reset_counter(Int64(counter.iterator.toint()))
++                else:
++                    if lane == 0:
++                        ticket = Int32(take_ticket(Int64(counter.iterator.toint())))
++                        if ticket == items - 1:
++                            reset_counter(Int64(counter.iterator.toint()))
++                head = item % H
++                slot, bos, qlen = c_slot, c_bos, c_end - c_bos
++                loaded = (slot > Int64(null_slot)) & (T > 0)
++                mi = issued % 2
++                if issued > 0:
++                    wait_bar(act_empty, (issued - 1) % 2)
++                    if p_store != 0:
++                        if lane < 3:
++                            channel = lane * H * K + p_head * K
++                            store_bulk(
++                                at_address(conv_state, p_slot, channel, 0),
++                                conv_s.iterator + lane * (K * S),
++                                K * S * 2,
++                            )
++                            bulk_read_done()
++                        cute.arch.sync_warp()
++                if lane == 0:
++                    if loaded:
++                        w_bytes = 3 * K * CONV_W * (4 if W32 else 2)
++                        arrive_expect(act_full, 3 * K * S * 2 + w_bytes + K * 4)
++                    else:
++                        arrive(act_full)
++                cute.arch.sync_warp()
++                if loaded:
++                    if lane < 3:
++                        channel = lane * H * K + head * K
++                        if cutlass.const_expr(_KDA_TC_TURBO):
++                            bulk_load_evict(
++                                shared_address(conv_s.iterator) + lane * (K * S * 2),
++                                at_address(conv_state, slot, channel, 0),
++                                K * S * 2,
++                                act_full,
++                            )
++                        else:
++                            bulk_load(
++                                shared_address(conv_s.iterator) + lane * (K * S * 2),
++                                at_address(conv_state, slot, channel, 0),
++                                K * S * 2,
++                                act_full,
++                            )
++                    elif lane < 6:
++                        x = lane - 3
++                        wb: cutlass.Constexpr = K * CONV_W * (4 if W32 else 2)
++                        bulk_load(
++                            shared_address(w_s.iterator) + x * wb,
++                            at_address(conv_w, (x * H + head) * K, 0),
++                            wb,
++                            act_full,
++                        )
++                    elif lane == 6:
++                        bulk_load(
++                            shared_address(bias_s.iterator),
++                            at_address(dt_bias, head * K),
++                            K * 4,
++                            act_full,
++                        )
++                cute.arch.sync_warp()
++                if issued == 0:
++                    if loaded:
++                        self.load_state_int8(
++                            state, a_tile, row_scale_s, state_full, slot, head, lane
++                        )
++                    cute.arch.griddepcontrol_wait()
++                if lane == 0:
++                    meta[mi, 0] = item
++                    meta[mi, 1] = Int32(slot)
++                    meta[mi, 2] = bos
++                    meta[mi, 3] = qlen
++                    meta[mi, 4] = c_first
++                    meta[mi, 5] = Int32(loaded)
++                    meta[mi, 6] = Int32(slot > Int64(null_slot))
++                    meta_f[mi, 0] = cute.math.exp(c_a)
++                cute.arch.sync_warp()
++                if lane == 0:
++                    if loaded:
++                        arrive_expect(act_full, 4 * Q * K * 2)
++                    else:
++                        arrive(act_full)
++                cute.arch.sync_warp()
++                if loaded:
++                    if lane < 4 * Q:
++                        x, t = lane // Q, lane % Q
++                        src = Int64(0)
++                        dst = Uint32(0)
++                        row = bos + cutlass.min(t, cutlass.max(qlen - 1, 0))
++                        row = cutlass.min(row, T - 1)
++                        if x < 3:
++                            src = at_address(qkv, row, x * H * K + head * K)
++                            dst = shared_address(qkv_s.iterator) + (x * Q + t) * (K * 2)
++                        else:
++                            src = at_address(raw_g, row, head * K)
++                            dst = shared_address(g_s.iterator) + t * (K * 2)
++                        if cutlass.const_expr(_KDA_TC_TURBO):
++                            bulk_load_evict(dst, src, K * 2, act_full)
++                        else:
++                            bulk_load(dst, src, K * 2, act_full)
++                if loaded:
++                    if issued > 0:
++                        if loads > 0:
++                            wait_bar(mma_done, (loads - 1) % 2)
++                        self.load_state_int8(
++                            state, a_tile, row_scale_s, state_full, slot, head, lane
++                        )
++                    loads += 1
++                p_store = Int32(loaded & (qlen > 0))
++                p_slot, p_head = slot, head
++                if cutlass.const_expr(_KDA_TC_TURBO):
++                    nxt = (
++                        (cute.arch.shuffle_sync(ticket, 0) + ctas)
++                        if items > ctas
++                        else items
++                    )
++                else:
++                    nxt = cute.arch.shuffle_sync(ticket, 0) + ctas
++                if nxt < items:
++                    n_request, n_head = nxt // H, nxt % H
++                    c_slot = Int64(slots[n_request])
++                    c_bos = query_start[n_request]
++                    c_end = query_start[n_request + 1]
++                    c_first = accepted[n_request] - 1
++                    c_a = a_log[n_head].to(Float32)
++                    if (c_slot > Int64(null_slot)) & (T > 0):
++                        n_qlen = c_end - c_bos
++                        if lane < 4 * Q:
++                            x, t = lane // Q, lane % Q
++                            row = c_bos + cutlass.min(t, cutlass.max(n_qlen - 1, 0))
++                            row = cutlass.min(row, T - 1)
++                            src = Int64(0)
++                            if x < 3:
++                                src = at_address(qkv, row, x * H * K + n_head * K)
++                            else:
++                                src = at_address(raw_g, row, n_head * K)
++                            prefetch_bytes(src, K * 2)
++                        elif lane < 4 * Q + 3:
++                            channel = (lane - 4 * Q) * H * K + n_head * K
++                            prefetch_bytes(
++                                at_address(conv_state, c_slot, channel, 0), K * S * 2
++                            )
++                        elif lane == 4 * Q + 3:
++                            prefetch_bytes(
++                                at_address(state, c_slot, n_head, 0, 0), PAGE_BYTES_I8
++                            )
++                issued += 1
++                item = nxt
++            if issued > 0:
++                wait_bar(act_empty, (issued - 1) % 2)
++                if p_store != 0:
++                    if lane < 3:
++                        channel = lane * H * K + p_head * K
++                        store_bulk(
++                            at_address(conv_state, p_slot, channel, 0),
++                            conv_s.iterator + lane * (K * S),
++                            K * S * 2,
++                        )
++                    cute.arch.sync_warp()
++            if lane == 0:
++                meta[issued % 2, 0] = items
++                arrive(act_full)
++                arrive(act_full)
++            if lane < 3:
++                bulk_done()
++        else:
++            cute.arch.griddepcontrol_wait()
++            c = tid
++            k_step = Int32(0)
++            state_phase = Int32(0)
++            mma_phase = Int32(0)
++            wait_bar(act_full, 0)
++            cur = meta[0, 0]
++            b_offset = (c // 8) * (B_KGROUP_BYTES // 2) + c % 8
++            a_u8_base = shared_address(a_tile.iterator)
++            row_in_addr = a_u8_base + Uint32(c) * Uint32(128)
++            row_out_off = Uint32(c) * Uint32(16)
++            while cur < items:
++                mi = k_step % 2
++                bos = meta[mi, 2]
++                qlen = meta[mi, 3]
++                loaded = meta[mi, 5] != 0
++                valid = meta[mi, 6]
++                request, head = cur // H, cur % H
++                live = loaded & (qlen > 0)
++                qv = cute.make_rmem_tensor((Q,), Float32)
++                kv = cute.make_rmem_tensor((Q,), Float32)
++                vv = cute.make_rmem_tensor((Q,), Float32)
++                ev = cute.make_rmem_tensor((Q,), Float32)
++                wv = cute.make_rmem_tensor((Q,), Float32)
++                beta_raw = Float32(0)
++                if live:
++                    if tid >= BETA_TID and tid < BETA_TID + Q:
++                        if tid - BETA_TID < qlen:
++                            beta_raw = raw_beta[bos + tid - BETA_TID, head].to(Float32)
++                    first = meta[mi, 4]
++                    a = meta_f[mi, 0]
++                    bias = bias_s[c]
++                    hist = cute.make_rmem_tensor((3, 3), Float32)
++                    raw = cute.make_rmem_tensor((3, Q), cutlass.BFloat16)
++                    g_raw = cute.make_rmem_tensor((Q,), cutlass.BFloat16)
++                    for x in cutlass.range_constexpr(3):
++                        for i in cutlass.range_constexpr(3):
++                            hist[x, i] = conv_s[x, c * S + first + i].to(Float32)
++                        for t in cutlass.range_constexpr(Q):
++                            raw[x, t] = qkv_s[x, t, c]
++                    for t in cutlass.range_constexpr(Q):
++                        g_raw[t] = g_s[t, c]
++                    for x in cutlass.range_constexpr(3):
++                        for i in cutlass.range_constexpr(2):
++                            conv_s[x, c * S + i] = hist[x, i + 1].to(cutlass.BFloat16)
++                        for t in cutlass.range_constexpr(Q):
++                            if t < qlen:
++                                conv_s[x, c * S + 2 + t] = raw[x, t]
++                    for x in cutlass.range_constexpr(3):
++                        if cutlass.const_expr(W32):
++                            w = load_words(
++                                at_ptr(w_s, x, c, 0),
++                                count=4,
++                                shared=True,
++                                mutable=True,
++                                result_type=Float32,
++                                word_type="f32",
++                            )
++                        else:
++                            ww = load_words(
++                                at_ptr(w_s, x, c, 0), count=2, shared=True, mutable=True
++                            )
++                            w = [bf16_word(ww[j // 2], j % 2) for j in range(4)]
++                        win = [hist[x, i] for i in range(3)]
++                        for t in cutlass.range_constexpr(Q):
++                            win.append(raw[x, t].to(Float32))
++                            acc = Float32(0)
++                            for j in cutlass.range_constexpr(CONV_W):
++                                if cutlass.const_expr(W32):
++                                    acc = fma(win[t + j], w[j], acc)
++                                else:
++                                    prod = (win[t + j] * w[j]).to(cutlass.BFloat16)
++                                    acc = acc + prod.to(Float32)
++                            raw[x, t] = div_full(
++                                acc, Float32(1) + cute.math.exp(-acc, fastmath=True)
++                            ).to(cutlass.BFloat16)
++                    cum = Float32(0)
++                    for t in cutlass.range_constexpr(Q):
++                        vv[t] = raw[2, t].to(Float32)
++                        qv[t], kv[t] = Float32(0), Float32(0)
++                        if t < qlen:
++                            if cutlass.const_expr(_KDA_TC_TURBO):
++                                store_bf16_cs(
++                                    at_address(kg, request, head, t, c),
++                                    raw[1, t].to(Float32),
++                                )
++                                store_bf16_cs(
++                                    at_address(kg, request, head, t, K + c),
++                                    g_raw[t].to(Float32),
++                                )
++                            else:
++                                kg[request, head, t, c] = raw[1, t]
++                                kg[request, head, t, K + c] = g_raw[t]
++                            qv[t], kv[t] = raw[0, t].to(Float32), raw[1, t].to(Float32)
++                            gate = sigmoid(a * (g_raw[t].to(Float32) + bias), True)
++                            cum = cum + lower_bound * gate
++                        ev[t] = cute.math.exp(cum, fastmath=True)
++                        wv[t] = cute.math.exp(-cum, fastmath=True) * kv[t]
++                    for t in cutlass.range_constexpr(Q):
++                        for n, value in ((t, ev[t] * kv[t]), (Q + t, ev[t] * qv[t])):
++                            hi, lo = bf16_split(value)
++                            b_hi[b_offset + n * 8] = hi
++                            b_lo[b_offset + n * 8] = lo
++                    for rnd in cutlass.range_constexpr(ROUNDS):
++                        count = min(32, NV - 32 * rnd)
++                        LOG: cutlass.Constexpr = (count - 1).bit_length()
++                        width: cutlass.Constexpr = 1 << LOG
++                        vals = []
++                        for j in cutlass.range_constexpr(width):
++                            value = Float32(0)
++                            if cutlass.const_expr(j < count):
++                                kind, t, i = specs[32 * rnd + j]
++                                if cutlass.const_expr(kind == 0):
++                                    value = wv[i] * (ev[t] * kv[t])
++                                elif cutlass.const_expr(kind == 1):
++                                    value = wv[i] * (ev[t] * qv[t])
++                                elif cutlass.const_expr(kind == 2):
++                                    value = kv[t] * kv[t]
++                                else:
++                                    value = qv[t] * qv[t]
++                            vals.append(value)
++                        for st in cutlass.range_constexpr(LOG):
++                            shift = 16 >> st
++                            half = width >> (st + 1)
++                            upper = (lane & shift) != 0
++                            kept = []
++                            for j in cutlass.range_constexpr(half):
++                                lo_v, hi_v = vals[j], vals[j + half]
++                                send, keep = hi_v, lo_v
++                                if upper:
++                                    send, keep = lo_v, hi_v
++                                kept.append(
++                                    keep + cute.arch.shuffle_sync_bfly(send, shift)
++                                )
++                            vals = kept
++                        total = vals[0]
++                        for st in cutlass.range_constexpr(LOG, 5):
++                            total = total + cute.arch.shuffle_sync_bfly(total, 16 >> st)
++                        stride: cutlass.Constexpr = 32 // width
++                        if lane % stride == 0:
++                            partial[rnd, warp, lane // stride] = total
++                proxy_fence()
++                tc_fence_before()
++                consumer_sync()
++                if tid == 0:
++                    arrive(act_empty)
++                row_scale_r = Float32(1.0)
++                if loaded:
++                    if live:
++                        if tid == 0:
++                            wait_bar(state_full, state_phase)
++                        consumer_sync()
++                        # Load row c's float32 scale & 128 int8s (32 u32) from a_tile
++                        row_scale_r = row_scale_s[c]
++                        q_words = cute.make_rmem_tensor((32,), Uint32)
++                        for g4 in cutlass.range_constexpr(8):
++                            w4 = load_words(
++                                row_in_addr + Uint32(g4 * 16),
++                                count=4,
++                                shared=True,
++                                mutable=True,
++                            )
++                            q_words[g4 * 4 + 0] = w4[0]
++                            q_words[g4 * 4 + 1] = w4[1]
++                            q_words[g4 * 4 + 2] = w4[2]
++                            q_words[g4 * 4 + 3] = w4[3]
++                        consumer_sync()
++                        # Unpack in-place to no-swizzle K-major UMMA layout (zero bank conflicts!)
++                        for kg_idx in cutlass.range_constexpr(16):
++                            bf0, bf1 = i8x4_to_bf16x4(q_words[kg_idx * 2 + 0])
++                            bf2, bf3 = i8x4_to_bf16x4(q_words[kg_idx * 2 + 1])
++                            store_words(
++                                a_u8_base + Uint32(kg_idx * 2048) + row_out_off,
++                                (bf0, bf1, bf2, bf3),
++                                shared=True,
++                            )
++                        proxy_fence()
++                        consumer_sync()
++                        if tid == 0:
++                            tc_fence_after()
++                            hi_base = shared_address(b_hi.iterator)
++                            lo_base = shared_address(b_lo.iterator)
++                            for kt in cutlass.range_constexpr(K // 16):
++                                a_desc = smem_desc(
++                                    a_u8_base + kt * 2 * A_KGROUP_BYTES,
++                                    A_KGROUP_BYTES,
++                                    128,
++                                )
++                                for h_idx, base in enumerate((hi_base, lo_base)):
++                                    b_desc = smem_desc(
++                                        base + kt * 2 * B_KGROUP_BYTES,
++                                        B_KGROUP_BYTES,
++                                        128,
++                                    )
++                                    umma(
++                                        tmem,
++                                        a_desc,
++                                        b_desc,
++                                        0 if kt == 0 and h_idx == 0 else 1,
++                                    )
++                            umma_commit(mma_done)
++                    else:
++                        if tid == 0:
++                            wait_bar(state_full, state_phase)
++                            arrive(mma_done)
++                    state_phase = state_phase ^ 1
++                if live:
++                    if tid < NV:
++                        r0, j0 = tid // 32, tid % 32
++                        total = (partial[r0, 0, j0] + partial[r0, 1, j0]) + (
++                            partial[r0, 2, j0] + partial[r0, 3, j0]
++                        )
++                        if tid < NC:
++                            word = table[tid]
++                            na, nb = (word >> 8) & 0xFF, (word >> 16) & 0xFF
++                            sa = (
++                                partial[na // 32, 0, na % 32]
++                                + partial[na // 32, 1, na % 32]
++                            ) + (
++                                partial[na // 32, 2, na % 32]
++                                + partial[na // 32, 3, na % 32]
++                            )
++                            sb = (
++                                partial[nb // 32, 0, nb % 32]
++                                + partial[nb // 32, 1, nb % 32]
++                            ) + (
++                                partial[nb // 32, 2, nb % 32]
++                                + partial[nb // 32, 3, nb % 32]
++                            )
++                            scale = cute.math.rsqrt(
++                                sa + Float32(EPS)
++                            ) * cute.math.rsqrt(sb + Float32(EPS))
++                            if word & 0xFF >= Q * Q:
++                                scale = scale * Float32(K**-0.5)
++                            coef[word & 0xFF] = total * scale
++                        else:
++                            scale = cute.math.rsqrt(total + Float32(EPS))
++                            if tid >= NC + Q:
++                                scale = scale * Float32(K**-0.5)
++                            scales[tid - NC] = scale
++                    elif tid >= BETA_TID and tid < BETA_TID + Q:
++                        beta = Float32(0)
++                        if tid - BETA_TID < qlen:
++                            beta = sigmoid(beta_raw, True)
++                        betas[tid - BETA_TID] = beta
++                consumer_sync()
++                if live:
++                    wait_bar(mma_done, mma_phase)
++                    tc_fence_after()
++                    cute.arch.sync_warp()
++                    proj = list(tmem_load_row(tmem + ((warp * 32) << 16)))
++                    r = tid
++                    u = cute.make_rmem_tensor((Q,), Float32)
++                    for t in cutlass.range_constexpr(Q):
++                        acc = vv[t] - proj[t] * (row_scale_r * scales[t])
++                        for i in cutlass.range_constexpr(t):
++                            acc = acc - coef[t * Q + i] * u[i]
++                        u[t] = betas[t] * acc
++                        o = proj[Q + t] * (row_scale_r * scales[Q + t])
++                        for i in cutlass.range_constexpr(t + 1):
++                            o = fma(coef[Q * Q + t * Q + i], u[i], o)
++                        if t < qlen:
++                            out[bos + t, head * K + r] = o.to(out.element_type)
++                            if cutlass.const_expr(_KDA_TC_TURBO):
++                                store_f32_cs(at_address(corr, request, head, t, r), u[t])
++                            else:
++                                corr[request, head, t, r] = u[t]
++                if loaded:
++                    mma_phase = mma_phase ^ 1
++                if valid == 0:
++                    for t in cutlass.range_constexpr(Q):
++                        if t < qlen:
++                            out[bos + t, head * K + tid] = out.element_type(0)
++                k_step += 1
++                wait_bar(act_full, k_step % 2)
++                cur = meta[k_step % 2, 0]
++
++        cute.arch.griddepcontrol_launch_dependents()
++        tc_fence_before()
++        cute.arch.barrier()
++        if warp == 0:
++            tc_fence_after()
++            cute.arch.sync_warp()
++            tmem_dealloc(tmem)
++
++
++class KdaTcVerifyInt8:
++    """4-warp fallback SM100 tcgen05 verify reading planar [slots, H, 132, 128] uint8."""
++
++    def __init__(
++        self,
++        heads: int,
++        window: int,
++        conv: bool = False,
++        ctas: int = 740,
++        conv_dim_first: bool = False,
++        conv_weight_f32: bool = False,
++    ):
++        assert 1 <= window <= 8
++        self.heads, self.window, self.conv, self.ctas = heads, window, conv, ctas
++        self.conv_dim_first = conv_dim_first
++        self.conv_weight_f32 = conv_weight_f32
++
++    @cute.jit
++    def __call__(self, *args):
++        items = args[10].shape[0] * self.heads
++        self.kernel(args[:-1]).launch(
++            grid=(cutlass.min(items, self.ctas), 1, 1),
++            block=(128, 1, 1),
++            stream=args[-1],
++            use_pdl=True,
++        )
++
++    @cute.jit
++    def load_state_int8(self, state, a_tile, row_scale_s, barrier, slot, head, lane):
++        if lane == 0:
++            head_addr = at_address(state, slot, head, 0, 0)
++            arrive_expect(barrier, PAGE_BYTES_I8)
++            bulk_load(shared_address(a_tile.iterator), head_addr, I8_MAT_BYTES, barrier)
++            bulk_load(
++                shared_address(row_scale_s.iterator),
++                head_addr + Int64(I8_MAT_BYTES),
++                SCALE_BYTES,
++                barrier,
++            )
++        cute.arch.sync_warp()
++
++    @cute.kernel
++    def kernel(self, args):
++        qkv, raw_g, raw_beta, a_log, dt_bias, state, corr, kg, out = args[:9]
++        query_start, slots = args[9:11]
++        counter, lower_bound, null_slot = args[-3], args[-2], args[-1]
++        Q: cutlass.Constexpr = self.window
++        H: cutlass.Constexpr = self.heads
++        tid, _, _ = cute.arch.thread_idx()
++        cta, _, _ = cute.arch.block_idx()
++        ctas, _, _ = cute.arch.grid_dim()
++        warp, lane = tid // 32, tid % 32
++        c = tid
++        items = slots.shape[0] * H
++        smem = cutlass.utils.SmemAllocator()
++        a_tile = alloc(smem, cutlass.BFloat16, (K * K,), align=1024)
++        row_scale_s = alloc(smem, Float32, (K,), align=128)
++        b_hi = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP_BYTES // 2,), align=128)
++        b_lo = alloc(smem, cutlass.BFloat16, (K // 8 * B_KGROUP_BYTES // 2,), align=128)
++        coef = alloc(smem, Float32, (2 * Q * Q,))
++        pairs = [(0, t, i) for t in range(Q) for i in range(t)]
++        pairs += [(1, t, i) for t in range(Q) for i in range(t + 1)]
++        slot_of = [k * Q * Q + t * Q + i for k, t, i in pairs]
++        ROUNDS: cutlass.Constexpr = (len(pairs) + 31) // 32
++        partial = alloc(smem, Float32, (ROUNDS, 4, 32))
++        betas = alloc(smem, Float32, (8,))
++        norms = alloc(smem, Float32, (4, 2 * Q))
++        mma_done = alloc(smem, cutlass.Int64, (1,), align=8)
++        state_full = alloc(smem, cutlass.Int64, (1,), align=8)
++        tmem_base = alloc(smem, Uint32, (1,), align=4)
++        next_item = alloc(smem, Int32, (1,))
++
++        if warp == 0:
++            cute.arch.sync_warp()
++            tmem_alloc(tmem_base.iterator)
++            tmem_relinquish()
++        if tid == 0:
++            cute.arch.mbarrier_init(mma_done.iterator, 1)
++            cute.arch.mbarrier_init(state_full.iterator, 1)
++            cute.arch.mbarrier_init_fence()
++        tc_fence_before()
++        cute.arch.barrier()
++        tc_fence_after()
++        tmem = tmem_base[0]
++        if warp == 0:
++            first_slot = Int64(slots[cta // H])
++            if first_slot > Int64(null_slot):
++                self.load_state_int8(
++                    state, a_tile, row_scale_s, state_full.iterator, first_slot, cta % H, lane
++                )
++        cute.arch.griddepcontrol_wait()
++
++        state_phase = Int32(0)
++        mma_phase = Int32(0)
++        counter_address = Int64(counter.iterator.toint())
++        a_u8_base = shared_address(a_tile.iterator)
++        row_in_addr = a_u8_base + Uint32(c) * Uint32(128)
++        row_out_off = Uint32(c) * Uint32(16)
++        item = cta
++        while item < items:
++            if tid == 0:
++                ticket = Int32(take_ticket(counter_address))
++                if ticket == items - 1:
++                    reset_counter(counter_address)
++                next_item[0] = ticket + ctas
++            request, head = item // H, item % H
++            slot = Int64(slots[request])
++            valid = slot > Int64(null_slot)
++            bos = query_start[request]
++            qlen = query_start[request + 1] - bos
++            live = valid & (qlen > 0)
++            qv = cute.make_rmem_tensor((Q,), Float32)
++            kv = cute.make_rmem_tensor((Q,), Float32)
++            vv = cute.make_rmem_tensor((Q,), Float32)
++            logs = cute.make_rmem_tensor((Q,), Float32)
++            if live:
++                bias = dt_bias[head * K + c].to(Float32)
++                a = cute.math.exp(a_log[head].to(Float32))
++                if cutlass.const_expr(self.conv):
++                    conv_state, conv_w, accepted = args[11:14]
++                    hist = cute.make_rmem_tensor((3, 3), cutlass.BFloat16)
++                    taps = cute.make_rmem_tensor((3, 2), Uint32)
++                    taps32 = cute.make_rmem_tensor((3, 4), Float32)
++                    first = accepted[request] - 1
++                    for x in cutlass.range_constexpr(3):
++                        channel = x * H * K + head * K + c
++                        for i in cutlass.range_constexpr(3):
++                            if cutlass.const_expr(self.conv_dim_first):
++                                hist[x, i] = conv_state[slot, channel, first + i]
++                            else:
++                                hist[x, i] = conv_state[slot, first + i, channel]
++                        if cutlass.const_expr(self.conv_weight_f32):
++                            for j in cutlass.range_constexpr(4):
++                                taps32[x, j] = conv_w[channel, j]
++                        else:
++                            w2 = load_words(at(conv_w, channel, 0), count=2)
++                            taps[x, 0], taps[x, 1] = w2[0], w2[1]
++                raw = cute.make_rmem_tensor((3, Q), cutlass.BFloat16)
++                g_raw = cute.make_rmem_tensor((Q,), cutlass.BFloat16)
++                for t in cutlass.range_constexpr(Q):
++                    row = bos + cutlass.min(t, qlen - 1)
++                    for x in cutlass.range_constexpr(3):
++                        raw[x, t] = qkv[row, x * H * K + head * K + c]
++                    g_raw[t] = raw_g[row, head * K + c]
++                if cutlass.const_expr(self.conv):
++                    for x in cutlass.range_constexpr(3):
++                        channel = x * H * K + head * K + c
++                        for i in cutlass.range_constexpr(2):
++                            if cutlass.const_expr(self.conv_dim_first):
++                                conv_state[slot, channel, i] = hist[x, i + 1]
++                            else:
++                                conv_state[slot, i, channel] = hist[x, i + 1]
++                        for t in cutlass.range_constexpr(Q):
++                            if t < qlen:
++                                if cutlass.const_expr(self.conv_dim_first):
++                                    conv_state[slot, channel, 2 + t] = raw[x, t]
++                                else:
++                                    conv_state[slot, 2 + t, channel] = raw[x, t]
++                    for x in cutlass.range_constexpr(3):
++                        if cutlass.const_expr(self.conv_weight_f32):
++                            w = [taps32[x, j] for j in range(4)]
++                        else:
++                            w = [bf16(taps[x, j // 2], j % 2) for j in range(4)]
++                        win = [hist[x, i].to(Float32) for i in range(3)]
++                        for t in cutlass.range_constexpr(Q):
++                            win.append(raw[x, t].to(Float32))
++                            acc = Float32(0)
++                            for j in cutlass.range_constexpr(4):
++                                if cutlass.const_expr(self.conv_weight_f32):
++                                    acc = fma(win[t + j], w[j], acc)
++                                else:
++                                    prod = (win[t + j] * w[j]).to(cutlass.BFloat16)
++                                    acc = acc + prod.to(Float32)
++                            raw[x, t] = (acc / (Float32(1) + cute.math.exp(-acc))).to(
++                                cutlass.BFloat16
++                            )
++                cum = Float32(0)
++                for t in cutlass.range_constexpr(Q):
++                    vv[t] = raw[2, t].to(Float32)
++                    qv[t], kv[t] = Float32(0), Float32(0)
++                    if t < qlen:
++                        kg[request, head, t, c] = raw[1, t]
++                        kg[request, head, t, K + c] = g_raw[t]
++                        qv[t], kv[t] = raw[0, t].to(Float32), raw[1, t].to(Float32)
++                        gate = sigmoid(a * (g_raw[t].to(Float32) + bias), True)
++                        cum = cum + lower_bound * gate
++                    logs[t] = cum
++                for t in cutlass.range_constexpr(Q):
++                    sq = warp_sum(qv[t] * qv[t])
++                    sk = warp_sum(kv[t] * kv[t])
++                    if lane == 0:
++                        norms[warp, 2 * t] = sq
++                        norms[warp, 2 * t + 1] = sk
++                if tid < Q:
++                    beta = Float32(0)
++                    if tid < qlen:
++                        beta = sigmoid(raw_beta[bos + tid, head].to(Float32), True)
++                    betas[tid] = beta
++            cute.arch.barrier()
++            nxt = next_item[0]
++            if live:
++                b_offset = (c // 8) * (B_KGROUP_BYTES // 2) + c % 8
++                for t in cutlass.range_constexpr(Q):
++                    sq = (norms[0, 2 * t] + norms[1, 2 * t]) + (
++                        norms[2, 2 * t] + norms[3, 2 * t]
++                    )
++                    sk = (norms[0, 2 * t + 1] + norms[1, 2 * t + 1]) + (
++                        norms[2, 2 * t + 1] + norms[3, 2 * t + 1]
++                    )
++                    q_n = qv[t] * cute.math.rsqrt(sq + Float32(1e-6)) * Float32(K**-0.5)
++                    k_n = kv[t] * cute.math.rsqrt(sk + Float32(1e-6))
++                    decay = cute.math.exp(logs[t])
++                    p_t, r_t = decay * k_n, decay * q_n
++                    for n, value in ((t, p_t), (Q + t, r_t)):
++                        b_hi[b_offset + n * 8], b_lo[b_offset + n * 8] = bf16_split(
++                            value
++                        )
++                    qv[t], kv[t] = r_t, p_t
++                    logs[t] = cute.math.exp(-logs[t]) * k_n
++                for n in cutlass.range_constexpr(2 * Q, PROBES):
++                    b_hi[b_offset + n * 8] = cutlass.BFloat16(0)
++                    b_lo[b_offset + n * 8] = cutlass.BFloat16(0)
++            row_scale_r = Float32(1.0)
++            if live:
++                if tid == 0:
++                    cute.arch.mbarrier_wait(state_full.iterator, state_phase)
++                cute.arch.barrier()
++                row_scale_r = row_scale_s[c]
++                q_words = cute.make_rmem_tensor((32,), Uint32)
++                for g4 in cutlass.range_constexpr(8):
++                    w4 = load_words(
++                        row_in_addr + Uint32(g4 * 16),
++                        count=4,
++                        shared=True,
++                        mutable=True,
++                    )
++                    q_words[g4 * 4 + 0] = w4[0]
++                    q_words[g4 * 4 + 1] = w4[1]
++                    q_words[g4 * 4 + 2] = w4[2]
++                    q_words[g4 * 4 + 3] = w4[3]
++                cute.arch.barrier()
++                for kg_idx in cutlass.range_constexpr(16):
++                    bf0, bf1 = i8x4_to_bf16x4(q_words[kg_idx * 2 + 0])
++                    bf2, bf3 = i8x4_to_bf16x4(q_words[kg_idx * 2 + 1])
++                    store_words(
++                        a_u8_base + Uint32(kg_idx * 2048) + row_out_off,
++                        (bf0, bf1, bf2, bf3),
++                        shared=True,
++                    )
++            proxy_fence()
++            cute.arch.barrier()
++            if live:
++                if tid == 0:
++                    tc_fence_after()
++                    hi_base = shared_address(b_hi.iterator)
++                    lo_base = shared_address(b_lo.iterator)
++                    for kt in cutlass.range_constexpr(K // 16):
++                        a_desc = smem_desc(
++                            a_u8_base + kt * 2 * A_KGROUP_BYTES, A_KGROUP_BYTES, 128
++                        )
++                        for h_idx, base in enumerate((hi_base, lo_base)):
++                            b_desc = smem_desc(
++                                base + kt * 2 * B_KGROUP_BYTES, B_KGROUP_BYTES, 128
++                            )
++                            umma(tmem, a_desc, b_desc, 0 if kt == 0 and h_idx == 0 else 1)
++                    umma_commit(mma_done.iterator)
++                for rnd in cutlass.range_constexpr(ROUNDS):
++                    vals = []
++                    for j in cutlass.range_constexpr(32):
++                        value = Float32(0)
++                        if cutlass.const_expr(32 * rnd + j < len(pairs)):
++                            kind, t, i = pairs[32 * rnd + j]
++                            value = logs[i] * (kv[t] if kind == 0 else qv[t])
++                        vals.append(value)
++                    for shift in (16, 8, 4, 2, 1):
++                        upper = (lane & shift) != 0
++                        kept = []
++                        for j in cutlass.range_constexpr(shift):
++                            lo_v, hi_v = vals[j], vals[j + shift]
++                            send, keep = hi_v, lo_v
++                            if upper:
++                                send, keep = lo_v, hi_v
++                            kept.append(keep + cute.arch.shuffle_sync_bfly(send, shift))
++                        vals = kept
++                    partial[rnd, warp, lane] = vals[0]
++            cute.arch.barrier()
++            if live:
++                for rnd in cutlass.range_constexpr(ROUNDS):
++                    if tid < len(pairs) - 32 * rnd:
++                        total = (partial[rnd, 0, tid] + partial[rnd, 1, tid]) + (
++                            partial[rnd, 2, tid] + partial[rnd, 3, tid]
++                        )
++                        target = Int32(0)
++                        for j in cutlass.range_constexpr(
++                            min(32, len(pairs) - 32 * rnd)
++                        ):
++                            if tid == j:
++                                target = Int32(slot_of[32 * rnd + j])
++                        coef[target] = total
++            cute.arch.barrier()
++            proj = [Float32(0)] * PROBES
++            if live:
++                cute.arch.mbarrier_wait(mma_done.iterator, mma_phase)
++                tc_fence_after()
++                cute.arch.sync_warp()
++                proj = list(tmem_load_row(tmem + ((warp * 32) << 16)))
++                mma_phase = mma_phase ^ 1
++            elif valid:
++                if tid == 0:
++                    cute.arch.mbarrier_wait(state_full.iterator, state_phase)
++            if valid:
++                state_phase = state_phase ^ 1
++            if warp == 0:
++                if nxt < items:
++                    next_slot = Int64(slots[nxt // H])
++                    if next_slot > Int64(null_slot):
++                        self.load_state_int8(
++                            state,
++                            a_tile,
++                            row_scale_s,
++                            state_full.iterator,
++                            next_slot,
++                            nxt % H,
++                            lane,
++                        )
++            if live:
++                r = tid
++                u = cute.make_rmem_tensor((Q,), Float32)
++                for t in cutlass.range_constexpr(Q):
++                    acc = vv[t] - proj[t] * row_scale_r
++                    for i in cutlass.range_constexpr(t):
++                        acc = acc - coef[t * Q + i] * u[i]
++                    u[t] = betas[t] * acc
++                    o = proj[Q + t] * row_scale_r
++                    for i in cutlass.range_constexpr(t + 1):
++                        o = fma(coef[Q * Q + t * Q + i], u[i], o)
++                    if t < qlen:
++                        out[bos + t, head * K + r] = o.to(out.element_type)
++                        corr[request, head, t, r] = u[t]
++            if slot <= Int64(null_slot):
++                for t in cutlass.range_constexpr(Q):
++                    if t < qlen:
++                        out[bos + t, head * K + tid] = out.element_type(0)
++            tc_fence_before()
++            cute.arch.barrier()
++            tc_fence_after()
++            item = nxt
++
++        cute.arch.griddepcontrol_launch_dependents()
++        if warp == 0:
++            cute.arch.sync_warp()
++            tmem_dealloc(tmem)
++
++
++class KdaCommitInt8:
++    """CuTe-DSL bulk-copy Per-Row INT8+FP32 KDA state commit (align=True/False, 256T, 16,896 B/head)."""
++
++    def __init__(
++        self,
++        heads: int,
++        window: int,
++        align: bool = False,
++        heads_per_cta: int | None = None,
++    ):
++        assert 1 <= window <= 8
++        self.heads, self.window, self.align = heads, window, align
++        if heads_per_cta is not None and heads % heads_per_cta == 0:
++            self.heads_per_cta = heads_per_cta
++        else:
++            self.heads_per_cta = math.gcd(heads, MAX_HEADS_PER_CTA)
++
++    @cute.jit
++    def __call__(self, *args):
++        grid = (self.heads // self.heads_per_cta, args[8].shape[0], args[0].shape[0])
++        launch(self.kernel, args, grid, 256)
++
++    @cute.kernel
++    def kernel(self, args):
++        state_addrs, corr_addrs, kg_addrs = args[:3]
++        state_strides, corr_strides, kg_strides, a_log, dt_bias = args[3:8]
++        sources, commit_lens, destinations, boundaries, boundary_lens = args[8:13]
++        lower_bound, null_slot = args[13:15]
++        Q: cutlass.Constexpr = self.window
++        ALIGN: cutlass.Constexpr = self.align
++        HEADS_PER_CTA: cutlass.Constexpr = self.heads_per_cta
++        C_ROWS_PER_PASS: cutlass.Constexpr = 256 // LANES_PER_ROW  # 16
++        C_PASSES: cutlass.Constexpr = K // C_ROWS_PER_PASS  # 8
++        tid, _, _ = cute.arch.thread_idx()
++        chunk_id, request, layer = cute.arch.block_idx()
++        warp, lane = tid // 32, tid % 32
++        group, sub = tid // LANES_PER_ROW, tid % LANES_PER_ROW
++        col = sub * KEYS_PER_LANE
++        smem = cutlass.utils.SmemAllocator()
++        tiles = alloc(smem, Uint8, (2, PAGE_BYTES_I8), align=128)
++        bars = alloc(smem, Uint64, (2,), align=8)
++        scaled = alloc(smem, Float32, (Q + 1, K))
++        scaled_b = alloc(smem, Float32, (Q + 1, K)) if cutlass.const_expr(ALIGN) else scaled
++        norms = alloc(smem, Float32, (4, Q))
++        corrections = alloc(smem, Float32, (Q, K))
++        kv = cute.make_rmem_tensor((Q,), Float32)
++        logs = cute.make_rmem_tensor((Q,), Float32)
++        coef = cute.make_rmem_tensor((Q + 1, KEYS_PER_LANE), Float32)
++        coef_b = (
++            cute.make_rmem_tensor((Q + 1, KEYS_PER_LANE), Float32)
++            if cutlass.const_expr(ALIGN)
++            else coef
++        )
++        kn = cute.make_rmem_tensor((Q,), Float32)
++        u = cute.make_rmem_tensor((Q,), Float32)
++
++        if tid == 0:
++            init_barriers(bars.iterator, 2, async_proxy=True)
++        cute.arch.barrier()
++        cute.arch.griddepcontrol_wait()
++        n = commit_lens[request]
++        source = Int64(sources[request])
++        destination = Int64(destinations[request])
++        live = (n > 0) & (source > Int64(null_slot)) & (destination > Int64(null_slot))
++        m = Int32(0)
++        boundary = Int64(null_slot)
++        if cutlass.const_expr(ALIGN):
++            m = boundary_lens[request]
++            boundary = Int64(boundaries[request])
++        boundary_live = (m > 0) & (boundary > Int64(null_slot))
++        if live:
++            V: cutlass.Constexpr = K
++            first_head = chunk_id * HEADS_PER_CTA
++            state_base = Int64(state_addrs[layer])
++            stride = Int64(state_strides[layer])  # 1 byte per uint8 element
++            src_base = state_base + source * stride
++            dst_base = state_base + destination * stride
++            boundary_base = state_base + boundary * stride
++            corr_ptr = cute.make_ptr(
++                Float32, corr_addrs[layer], cute.AddressSpace.gmem, assumed_align=16
++            )
++            kg_ptr = cute.make_ptr(
++                cutlass.BFloat16,
++                kg_addrs[layer],
++                cute.AddressSpace.gmem,
++                assumed_align=16,
++            )
++            corr_slot = corr_ptr + Int64(request) * Int64(corr_strides[layer])
++            kg_slot = kg_ptr + Int64(request) * Int64(kg_strides[layer])
++
++            if tid == 0:
++                cute.arch.mbarrier_arrive_and_expect_tx(bars.iterator, PAGE_BYTES_I8)
++                page0 = cute.make_ptr(
++                    Uint8,
++                    src_base + Int64(first_head) * PAGE_BYTES_I8,
++                    cute.AddressSpace.gmem,
++                    assumed_align=16,
++                )
++                copy_g2s(
++                    tiles.iterator,
++                    page0,
++                    size=PAGE_BYTES_I8,
++                    barrier=bars.iterator,
++                    evict_first=_COMMIT_EVICT,
++                )
++
++            for h in cutlass.range(HEADS_PER_CTA):
++                head = first_head + h
++                buf = h % 2
++                tile = tiles.iterator + buf * PAGE_BYTES_I8
++                if tid == 0:
++                    if h + 1 < HEADS_PER_CTA:
++                        bulk_read_done()
++                        nxt = (h + 1) % 2
++                        cute.arch.mbarrier_arrive_and_expect_tx(
++                            bars.iterator + nxt, PAGE_BYTES_I8
++                        )
++                        page = cute.make_ptr(
++                            Uint8,
++                            src_base + Int64(head + 1) * PAGE_BYTES_I8,
++                            cute.AddressSpace.gmem,
++                            assumed_align=16,
++                        )
++                        copy_g2s(
++                            tiles.iterator + nxt * PAGE_BYTES_I8,
++                            page,
++                            size=PAGE_BYTES_I8,
++                            barrier=bars.iterator + nxt,
++                            evict_first=_COMMIT_EVICT,
++                        )
++
++                cum = Float32(0)
++                if tid < K:
++                    corr = cute.make_tensor(
++                        corr_slot + head * Q * V, cute.make_layout((Q, V), stride=(V, 1))
++                    )
++                    kg = cute.make_tensor(
++                        kg_slot + head * Q * 2 * K,
++                        cute.make_layout((Q, 2 * K), stride=(2 * K, 1)),
++                    )
++                    for t in cutlass.range_constexpr(Q):
++                        value = Float32(0)
++                        if t < n:
++                            if cutlass.const_expr(_COMMIT_TURBO):
++                                value = load_f32_cs(
++                                    (corr.iterator + cute.crd2idx((t, tid), corr.layout)).toint()
++                                )
++                            else:
++                                value = corr[t, tid]
++                        corrections[t, tid] = value
++
++                    bias = dt_bias[layer, head, tid].to(Float32)
++                    a = cute.math.exp(a_log[layer, head].to(Float32))
++                    for t in cutlass.range_constexpr(Q):
++                        kv[t] = Float32(0)
++                        if t < n:
++                            if cutlass.const_expr(_COMMIT_TURBO):
++                                kv[t] = load_bf16_cs(
++                                    (kg.iterator + cute.crd2idx((t, tid), kg.layout)).toint()
++                                )
++                                g_val = load_bf16_cs(
++                                    (kg.iterator + cute.crd2idx((t, K + tid), kg.layout)).toint()
++                                )
++                                cum = cum + lower_bound * sigmoid(a * (g_val + bias), True)
++                            else:
++                                kv[t] = kg[t, tid].to(Float32)
++                                cum = cum + lower_bound * sigmoid(
++                                    a * (kg[t, K + tid].to(Float32) + bias), True
++                                )
++                        logs[t] = cum
++                    for t in cutlass.range_constexpr(Q):
++                        s = warp_sum(kv[t] * kv[t])
++                        if lane == 0:
++                            norms[warp, t] = s
++                cute.arch.barrier()
++                if tid < K:
++                    for t in cutlass.range_constexpr(Q):
++                        total = norms[0, t] + norms[1, t] + norms[2, t] + norms[3, t]
++                        kn[t] = kv[t] * cute.math.rsqrt(total + Float32(1e-6))
++                        scaled[t, tid] = kn[t] * cute.math.exp(cum - logs[t])
++                    scaled[Q, tid] = cute.math.exp(cum)
++                    if cutlass.const_expr(ALIGN):
++                        if boundary_live:
++                            cum_b = Float32(0)
++                            for t in cutlass.range_constexpr(Q):
++                                if t < m:
++                                    cum_b = logs[t]
++                            for t in cutlass.range_constexpr(Q):
++                                value = Float32(0)
++                                if t < m:
++                                    value = kn[t] * cute.math.exp(cum_b - logs[t])
++                                scaled_b[t, tid] = value
++                            scaled_b[Q, tid] = cute.math.exp(cum_b)
++                cute.arch.barrier()
++                for t in cutlass.range_constexpr(Q + 1):
++                    for j in cutlass.range_constexpr(KEYS_PER_LANE):
++                        coef[t, j] = scaled[t, col + j]
++                if cutlass.const_expr(ALIGN):
++                    if boundary_live:
++                        for t in cutlass.range_constexpr(Q + 1):
++                            for j in cutlass.range_constexpr(KEYS_PER_LANE):
++                                coef_b[t, j] = scaled_b[t, col + j]
++
++                wait(bars.iterator + buf, (h // 2) % 2, scope="cta")
++                if cutlass.const_expr(ALIGN):
++                    if boundary_live:
++                        for it in cutlass.range_constexpr(C_PASSES):
++                            r = it * C_ROWS_PER_PASS + group
++                            for t in cutlass.range_constexpr(Q):
++                                u[t] = corrections[t, r]
++                            row_scale = load_f32_smem(tile + I8_MAT_BYTES + r * 4)
++                            w_in = load_words(tile + r * K + col, count=2, shared=True, mutable=True)
++                            q0, q1, q2, q3 = i8x4_to_f32x4(w_in[0])
++                            q4, q5, q6, q7 = i8x4_to_f32x4(w_in[1])
++                            qs = (q0, q1, q2, q3, q4, q5, q6, q7)
++                            vals = []
++                            vals_b = []
++                            amax = Float32(0)
++                            amax_b = Float32(0)
++                            for j in cutlass.range_constexpr(8):
++                                initial = qs[j] * row_scale
++                                val = initial * coef[Q, j]
++                                val_b = initial * coef_b[Q, j]
++                                for t in cutlass.range_constexpr(Q):
++                                    val = val + u[t] * coef[t, j]
++                                    val_b = val_b + u[t] * coef_b[t, j]
++                                vals.append(val)
++                                vals_b.append(val_b)
++                                amax = fmax_abs(amax, val)
++                                amax_b = fmax_abs(amax_b, val_b)
++                            amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 8))
++                            amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 4))
++                            amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 2))
++                            amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 1))
++                            sc = fmax2(amax * Float32(1.0 / 127.0), Float32(1e-12))
++                            inv_sc = rcp_approx(sc)
++                            out0 = pack_i8x4(vals[0], vals[1], vals[2], vals[3], inv_sc)
++                            out1 = pack_i8x4(vals[4], vals[5], vals[6], vals[7], inv_sc)
++                            store_words(tile + r * K + col, (out0, out1), shared=True)
++                            if sub == 0:
++                                store_f32_smem(tile + I8_MAT_BYTES + r * 4, sc)
++                            amax_b = fmax2(amax_b, cute.arch.shuffle_sync_bfly(amax_b, 8))
++                            amax_b = fmax2(amax_b, cute.arch.shuffle_sync_bfly(amax_b, 4))
++                            amax_b = fmax2(amax_b, cute.arch.shuffle_sync_bfly(amax_b, 2))
++                            amax_b = fmax2(amax_b, cute.arch.shuffle_sync_bfly(amax_b, 1))
++                            sc_b = fmax2(amax_b * Float32(1.0 / 127.0), Float32(1e-12))
++                            inv_sc_b = rcp_approx(sc_b)
++                            out0_b = pack_i8x4(vals_b[0], vals_b[1], vals_b[2], vals_b[3], inv_sc_b)
++                            out1_b = pack_i8x4(vals_b[4], vals_b[5], vals_b[6], vals_b[7], inv_sc_b)
++                            b_head = boundary_base + Int64(head) * Int64(PAGE_BYTES_I8)
++                            store_words(b_head + Int64(r * K + col), (out0_b, out1_b))
++                            if sub == 0:
++                                store_f32_gmem(b_head + Int64(I8_MAT_BYTES + r * 4), sc_b)
++                    else:
++                        if cutlass.const_expr(Q > 4):
++                            if n <= 4:
++                                for it in cutlass.range_constexpr(C_PASSES):
++                                    r = it * C_ROWS_PER_PASS + group
++                                    for t in cutlass.range_constexpr(4):
++                                        u[t] = corrections[t, r]
++                                    row_scale = load_f32_smem(tile + I8_MAT_BYTES + r * 4)
++                                    w_in = load_words(tile + r * K + col, count=2, shared=True, mutable=True)
++                                    q0, q1, q2, q3 = i8x4_to_f32x4(w_in[0])
++                                    q4, q5, q6, q7 = i8x4_to_f32x4(w_in[1])
++                                    qs = (q0, q1, q2, q3, q4, q5, q6, q7)
++                                    vals = []
++                                    amax = Float32(0)
++                                    for j in cutlass.range_constexpr(8):
++                                        val = (qs[j] * row_scale) * coef[Q, j]
++                                        for t in cutlass.range_constexpr(4):
++                                            val = val + u[t] * coef[t, j]
++                                        vals.append(val)
++                                        amax = fmax_abs(amax, val)
++                                    amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 8))
++                                    amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 4))
++                                    amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 2))
++                                    amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 1))
++                                    sc = fmax2(amax * Float32(1.0 / 127.0), Float32(1e-12))
++                                    inv_sc = rcp_approx(sc)
++                                    out0 = pack_i8x4(vals[0], vals[1], vals[2], vals[3], inv_sc)
++                                    out1 = pack_i8x4(vals[4], vals[5], vals[6], vals[7], inv_sc)
++                                    store_words(tile + r * K + col, (out0, out1), shared=True)
++                                    if sub == 0:
++                                        store_f32_smem(tile + I8_MAT_BYTES + r * 4, sc)
++                            else:
++                                for it in cutlass.range_constexpr(C_PASSES):
++                                    r = it * C_ROWS_PER_PASS + group
++                                    for t in cutlass.range_constexpr(Q):
++                                        u[t] = corrections[t, r]
++                                    row_scale = load_f32_smem(tile + I8_MAT_BYTES + r * 4)
++                                    w_in = load_words(tile + r * K + col, count=2, shared=True, mutable=True)
++                                    q0, q1, q2, q3 = i8x4_to_f32x4(w_in[0])
++                                    q4, q5, q6, q7 = i8x4_to_f32x4(w_in[1])
++                                    qs = (q0, q1, q2, q3, q4, q5, q6, q7)
++                                    vals = []
++                                    amax = Float32(0)
++                                    for j in cutlass.range_constexpr(8):
++                                        val = (qs[j] * row_scale) * coef[Q, j]
++                                        for t in cutlass.range_constexpr(Q):
++                                            val = val + u[t] * coef[t, j]
++                                        vals.append(val)
++                                        amax = fmax_abs(amax, val)
++                                    amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 8))
++                                    amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 4))
++                                    amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 2))
++                                    amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 1))
++                                    sc = fmax2(amax * Float32(1.0 / 127.0), Float32(1e-12))
++                                    inv_sc = rcp_approx(sc)
++                                    out0 = pack_i8x4(vals[0], vals[1], vals[2], vals[3], inv_sc)
++                                    out1 = pack_i8x4(vals[4], vals[5], vals[6], vals[7], inv_sc)
++                                    store_words(tile + r * K + col, (out0, out1), shared=True)
++                                    if sub == 0:
++                                        store_f32_smem(tile + I8_MAT_BYTES + r * 4, sc)
++                        else:
++                            for it in cutlass.range_constexpr(C_PASSES):
++                                r = it * C_ROWS_PER_PASS + group
++                                for t in cutlass.range_constexpr(Q):
++                                    u[t] = corrections[t, r]
++                                row_scale = load_f32_smem(tile + I8_MAT_BYTES + r * 4)
++                                w_in = load_words(tile + r * K + col, count=2, shared=True, mutable=True)
++                                q0, q1, q2, q3 = i8x4_to_f32x4(w_in[0])
++                                q4, q5, q6, q7 = i8x4_to_f32x4(w_in[1])
++                                qs = (q0, q1, q2, q3, q4, q5, q6, q7)
++                                vals = []
++                                amax = Float32(0)
++                                for j in cutlass.range_constexpr(8):
++                                    val = (qs[j] * row_scale) * coef[Q, j]
++                                    for t in cutlass.range_constexpr(Q):
++                                        val = val + u[t] * coef[t, j]
++                                    vals.append(val)
++                                    amax = fmax_abs(amax, val)
++                                amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 8))
++                                amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 4))
++                                amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 2))
++                                amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 1))
++                                sc = fmax2(amax * Float32(1.0 / 127.0), Float32(1e-12))
++                                inv_sc = rcp_approx(sc)
++                                out0 = pack_i8x4(vals[0], vals[1], vals[2], vals[3], inv_sc)
++                                out1 = pack_i8x4(vals[4], vals[5], vals[6], vals[7], inv_sc)
++                                store_words(tile + r * K + col, (out0, out1), shared=True)
++                                if sub == 0:
++                                    store_f32_smem(tile + I8_MAT_BYTES + r * 4, sc)
++                else:
++                    for it in cutlass.range_constexpr(C_PASSES):
++                        r = it * C_ROWS_PER_PASS + group
++                        for t in cutlass.range_constexpr(Q):
++                            u[t] = corrections[t, r]
++                        row_scale = load_f32_smem(tile + I8_MAT_BYTES + r * 4)
++                        w_in = load_words(tile + r * K + col, count=2, shared=True, mutable=True)
++                        q0, q1, q2, q3 = i8x4_to_f32x4(w_in[0])
++                        q4, q5, q6, q7 = i8x4_to_f32x4(w_in[1])
++                        qs = (q0, q1, q2, q3, q4, q5, q6, q7)
++                        vals = []
++                        amax = Float32(0)
++                        for j in cutlass.range_constexpr(8):
++                            val = (qs[j] * row_scale) * coef[Q, j]
++                            for t in cutlass.range_constexpr(Q):
++                                val = val + u[t] * coef[t, j]
++                            vals.append(val)
++                            amax = fmax_abs(amax, val)
++                        amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 8))
++                        amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 4))
++                        amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 2))
++                        amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 1))
++                        sc = fmax2(amax * Float32(1.0 / 127.0), Float32(1e-12))
++                        inv_sc = rcp_approx(sc)
++                        out0 = pack_i8x4(vals[0], vals[1], vals[2], vals[3], inv_sc)
++                        out1 = pack_i8x4(vals[4], vals[5], vals[6], vals[7], inv_sc)
++                        store_words(tile + r * K + col, (out0, out1), shared=True)
++                        if sub == 0:
++                            store_f32_smem(tile + I8_MAT_BYTES + r * 4, sc)
++                commit_proxy_fence()
++                cute.arch.barrier()
++                if tid == 0:
++                    store_bulk(
++                        dst_base + Int64(head) * PAGE_BYTES_I8, tile, PAGE_BYTES_I8
++                    )
++            if tid == 0:
++                bulk_done()
++        cute.arch.griddepcontrol_launch_dependents()
++
++
++class KdaCommitFusedInt8:
++    """Single-launch 69-layer non-align Per-Row INT8+FP32 KDA commit (256 threads/CTA)."""
++
++    def __init__(self, heads: int, window: int, max_heads_per_cta: int = MAX_HEADS_PER_CTA):
++        assert 1 <= window <= 8
++        self.heads, self.window = heads, window
++        self.heads_per_cta = math.gcd(heads, max_heads_per_cta)
++
++    @cute.jit
++    def __call__(self, *args):
++        grid = (self.heads // self.heads_per_cta, args[10].shape[0], args[0].shape[0])
++        launch(self.kernel, args, grid, 256)
++
++    @cute.kernel
++    def kernel(self, args):
++        state_addrs, corr_addrs, kg_addrs = args[:3]
++        state_strides, corr_strides, kg_strides, a_log, dt_bias = args[3:8]
++        sources_flat, layer_group, commit_lens = args[8:11]
++        src_stride, lower_bound, null_slot = args[11:14]
++        Q: cutlass.Constexpr = self.window
++        HEADS_PER_CTA: cutlass.Constexpr = self.heads_per_cta
++        FUSED_ROWS_PER_PASS: cutlass.Constexpr = 256 // LANES_PER_ROW  # 16
++        FUSED_PASSES: cutlass.Constexpr = K // FUSED_ROWS_PER_PASS  # 8
++        tid, _, _ = cute.arch.thread_idx()
++        chunk_id, request, layer = cute.arch.block_idx()
++        warp, lane = tid // 32, tid % 32
++        group, sub = tid // LANES_PER_ROW, tid % LANES_PER_ROW
++        col = sub * KEYS_PER_LANE
++        smem = cutlass.utils.SmemAllocator()
++        tiles = alloc(smem, Uint8, (2, PAGE_BYTES_I8), align=128)
++        bars = alloc(smem, Uint64, (2,), align=8)
++        scaled = alloc(smem, Float32, (Q + 1, K))
++        norms = alloc(smem, Float32, (4, Q))
++        corrections = alloc(smem, Float32, (Q, K))
++        kv = cute.make_rmem_tensor((Q,), Float32)
++        logs = cute.make_rmem_tensor((Q,), Float32)
++        coef = cute.make_rmem_tensor((Q + 1, KEYS_PER_LANE), Float32)
++        kn = cute.make_rmem_tensor((Q,), Float32)
++        u = cute.make_rmem_tensor((Q,), Float32)
++
++        if tid == 0:
++            init_barriers(bars.iterator, 2, async_proxy=True)
++        cute.arch.barrier()
++        cute.arch.griddepcontrol_wait()
++        n = commit_lens[request]
++        gid = Int32(layer_group[layer])
++        source = Int64(sources_flat[gid * src_stride + request])
++        live = (n > 0) & (source > Int64(null_slot))
++        if live:
++            V: cutlass.Constexpr = K
++            first_head = chunk_id * HEADS_PER_CTA
++            state_base = Int64(state_addrs[layer])
++            stride = Int64(state_strides[layer])  # 1 byte per uint8
++            src_base = state_base + source * stride
++            dst_base = src_base
++            corr_ptr = cute.make_ptr(
++                Float32, corr_addrs[layer], cute.AddressSpace.gmem, assumed_align=16
++            )
++            kg_ptr = cute.make_ptr(
++                cutlass.BFloat16,
++                kg_addrs[layer],
++                cute.AddressSpace.gmem,
++                assumed_align=16,
++            )
++            corr_slot = corr_ptr + Int64(request) * Int64(corr_strides[layer])
++            kg_slot = kg_ptr + Int64(request) * Int64(kg_strides[layer])
++
++            if tid == 0:
++                cute.arch.mbarrier_arrive_and_expect_tx(bars.iterator, PAGE_BYTES_I8)
++                page0 = cute.make_ptr(
++                    Uint8,
++                    src_base + Int64(first_head) * PAGE_BYTES_I8,
++                    cute.AddressSpace.gmem,
++                    assumed_align=16,
++                )
++                copy_g2s(tiles.iterator, page0, size=PAGE_BYTES_I8, barrier=bars.iterator)
++
++            for h in cutlass.range(HEADS_PER_CTA):
++                head = first_head + h
++                buf = h % 2
++                tile = tiles.iterator + buf * PAGE_BYTES_I8
++                if tid == 0:
++                    if h + 1 < HEADS_PER_CTA:
++                        bulk_read_done()
++                        nxt = (h + 1) % 2
++                        cute.arch.mbarrier_arrive_and_expect_tx(
++                            bars.iterator + nxt, PAGE_BYTES_I8
++                        )
++                        page = cute.make_ptr(
++                            Uint8,
++                            src_base + Int64(head + 1) * PAGE_BYTES_I8,
++                            cute.AddressSpace.gmem,
++                            assumed_align=16,
++                        )
++                        copy_g2s(
++                            tiles.iterator + nxt * PAGE_BYTES_I8,
++                            page,
++                            size=PAGE_BYTES_I8,
++                            barrier=bars.iterator + nxt,
++                        )
++
++                cum = Float32(0)
++                if tid < K:
++                    corr = cute.make_tensor(
++                        corr_slot + head * Q * V, cute.make_layout((Q, V), stride=(V, 1))
++                    )
++                    kg = cute.make_tensor(
++                        kg_slot + head * Q * 2 * K,
++                        cute.make_layout((Q, 2 * K), stride=(2 * K, 1)),
++                    )
++                    for t in cutlass.range_constexpr(Q):
++                        value = Float32(0)
++                        if t < n:
++                            value = corr[t, tid]
++                        corrections[t, tid] = value
++                    bias = dt_bias[layer, head, tid].to(Float32)
++                    a = cute.math.exp(a_log[layer, head].to(Float32))
++                    for t in cutlass.range_constexpr(Q):
++                        kv[t] = Float32(0)
++                        if t < n:
++                            kv[t] = kg[t, tid].to(Float32)
++                            cum = cum + lower_bound * sigmoid(
++                                a * (kg[t, K + tid].to(Float32) + bias), True
++                            )
++                        logs[t] = cum
++                    for t in cutlass.range_constexpr(Q):
++                        s = warp_sum(kv[t] * kv[t])
++                        if lane == 0:
++                            norms[warp, t] = s
++                cute.arch.barrier()
++                if tid < K:
++                    for t in cutlass.range_constexpr(Q):
++                        total = norms[0, t] + norms[1, t] + norms[2, t] + norms[3, t]
++                        kn[t] = kv[t] * cute.math.rsqrt(total + Float32(1e-6))
++                        scaled[t, tid] = kn[t] * cute.math.exp(cum - logs[t])
++                    scaled[Q, tid] = cute.math.exp(cum)
++                cute.arch.barrier()
++                for t in cutlass.range_constexpr(Q + 1):
++                    for j in cutlass.range_constexpr(KEYS_PER_LANE):
++                        coef[t, j] = scaled[t, col + j]
++
++                wait(bars.iterator + buf, (h // 2) % 2, scope="cta")
++                for it in cutlass.range_constexpr(FUSED_PASSES):
++                    r = it * FUSED_ROWS_PER_PASS + group
++                    for t in cutlass.range_constexpr(Q):
++                        u[t] = corrections[t, r]
++                    row_scale = load_f32_smem(tile + I8_MAT_BYTES + r * 4)
++                    w_in = load_words(tile + r * K + col, count=2, shared=True, mutable=True)
++                    q0, q1, q2, q3 = i8x4_to_f32x4(w_in[0])
++                    q4, q5, q6, q7 = i8x4_to_f32x4(w_in[1])
++                    qs = (q0, q1, q2, q3, q4, q5, q6, q7)
++                    vals = []
++                    amax = Float32(0)
++                    for j in cutlass.range_constexpr(8):
++                        val = (qs[j] * row_scale) * coef[Q, j]
++                        for t in cutlass.range_constexpr(Q):
++                            val = val + u[t] * coef[t, j]
++                        vals.append(val)
++                        amax = fmax_abs(amax, val)
++                    amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 8))
++                    amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 4))
++                    amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 2))
++                    amax = fmax2(amax, cute.arch.shuffle_sync_bfly(amax, 1))
++                    sc = fmax2(amax * Float32(1.0 / 127.0), Float32(1e-12))
++                    inv_sc = rcp_approx(sc)
++                    out0 = pack_i8x4(vals[0], vals[1], vals[2], vals[3], inv_sc)
++                    out1 = pack_i8x4(vals[4], vals[5], vals[6], vals[7], inv_sc)
++                    store_words(tile + r * K + col, (out0, out1), shared=True)
++                    if sub == 0:
++                        store_f32_smem(tile + I8_MAT_BYTES + r * 4, sc)
++                commit_proxy_fence()
++                cute.arch.barrier()
++                if tid == 0:
++                    store_bulk(
++                        dst_base + Int64(head) * PAGE_BYTES_I8, tile, PAGE_BYTES_I8
++                    )
++            if tid == 0:
++                bulk_done()
++        cute.arch.griddepcontrol_launch_dependents()
+--- /dev/null
++++ b/kimi_exp81_kda_int8_helpers.py
+@@ -0,0 +1,810 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Planar Per-Row INT8+FP32 KDA state gather/scatter, Triton fallback & CuTe-DSL selftest."""
++from __future__ import annotations
++
++import torch
++import torch.nn.functional as F
++from vllm.models.kimi_k3.nvidia.ops.recoverssm import _kda_gate, _kda_recurrent_step
++from vllm.triton_utils import tl, triton
++from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
++
++_SELFTEST_DONE = False
++
++
++@triton.jit
++def _kda_int8_dequant_gather_kernel(
++    state_i8_ptr,
++    state_f32_ptr,
++    indices_ptr,
++    has_init_ptr,
++    out_ptr,
++    stride_s_block_i8,
++    stride_s_head_i8,
++    stride_s_v_i8,
++    stride_s_block_f32,
++    stride_s_head_f32,
++    stride_out_n,
++    stride_out_h,
++    stride_out_v,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BK: tl.constexpr,
++    BV: tl.constexpr,
++):
++    pid_v = tl.program_id(0)
++    pid_n = tl.program_id(1)
++    pid_h = tl.program_id(2)
++
++    offs_k = tl.arange(0, BK)
++    offs_v = pid_v * BV + tl.arange(0, BV)
++    mask_k = offs_k < K
++    mask_v = offs_v < V
++    mask_2d = mask_v[:, None] & mask_k[None, :]
++
++    idx = tl.load(indices_ptr + pid_n).to(tl.int64)
++    has_i = tl.load(has_init_ptr + pid_n).to(tl.int1)
++    valid = has_i & (idx > 0)
++
++    out_ptrs = (
++        out_ptr
++        + pid_n.to(tl.int64) * stride_out_n
++        + pid_h.to(tl.int64) * stride_out_h
++        + offs_v[:, None].to(tl.int64) * stride_out_v
++        + offs_k[None, :].to(tl.int64)
++    )
++    if not valid:
++        tl.store(out_ptrs, tl.zeros([BV, BK], dtype=tl.bfloat16), mask=mask_2d)
++        return
++
++    i8_ptrs = (
++        state_i8_ptr
++        + idx * stride_s_block_i8
++        + pid_h.to(tl.int64) * stride_s_head_i8
++        + offs_v[:, None].to(tl.int64) * stride_s_v_i8
++        + offs_k[None, :].to(tl.int64)
++    )
++    f32_ptrs = (
++        state_f32_ptr
++        + idx * stride_s_block_f32
++        + pid_h.to(tl.int64) * stride_s_head_f32
++        + (V * K // 4)
++        + offs_v.to(tl.int64)
++    )
++    q = tl.load(i8_ptrs, mask=mask_2d, other=0).to(tl.float32)
++    sc = tl.load(f32_ptrs, mask=mask_v, other=0.0)
++    val = (q * sc[:, None]).to(tl.bfloat16)
++    tl.store(out_ptrs, val, mask=mask_2d)
++
++
++@triton.jit
++def _kda_int8_quant_scatter_kernel(
++    src_ptr,
++    state_i8_ptr,
++    state_f32_ptr,
++    indices_ptr,
++    stride_src_n,
++    stride_src_h,
++    stride_src_v,
++    stride_src_k,
++    stride_s_block_i8,
++    stride_s_head_i8,
++    stride_s_v_i8,
++    stride_s_block_f32,
++    stride_s_head_f32,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BK: tl.constexpr,
++    BV: tl.constexpr,
++):
++    pid_v = tl.program_id(0)
++    pid_n = tl.program_id(1)
++    pid_h = tl.program_id(2)
++
++    idx = tl.load(indices_ptr + pid_n).to(tl.int64)
++    if idx <= 0:
++        return
++
++    offs_k = tl.arange(0, BK)
++    offs_v = pid_v * BV + tl.arange(0, BV)
++    mask_k = offs_k < K
++    mask_v = offs_v < V
++    mask_2d = mask_v[:, None] & mask_k[None, :]
++
++    src_ptrs = (
++        src_ptr
++        + pid_n.to(tl.int64) * stride_src_n
++        + pid_h.to(tl.int64) * stride_src_h
++        + offs_v[:, None].to(tl.int64) * stride_src_v
++        + offs_k[None, :].to(tl.int64) * stride_src_k
++    )
++    val = tl.load(src_ptrs, mask=mask_2d, other=0.0).to(tl.float32)
++    amax = tl.max(tl.abs(val), axis=1)
++    sc = tl.maximum(amax * (1.0 / 127.0), 1e-12)
++    qf = val / sc[:, None]
++    qr = tl.where(qf >= 0.0, tl.floor(qf + 0.5), tl.ceil(qf - 0.5))
++    q_i8 = tl.minimum(tl.maximum(qr, -127.0), 127.0).to(tl.int8)
++
++    i8_ptrs = (
++        state_i8_ptr
++        + idx * stride_s_block_i8
++        + pid_h.to(tl.int64) * stride_s_head_i8
++        + offs_v[:, None].to(tl.int64) * stride_s_v_i8
++        + offs_k[None, :].to(tl.int64)
++    )
++    f32_ptrs = (
++        state_f32_ptr
++        + idx * stride_s_block_f32
++        + pid_h.to(tl.int64) * stride_s_head_f32
++        + (V * K // 4)
++        + offs_v.to(tl.int64)
++    )
++    tl.store(i8_ptrs, q_i8, mask=mask_2d)
++    tl.store(f32_ptrs, sc, mask=mask_v)
++
++
++@triton.jit
++def _kda_recoverssm_verify_int8_kernel(
++    q_ptr,
++    k_ptr,
++    v_ptr,
++    raw_g_ptr,
++    raw_beta_ptr,
++    A_log_ptr,
++    dt_bias_ptr,
++    state_i8_ptr,
++    state_f32_ptr,
++    correction_cache_ptr,
++    kg_cache_ptr,
++    out_ptr,
++    query_start_loc_ptr,
++    state_indices_ptr,
++    lower_bound,
++    null_block_id,
++    stride_q_token,
++    stride_k_token,
++    stride_v_token,
++    stride_g_token,
++    stride_beta_token,
++    stride_state_block_i8,
++    stride_state_head_i8,
++    stride_state_v_i8,
++    stride_state_block_f32,
++    stride_state_head_f32,
++    stride_correction_row,
++    stride_correction_head,
++    stride_correction_pos,
++    stride_correction_dim,
++    stride_kg_row,
++    stride_kg_head,
++    stride_kg_pos,
++    stride_kg_dim,
++    stride_out_token,
++    stride_query_start_loc,
++    stride_state_indices,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BK: tl.constexpr,
++    BV: tl.constexpr,
++    SPEC_QUERY_LEN: tl.constexpr,
++    USE_LOWER_BOUND: tl.constexpr,
++):
++    pid_v = tl.program_id(0)
++    pid_b = tl.program_id(1)
++    pid_h = tl.program_id(2)
++
++    bos = tl.load(query_start_loc_ptr + pid_b * stride_query_start_loc).to(tl.int64)
++    eos = tl.load(query_start_loc_ptr + (pid_b + 1) * stride_query_start_loc).to(tl.int64)
++    query_len = eos - bos
++    state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
++
++    offs_k = tl.arange(0, BK)
++    offs_v = pid_v * BV + tl.arange(0, BV)
++    mask_k = offs_k < K
++    mask_v = offs_v < V
++    mask_state = mask_v[:, None] & mask_k[None, :]
++
++    if state_idx <= null_block_id:
++        for token_offset in tl.static_range(SPEC_QUERY_LEN):
++            token_valid = token_offset < query_len
++            tl.store(
++                out_ptr + (bos + token_offset) * stride_out_token + pid_h * V + offs_v,
++                tl.zeros([BV], dtype=tl.float32),
++                mask=token_valid & mask_v,
++            )
++        return
++
++    i8_ptrs = (
++        state_i8_ptr
++        + state_idx * stride_state_block_i8
++        + pid_h.to(tl.int64) * stride_state_head_i8
++        + offs_v[:, None].to(tl.int64) * stride_state_v_i8
++        + offs_k[None, :].to(tl.int64)
++    )
++    f32_ptrs = (
++        state_f32_ptr
++        + state_idx * stride_state_block_f32
++        + pid_h.to(tl.int64) * stride_state_head_f32
++        + (V * K // 4)
++        + offs_v.to(tl.int64)
++    )
++    q_i8 = tl.load(i8_ptrs, mask=mask_state, other=0).to(tl.float32)
++    sc = tl.load(f32_ptrs, mask=mask_v, other=0.0)
++    state = q_i8 * sc[:, None]
++
++    A = tl.exp(tl.load(A_log_ptr + pid_h).to(tl.float32))
++    dt_bias = tl.load(dt_bias_ptr + pid_h * K + offs_k, mask=mask_k, other=0.0).to(tl.float32)
++
++    for token_offset in tl.static_range(SPEC_QUERY_LEN):
++        token_valid = token_offset < query_len
++        token = bos + token_offset
++        q = tl.load(q_ptr + token * stride_q_token + pid_h * K + offs_k, mask=token_valid & mask_k, other=0.0).to(tl.float32)
++        k = tl.load(k_ptr + token * stride_k_token + pid_h * K + offs_k, mask=token_valid & mask_k, other=0.0).to(tl.float32)
++        v = tl.load(v_ptr + token * stride_v_token + pid_h * V + offs_v, mask=token_valid & mask_v, other=0.0).to(tl.float32)
++        raw_g = tl.load(raw_g_ptr + token * stride_g_token + pid_h * K + offs_k, mask=token_valid & mask_k, other=0.0).to(tl.float32)
++        raw_beta = tl.load(raw_beta_ptr + token * stride_beta_token + pid_h, mask=token_valid, other=0.0).to(tl.float32)
++
++        q *= tl.rsqrt(tl.sum(q * q) + 1e-6) * (K ** -0.5)
++        updated_state, correction = _kda_recurrent_step(
++            state, k, v, raw_g, raw_beta, dt_bias, A, lower_bound, USE_LOWER_BOUND
++        )
++        state = tl.where(token_valid, updated_state, state)
++
++        out = tl.sum(state * q[None, :], axis=1)
++        tl.store(out_ptr + token * stride_out_token + pid_h * V + offs_v, out, mask=token_valid & mask_v)
++
++        correction_ptr = (
++            correction_cache_ptr
++            + pid_b * stride_correction_row
++            + pid_h * stride_correction_head
++            + token_offset * stride_correction_pos
++        )
++        tl.store(correction_ptr + offs_v * stride_correction_dim, correction, mask=token_valid & mask_v)
++        if pid_v == 0:
++            kg_ptr = (
++                kg_cache_ptr
++                + pid_b * stride_kg_row
++                + pid_h * stride_kg_head
++                + token_offset * stride_kg_pos
++            )
++            tl.store(kg_ptr + offs_k * stride_kg_dim, k, mask=token_valid & mask_k)
++            tl.store(kg_ptr + (K + offs_k) * stride_kg_dim, raw_g, mask=token_valid & mask_k)
++
++
++@triton.jit
++def _commit_kda_state_int8_kernel(
++    state_base_addrs_ptr,
++    state_block_strides_ptr,
++    correction_cache_ref_ptr,
++    correction_cache_base_addrs_ptr,
++    correction_cache_block_strides_ptr,
++    kg_cache_ref_ptr,
++    kg_cache_base_addrs_ptr,
++    kg_cache_block_strides_ptr,
++    A_log_ptr,
++    dt_bias_ptr,
++    state_indices_ptr,
++    commit_lens_ptr,
++    final_state_indices_ptr,
++    boundary_state_indices_ptr,
++    boundary_recovery_lens_ptr,
++    lower_bound,
++    null_block_id,
++    stride_state_head_bytes,
++    stride_state_v_bytes,
++    stride_correction_cache_head,
++    stride_correction_cache_pos,
++    stride_correction_cache_dim,
++    stride_kg_cache_head,
++    stride_kg_cache_pos,
++    stride_kg_cache_dim,
++    stride_A_layer,
++    stride_A_head,
++    stride_dt_bias_layer,
++    stride_dt_bias_head,
++    stride_dt_bias_dim,
++    stride_state_indices,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BK: tl.constexpr,
++    BV: tl.constexpr,
++    NUM_HEADS: tl.constexpr,
++    USE_LOWER_BOUND: tl.constexpr,
++    ALIGN_MODE: tl.constexpr,
++):
++    pid_v = tl.program_id(0)
++    pid_b = tl.program_id(1)
++    pid_lh = tl.program_id(2)
++    pid_l = pid_lh // NUM_HEADS
++    pid_h = pid_lh % NUM_HEADS
++
++    source_state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(tl.int64)
++    if source_state_idx <= null_block_id:
++        return
++    commit_len = tl.load(commit_lens_ptr + pid_b)
++    if commit_len == 0:
++        return
++    final_state_idx = tl.load(final_state_indices_ptr + pid_b).to(tl.int64)
++    boundary_state_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
++    boundary_recovery_len = tl.load(boundary_recovery_lens_ptr + pid_b)
++    if final_state_idx <= null_block_id:
++        return
++
++    state_base_addr = tl.load(state_base_addrs_ptr + pid_l)
++    state_block_stride = tl.load(state_block_strides_ptr + pid_l)
++    i8_base = state_base_addr.to(tl.pointer_type(tl.int8))
++    f32_base = state_base_addr.to(tl.pointer_type(tl.float32))
++
++    correction_cache_base_addr = tl.load(correction_cache_base_addrs_ptr + pid_l)
++    correction_cache_block_stride = tl.load(correction_cache_block_strides_ptr + pid_l)
++    correction_cache_ptr = correction_cache_base_addr.to(
++        tl.pointer_type(correction_cache_ref_ptr.dtype.element_ty)
++    ) + pid_b * correction_cache_block_stride + pid_h * stride_correction_cache_head
++
++    kg_cache_base_addr = tl.load(kg_cache_base_addrs_ptr + pid_l)
++    kg_cache_block_stride = tl.load(kg_cache_block_strides_ptr + pid_l)
++    kg_cache_ptr = kg_cache_base_addr.to(
++        tl.pointer_type(kg_cache_ref_ptr.dtype.element_ty)
++    ) + pid_b * kg_cache_block_stride + pid_h * stride_kg_cache_head
++
++    offs_k = tl.arange(0, BK)
++    offs_v = pid_v * BV + tl.arange(0, BV)
++    mask_k = offs_k < K
++    mask_v = offs_v < V
++    mask_state = mask_v[:, None] & mask_k[None, :]
++
++    src_head_bytes = source_state_idx * state_block_stride + pid_h.to(tl.int64) * stride_state_head_bytes
++    q_init = tl.load(
++        i8_base + src_head_bytes + offs_v[:, None].to(tl.int64) * stride_state_v_bytes + offs_k[None, :],
++        mask=mask_state,
++        other=0,
++    ).to(tl.float32)
++    sc_init = tl.load(f32_base + (src_head_bytes // 4) + (V * K // 4) + offs_v.to(tl.int64), mask=mask_v, other=0.0)
++    state = q_init * sc_init[:, None]
++
++    A = tl.exp(tl.load(A_log_ptr + pid_l * stride_A_layer + pid_h * stride_A_head).to(tl.float32))
++    dt_bias = tl.load(
++        dt_bias_ptr + pid_l * stride_dt_bias_layer + pid_h * stride_dt_bias_head + offs_k * stride_dt_bias_dim,
++        mask=mask_k,
++        other=0.0,
++    ).to(tl.float32)
++
++    for token_offset in range(commit_len):
++        correction_ptr = correction_cache_ptr + token_offset * stride_correction_cache_pos
++        kg_ptr = kg_cache_ptr + token_offset * stride_kg_cache_pos
++        correction = tl.load(correction_ptr + offs_v * stride_correction_cache_dim, mask=mask_v, other=0.0).to(tl.float32)
++        k = tl.load(kg_ptr + offs_k * stride_kg_cache_dim, mask=mask_k, other=0.0).to(tl.float32)
++        raw_g = tl.load(kg_ptr + (K + offs_k) * stride_kg_cache_dim, mask=mask_k, other=0.0).to(tl.float32)
++
++        normalized_k = k * tl.rsqrt(tl.sum(k * k) + 1e-6)
++        gate = _kda_gate(raw_g, dt_bias, A, lower_bound, USE_LOWER_BOUND)
++        decay = tl.exp(gate)
++        state = state * decay[None, :] + correction[:, None] * normalized_k[None, :]
++        if ALIGN_MODE:
++            if (boundary_state_idx > null_block_id) & ((token_offset + 1) == boundary_recovery_len):
++                b_amax = tl.max(tl.abs(state), axis=1)
++                b_sc = tl.maximum(b_amax * (1.0 / 127.0), 1e-12)
++                b_qf = state / b_sc[:, None]
++                b_qr = tl.where(b_qf >= 0.0, tl.floor(b_qf + 0.5), tl.ceil(b_qf - 0.5))
++                b_q = tl.minimum(tl.maximum(b_qr, -127.0), 127.0).to(tl.int8)
++                b_head_bytes = boundary_state_idx * state_block_stride + pid_h.to(tl.int64) * stride_state_head_bytes
++                tl.store(
++                    i8_base + b_head_bytes + offs_v[:, None].to(tl.int64) * stride_state_v_bytes + offs_k[None, :],
++                    b_q,
++                    mask=mask_state,
++                )
++                tl.store(f32_base + (b_head_bytes // 4) + (V * K // 4) + offs_v.to(tl.int64), b_sc, mask=mask_v)
++
++    f_amax = tl.max(tl.abs(state), axis=1)
++    f_sc = tl.maximum(f_amax * (1.0 / 127.0), 1e-12)
++    f_qf = state / f_sc[:, None]
++    f_qr = tl.where(f_qf >= 0.0, tl.floor(f_qf + 0.5), tl.ceil(f_qf - 0.5))
++    f_q = tl.minimum(tl.maximum(f_qr, -127.0), 127.0).to(tl.int8)
++    f_head_bytes = final_state_idx * state_block_stride + pid_h.to(tl.int64) * stride_state_head_bytes
++    tl.store(
++        i8_base + f_head_bytes + offs_v[:, None].to(tl.int64) * stride_state_v_bytes + offs_k[None, :],
++        f_q,
++        mask=mask_state,
++    )
++    tl.store(f32_base + (f_head_bytes // 4) + (V * K // 4) + offs_v.to(tl.int64), f_sc, mask=mask_v)
++
++
++def _view_i8_f32(state_u8: torch.Tensor):
++    assert state_u8.dtype == torch.uint8 and state_u8.ndim == 4
++    assert state_u8.stride(3) == 1 and (state_u8.stride(2) % 4 == 0)
++    assert (state_u8.stride(1) % 4 == 0) and (state_u8.stride(0) % 4 == 0)
++    assert (state_u8.data_ptr() % 4 == 0)
++    return state_u8.view(torch.int8), state_u8.view(torch.float32)
++
++
++def exp81_kda_int8_dequant_gather(
++    state_u8: torch.Tensor,
++    indices: torch.Tensor,
++    has_initial_state: torch.Tensor,
++) -> torch.Tensor:
++    state_i8, state_f32 = _view_i8_f32(state_u8)
++    n_seqs = int(indices.numel())
++    H, Vp4, K = int(state_u8.shape[1]), int(state_u8.shape[2]), int(state_u8.shape[3])
++    V = Vp4 - 4
++    out = torch.empty((n_seqs, H, V, K), dtype=torch.bfloat16, device=state_u8.device)
++    if n_seqs == 0:
++        return out
++    bk = triton.next_power_of_2(K)
++    bv = 16
++    grid = (triton.cdiv(V, bv), n_seqs, H)
++    _kda_int8_dequant_gather_kernel[grid](
++        state_i8,
++        state_f32,
++        indices,
++        has_initial_state,
++        out,
++        state_i8.stride(0),
++        state_i8.stride(1),
++        state_i8.stride(2),
++        state_f32.stride(0),
++        state_f32.stride(1),
++        out.stride(0),
++        out.stride(1),
++        out.stride(2),
++        K=K,
++        V=V,
++        BK=bk,
++        BV=bv,
++        num_warps=4,
++    )
++    return out
++
++
++def exp81_kda_int8_quant_scatter(
++    src: torch.Tensor,
++    state_u8: torch.Tensor,
++    indices: torch.Tensor,
++) -> None:
++    n_seqs = int(indices.numel())
++    if n_seqs == 0:
++        return
++    state_i8, state_f32 = _view_i8_f32(state_u8)
++    H, Vp4, K = int(state_u8.shape[1]), int(state_u8.shape[2]), int(state_u8.shape[3])
++    V = Vp4 - 4
++    bk = triton.next_power_of_2(K)
++    bv = 16
++    grid = (triton.cdiv(V, bv), n_seqs, H)
++    _kda_int8_quant_scatter_kernel[grid](
++        src,
++        state_i8,
++        state_f32,
++        indices,
++        src.stride(0),
++        src.stride(1),
++        src.stride(2),
++        src.stride(3),
++        state_i8.stride(0),
++        state_i8.stride(1),
++        state_i8.stride(2),
++        state_f32.stride(0),
++        state_f32.stride(1),
++        K=K,
++        V=V,
++        BK=bk,
++        BV=bv,
++        num_warps=4,
++    )
++
++
++def exp81_kda_recoverssm_verify_int8(
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    raw_g: torch.Tensor,
++    raw_beta: torch.Tensor,
++    A_log: torch.Tensor,
++    dt_bias: torch.Tensor,
++    lower_bound: float | None,
++    checkpoint_state: torch.Tensor,
++    records,
++    query_start_loc: torch.Tensor,
++    state_indices: torch.Tensor,
++    spec_query_len: int,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    _, total_tokens, num_heads, key_dim = q.shape
++    value_dim = v.shape[-1]
++    if checkpoint_state.shape[1:] != (num_heads, value_dim + 4, key_dim):
++        raise ValueError(f"KDA INT8 RecoverSSM checkpoint shape mismatch: {checkpoint_state.shape}")
++    if out is None:
++        out = torch.empty_like(v)
++    if total_tokens == 0:
++        return out
++    state_i8, state_f32 = _view_i8_f32(checkpoint_state)
++    batch = state_indices.shape[0]
++    correction_cache, kg_cache = records.correction, records.key_gate
++    block_k = triton.next_power_of_2(key_dim)
++    block_v = min(triton.next_power_of_2(value_dim), 16)
++    grid = (triton.cdiv(value_dim, block_v), batch, num_heads)
++    _kda_recoverssm_verify_int8_kernel[grid](
++        q,
++        k,
++        v,
++        raw_g,
++        raw_beta,
++        A_log,
++        dt_bias,
++        state_i8,
++        state_f32,
++        correction_cache,
++        kg_cache,
++        out,
++        query_start_loc,
++        state_indices,
++        lower_bound or 0.0,
++        NULL_BLOCK_ID,
++        q.stride(1),
++        k.stride(1),
++        v.stride(1),
++        raw_g.stride(1),
++        raw_beta.stride(1),
++        state_i8.stride(0),
++        state_i8.stride(1),
++        state_i8.stride(2),
++        state_f32.stride(0),
++        state_f32.stride(1),
++        correction_cache.stride(0),
++        correction_cache.stride(1),
++        correction_cache.stride(2),
++        correction_cache.stride(3),
++        kg_cache.stride(0),
++        kg_cache.stride(1),
++        kg_cache.stride(2),
++        kg_cache.stride(3),
++        out.stride(1),
++        query_start_loc.stride(0),
++        state_indices.stride(0),
++        K=key_dim,
++        V=value_dim,
++        BK=block_k,
++        BV=block_v,
++        SPEC_QUERY_LEN=spec_query_len,
++        USE_LOWER_BOUND=lower_bound is not None,
++        num_warps=4,
++        num_stages=1,
++    )
++    return out
++
++
++def exp81_kda_commit_state_int8(
++    ctx,
++    state_indices: torch.Tensor,
++    batch: int,
++    num_layers: int,
++    align_mode: bool,
++) -> None:
++    state_ref = ctx.checkpoints[0]
++    _, num_heads, vp4, key_dim = state_ref.shape
++    value_dim = vp4 - 4
++    block_k = triton.next_power_of_2(key_dim)
++    block_v = min(triton.next_power_of_2(value_dim), 16)
++    grid = (triton.cdiv(value_dim, block_v), batch, num_layers * num_heads)
++    _commit_kda_state_int8_kernel[grid](
++        ctx.state_base_addrs,
++        ctx.state_block_strides,
++        ctx.correction_caches[0],
++        ctx.correction_cache_base_addrs,
++        ctx.correction_cache_block_strides,
++        ctx.kg_caches[0],
++        ctx.kg_cache_base_addrs,
++        ctx.kg_cache_block_strides,
++        ctx.A_log,
++        ctx.dt_bias,
++        state_indices,
++        ctx.commit_lens,
++        ctx.final_state_indices,
++        ctx.boundary_state_indices,
++        ctx.boundary_recovery_lens,
++        ctx.lower_bound or 0.0,
++        NULL_BLOCK_ID,
++        state_ref.stride(1),
++        state_ref.stride(2),
++        ctx.correction_caches[0].stride(1),
++        ctx.correction_caches[0].stride(2),
++        ctx.correction_caches[0].stride(3),
++        ctx.kg_caches[0].stride(1),
++        ctx.kg_caches[0].stride(2),
++        ctx.kg_caches[0].stride(3),
++        ctx.A_log.stride(0),
++        ctx.A_log.stride(1),
++        ctx.dt_bias.stride(0),
++        ctx.dt_bias.stride(1),
++        ctx.dt_bias.stride(2),
++        state_indices.stride(0),
++        K=key_dim,
++        V=value_dim,
++        BK=block_k,
++        BV=block_v,
++        NUM_HEADS=num_heads,
++        USE_LOWER_BOUND=ctx.lower_bound is not None,
++        ALIGN_MODE=align_mode,
++        num_warps=4,
++        num_stages=1,
++    )
++
++
++def exp81_kda_int8_selftest(device: torch.device, run_cute_bench: bool = False) -> None:
++    global _SELFTEST_DONE
++    if _SELFTEST_DONE and not run_cute_bench:
++        return
++    _SELFTEST_DONE = True
++    rank = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
++    if rank != 0:
++        return
++    with torch.no_grad():
++        H, V, K = 96, 128, 128
++        pool = torch.zeros((4, H, V + 4, K), dtype=torch.uint8, device=device)
++        ref = (torch.randn((2, H, V, K), dtype=torch.bfloat16, device=device) * 0.5).contiguous()
++        idx = torch.tensor([1, 3], dtype=torch.int32, device=device)
++        has_i = torch.tensor([True, True], dtype=torch.bool, device=device)
++        exp81_kda_int8_quant_scatter(ref, pool, idx)
++        got = exp81_kda_int8_dequant_gather(pool, idx, has_i)
++        cos = float(F.cosine_similarity(got.float().flatten(), ref.float().flatten(), dim=0).item())
++        rl2 = float((got.float() - ref.float()).norm().item() / max(ref.float().norm().item(), 1e-6))
++        nonfin = int((~torch.isfinite(got)).sum().item())
++        if nonfin != 0 or cos < 0.9999 or rl2 > 0.012:
++            raise RuntimeError(f"[exp81][kda_int8] scatter/gather selftest FAILED: cos={cos:.6f} rl2={rl2:.5f} nf={nonfin}")
++        print(
++            f"[exp81][kda_int8] planar INT8+FP32 gather/scatter PASSED "
++            f"(shape=96x132x128 u8, -48.4% state bytes, cos={cos:.6f}, rl2={rl2:.5f}, nonfin=0)",
++            flush=True,
++        )
++        if not run_cute_bench:
++            return
++
++        # Full end-to-end CuTe-DSL SM100 tcgen05 verify + bulk-copy commit parity & speed test
++        from vllm.models.kimi_k3.nvidia.ops.recoverssm import KDARecoverSSMRecords
++        from vllm.models.kimi_k3.nvidia.recoverssm.kernels import (
++            CuteRecoverSSMVerify,
++            _architecture,
++            _compile_commit,
++            _compile_commit_fused,
++        )
++
++        B, Q, S_SLOTS = 16, 8, 40
++        qlens = torch.tensor([8, 6, 8, 4, 8, 1, 7, 8, 5, 8, 3, 8, 8, 2, 8, 8], dtype=torch.int32, device=device)
++        qsl = torch.zeros(B + 1, dtype=torch.int32, device=device)
++        qsl[1:] = torch.cumsum(qlens, 0)
++        T = int(qsl[-1].item())
++        slots = torch.arange(1, B + 1, dtype=torch.int32, device=device)
++        slots[5] = NULL_BLOCK_ID  # mix null slot
++        accepted = torch.tensor([1, 2, 1, 3, 2, 1, 1, 2, 1, 3, 1, 2, 1, 1, 2, 1], dtype=torch.int32, device=device)
++
++        mixed_qkv = (torch.randn(T, 3 * H * K, dtype=torch.bfloat16, device=device) * 0.3).contiguous()
++        raw_gate = (torch.randn(T, H * K, dtype=torch.bfloat16, device=device) * 0.5).contiguous()
++        raw_beta = (torch.randn(T, H, dtype=torch.bfloat16, device=device) * 0.5).contiguous()
++        A_log = (torch.randn(H, dtype=torch.float32, device=device) * 0.2 - 1.0).contiguous()
++        dt_bias = (torch.randn(H * K, dtype=torch.float32, device=device) * 0.2).contiguous()
++        conv_w = (torch.randn(3 * H * K, 4, dtype=torch.float32, device=device) * 0.25).contiguous()
++        conv_s_orig = (torch.randn(S_SLOTS, 3 * H * K, Q + 2, dtype=torch.bfloat16, device=device) * 0.3).contiguous()
++        conv_s_bf = conv_s_orig.clone()
++        conv_s_i8 = conv_s_orig.clone()
++
++        state_bf = (torch.randn(S_SLOTS, H, V, K, dtype=torch.bfloat16, device=device) * 0.4).contiguous()
++        state_i8 = torch.zeros(S_SLOTS, H, V + 4, K, dtype=torch.uint8, device=device)
++        all_idx = torch.arange(1, S_SLOTS, dtype=torch.int32, device=device)
++        exp81_kda_int8_quant_scatter(state_bf[1:], state_i8, all_idx)
++
++        rec_bf = KDARecoverSSMRecords.allocate(B, H, Q, K, torch.bfloat16, device)
++        rec_i8 = KDARecoverSSMRecords.allocate(B, H, Q, K, torch.bfloat16, device)
++        rec_bf.correction.zero_(); rec_bf.key_gate.zero_()
++        rec_i8.correction.zero_(); rec_i8.key_gate.zero_()
++        out_bf = torch.zeros(T, H * V, dtype=torch.bfloat16, device=device)
++        out_i8 = torch.zeros(T, H * V, dtype=torch.bfloat16, device=device)
++
++        v_bf = CuteRecoverSSMVerify(num_heads=H, window=Q, conv_dim_first=True, conv_weight_dtype=torch.float32, device=device, state_dtype=torch.bfloat16)
++        v_i8 = CuteRecoverSSMVerify(num_heads=H, window=Q, conv_dim_first=True, conv_weight_dtype=torch.float32, device=device, state_dtype=torch.uint8)
++        v_bf.compile()
++        v_i8.compile()
++
++        ok_bf = v_bf(mixed_qkv=mixed_qkv, raw_gate=raw_gate, raw_beta=raw_beta, A_log=A_log, dt_bias=dt_bias, lower_bound=-5.0, state=state_bf, records=rec_bf, query_start_loc=qsl, state_indices=slots, num_accepted_tokens=accepted, conv_state=conv_s_bf, conv_weight=conv_w, out=out_bf)
++        ok_i8 = v_i8(mixed_qkv=mixed_qkv, raw_gate=raw_gate, raw_beta=raw_beta, A_log=A_log, dt_bias=dt_bias, lower_bound=-5.0, state=state_i8, records=rec_i8, query_start_loc=qsl, state_indices=slots, num_accepted_tokens=accepted, conv_state=conv_s_i8, conv_weight=conv_w, out=out_i8)
++        assert ok_bf and ok_i8, f"CuTe verify returned False: bf={ok_bf} i8={ok_i8}"
++        torch.cuda.synchronize()
++
++        cos_o = float(F.cosine_similarity(out_i8.float().flatten(), out_bf.float().flatten(), dim=0).item())
++        rl2_o = float((out_i8.float() - out_bf.float()).norm().item() / max(out_bf.float().norm().item(), 1e-6))
++        cos_c = float(F.cosine_similarity(rec_i8.correction.flatten(), rec_bf.correction.flatten(), dim=0).item())
++        kg_diff = float((rec_i8.key_gate.float() - rec_bf.key_gate.float()).abs().max().item())
++        conv_diff = float((conv_s_i8.float() - conv_s_bf.float()).abs().max().item())
++        nf_o = int((~torch.isfinite(out_i8)).sum().item())
++        if nf_o != 0 or cos_o < 0.9995 or cos_c < 0.9995 or kg_diff > 0.0 or conv_diff > 0.0:
++            raise RuntimeError(
++                f"[exp81][kda_int8_cute] VERIFY FAILED: cos_o={cos_o:.6f} rl2_o={rl2_o:.5f} "
++                f"cos_c={cos_c:.6f} kg_diff={kg_diff} conv_diff={conv_diff} nf={nf_o}"
++            )
++
++        # Also test non-WS fallback verify (KdaTcVerifyInt8)
++        out_i8_fb = torch.zeros_like(out_i8)
++        conv_s_i8_fb = conv_s_orig.clone()
++        rec_i8_fb = KDARecoverSSMRecords.allocate(B, H, Q, K, torch.bfloat16, device)
++        rec_i8_fb.correction.zero_(); rec_i8_fb.key_gate.zero_()
++        v_i8._compiled[False](
++            mixed_qkv, raw_gate, raw_beta, A_log, dt_bias, state_i8,
++            rec_i8_fb.correction, rec_i8_fb.key_gate, out_i8_fb,
++            qsl, slots, conv_s_i8_fb, conv_w, accepted, v_i8.counter, -5.0, NULL_BLOCK_ID,
++        )
++        torch.cuda.synchronize()
++        cos_fb = float(F.cosine_similarity(out_i8_fb.float().flatten(), out_bf.float().flatten(), dim=0).item())
++        if cos_fb < 0.9995:
++            raise RuntimeError(f"[exp81][kda_int8_cute] FALLBACK VERIFY FAILED: cos_fb={cos_fb:.6f}")
++
++        # Test KdaCommitInt8 (align=True with destinations + boundaries!) vs BF16 KdaCommit
++        arch = _architecture(device)
++        c_bf = _compile_commit(H, Q, arch, torch.float32, True, None, False)
++        c_i8 = _compile_commit(H, Q, arch, torch.float32, True, None, True)
++        # Also compile KdaCommitFusedInt8 to ensure clean MLIR/PTX compilation
++        _compile_commit_fused(H, Q, arch, torch.float32, 8, True)
++
++        commit_lens = torch.tensor([4, 3, 5, 2, 4, 0, 3, 5, 2, 4, 1, 5, 4, 2, 3, 4], dtype=torch.int32, device=device)
++        dst_slots = slots.clone()
++        bnd_slots = torch.full((B,), NULL_BLOCK_ID, dtype=torch.int32, device=device)
++        bnd_lens = torch.zeros((B,), dtype=torch.int32, device=device)
++        bnd_slots[0], bnd_lens[0] = 25, 2
++        bnd_slots[2], bnd_lens[2] = 26, 3
++        bnd_slots[4], bnd_lens[4] = 27, 1
++
++        a_log_l = A_log.unsqueeze(0).contiguous()
++        dt_bias_l = dt_bias.view(1, H, K).contiguous()
++        st_bf_addrs = torch.tensor([state_bf.data_ptr()], dtype=torch.int64, device=device)
++        st_i8_addrs = torch.tensor([state_i8.data_ptr()], dtype=torch.int64, device=device)
++        st_bf_strides = torch.tensor([state_bf.stride(0)], dtype=torch.int64, device=device)
++        st_i8_strides = torch.tensor([state_i8.stride(0)], dtype=torch.int64, device=device)
++        c_bf_addrs = torch.tensor([rec_bf.correction.data_ptr()], dtype=torch.int64, device=device)
++        c_i8_addrs = torch.tensor([rec_i8.correction.data_ptr()], dtype=torch.int64, device=device)
++        kg_bf_addrs = torch.tensor([rec_bf.key_gate.data_ptr()], dtype=torch.int64, device=device)
++        kg_i8_addrs = torch.tensor([rec_i8.key_gate.data_ptr()], dtype=torch.int64, device=device)
++        c_strides = torch.tensor([rec_bf.correction.stride(0)], dtype=torch.int64, device=device)
++        kg_strides = torch.tensor([rec_bf.key_gate.stride(0)], dtype=torch.int64, device=device)
++
++        c_bf(st_bf_addrs, c_bf_addrs, kg_bf_addrs, st_bf_strides, c_strides, kg_strides, a_log_l, dt_bias_l, slots, commit_lens, dst_slots, bnd_slots, bnd_lens, -5.0, NULL_BLOCK_ID)
++        c_i8(st_i8_addrs, c_i8_addrs, kg_i8_addrs, st_i8_strides, c_strides, kg_strides, a_log_l, dt_bias_l, slots, commit_lens, dst_slots, bnd_slots, bnd_lens, -5.0, NULL_BLOCK_ID)
++        torch.cuda.synchronize()
++
++        valid_dst = dst_slots[dst_slots > 0]
++        got_dst = exp81_kda_int8_dequant_gather(state_i8, valid_dst, torch.ones_like(valid_dst, dtype=torch.bool))
++        ref_dst = state_bf[valid_dst]
++        cos_dst = float(F.cosine_similarity(got_dst.float().flatten(), ref_dst.float().flatten(), dim=0).item())
++        rl2_dst = float((got_dst.float() - ref_dst.float()).norm().item() / max(ref_dst.float().norm().item(), 1e-6))
++
++        valid_bnd = torch.tensor([25, 26, 27], dtype=torch.int32, device=device)
++        got_bnd = exp81_kda_int8_dequant_gather(state_i8, valid_bnd, torch.ones_like(valid_bnd, dtype=torch.bool))
++        ref_bnd = state_bf[valid_bnd]
++        cos_bnd = float(F.cosine_similarity(got_bnd.float().flatten(), ref_bnd.float().flatten(), dim=0).item())
++        rl2_bnd = float((got_bnd.float() - ref_bnd.float()).norm().item() / max(ref_bnd.float().norm().item(), 1e-6))
++        nf_dst = int((~torch.isfinite(got_dst)).sum().item()) + int((~torch.isfinite(got_bnd)).sum().item())
++        if nf_dst != 0 or cos_dst < 0.9995 or cos_bnd < 0.9995:
++            raise RuntimeError(
++                f"[exp81][kda_int8_cute] COMMIT FAILED: cos_dst={cos_dst:.6f} rl2_dst={rl2_dst:.5f} "
++                f"cos_bnd={cos_bnd:.6f} rl2_bnd={rl2_bnd:.5f} nf={nf_dst}"
++            )
++
++        # Microbenchmark at B=16 (c=128 / DP8)
++        def _bench(fn, iters=50):
++            for _ in range(10):
++                fn()
++            torch.cuda.synchronize()
++            s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
++            s.record()
++            for _ in range(iters):
++                fn()
++            e.record()
++            torch.cuda.synchronize()
++            return s.elapsed_time(e) * 1000.0 / iters
++
++        t_vbf = _bench(lambda: v_bf(mixed_qkv=mixed_qkv, raw_gate=raw_gate, raw_beta=raw_beta, A_log=A_log, dt_bias=dt_bias, lower_bound=-5.0, state=state_bf, records=rec_bf, query_start_loc=qsl, state_indices=slots, num_accepted_tokens=accepted, conv_state=conv_s_bf, conv_weight=conv_w, out=out_bf))
++        t_vi8 = _bench(lambda: v_i8(mixed_qkv=mixed_qkv, raw_gate=raw_gate, raw_beta=raw_beta, A_log=A_log, dt_bias=dt_bias, lower_bound=-5.0, state=state_i8, records=rec_i8, query_start_loc=qsl, state_indices=slots, num_accepted_tokens=accepted, conv_state=conv_s_i8, conv_weight=conv_w, out=out_i8))
++        t_cbf = _bench(lambda: c_bf(st_bf_addrs, c_bf_addrs, kg_bf_addrs, st_bf_strides, c_strides, kg_strides, a_log_l, dt_bias_l, slots, commit_lens, dst_slots, bnd_slots, bnd_lens, -5.0, NULL_BLOCK_ID))
++        t_ci8 = _bench(lambda: c_i8(st_i8_addrs, c_i8_addrs, kg_i8_addrs, st_i8_strides, c_strides, kg_strides, a_log_l, dt_bias_l, slots, commit_lens, dst_slots, bnd_slots, bnd_lens, -5.0, NULL_BLOCK_ID))
++        print(
++            f"[exp81][kda_int8_cute] SM100 CuTe-DSL SELFTEST PASSED! "
++            f"verify(cos_o={cos_o:.6f} rl2={rl2_o:.5f} cos_fb={cos_fb:.6f} cos_c={cos_c:.6f} kg=0 conv=0) "
++            f"commit(cos_dst={cos_dst:.6f} rl2={rl2_dst:.5f} cos_bnd={cos_bnd:.6f} rl2={rl2_bnd:.5f}) "
++            f"B=16/rank speed: verify BF16={t_vbf:.1f}us vs INT8={t_vi8:.1f}us ({t_vbf/t_vi8:.2f}x) | "
++            f"commit(1L) BF16={t_cbf:.1f}us vs INT8={t_ci8:.1f}us ({t_cbf/t_ci8:.2f}x)",
++            flush=True,
++        )
+--- a/vllm/model_executor/layers/mamba/mamba_utils.py
++++ b/vllm/model_executor/layers/mamba/mamba_utils.py
+@@ -146,6 +146,9 @@
+                 "KDA recurrent state supports only auto, float32, and bfloat16; "
+                 f"got {mamba_ssm_cache_dtype}"
+             )
++        # KIMI_EXP81_KDA_INT8_CUTE_V3: opt-in planar Per-Row INT8+FP32 KDA state (uint8 [H, V+4, K])
++        if __import__("os").environ.get("VLLM_KIMI_EXP81_KDA_INT8_STATE", "0") == "1":
++            recurrent_state_dtype = torch.uint8
+         return (conv_state_dtype, recurrent_state_dtype)
+ 
+ 
+@@ -315,7 +318,9 @@
+         conv_state_shape = cls._orient_conv_shape(
+             divide(conv_dim, tp_world_size), conv_kernel_size - 1 + num_spec
+         )
+-        recurrent_state_shape = (divide(num_heads, tp_world_size), head_dim, head_dim)
++        # KIMI_EXP81_KDA_INT8_CUTE_V3: planar 128x128 int8 + 4x128 (512B) fp32 row scales (128B aligned)
++        _v_dim_state = (head_dim + 4) if __import__("os").environ.get("VLLM_KIMI_EXP81_KDA_INT8_STATE", "0") == "1" else head_dim
++        recurrent_state_shape = (divide(num_heads, tp_world_size), _v_dim_state, head_dim)
+         return (conv_state_shape, recurrent_state_shape)
+ 
+ 
+--- a/vllm/model_executor/warmup/kimi_k3_triton_warmup.py
++++ b/vllm/model_executor/warmup/kimi_k3_triton_warmup.py
+@@ -115,6 +115,11 @@
+     state = kv_cache[1]
+     if not isinstance(state, torch.Tensor) or not state.numel():
+         return
++    # KIMI_EXP81_KDA_INT8_CUTE_V3: skip BF16 fused_recurrent_kda warmup for uint8 INT8 KDA state
++    if state.dtype == torch.uint8:
++        from kimi_exp81_kda_int8_helpers import exp81_kda_int8_selftest
++        exp81_kda_int8_selftest(state.device)
++        return
+ 
+     logger.info("Warming up Kimi-K3 speculative KDA kernels.")
+     h = int(layer.local_num_heads)
+--- a/vllm/models/kimi_k3/nvidia/kda.py
++++ b/vllm/models/kimi_k3/nvidia/kda.py
+@@ -783,12 +783,14 @@
+                 )
+             else:
+                 logger.info_once("Using the CuTe KDA RecoverSSM verify and commit.")
++                # KIMI_EXP81_KDA_INT8_CUTE_V3: pass recurrent_state_dtype to CuTe SM100 verify/commit
+                 self.recoverssm_verify = CuteRecoverSSMVerify(
+                     num_heads=self.local_num_heads,
+                     window=self.spec_query_len,
+                     conv_dim_first=is_conv_state_dim_first(),
+                     conv_weight_dtype=self.conv1d.weight.dtype,
+                     device=self.conv1d.weight.device,
++                    state_dtype=recurrent_state_dtype,
+                 )
+                 self.recoverssm_verify.compile()
+                 compile_state_commit(
+@@ -796,6 +798,7 @@
+                     self.spec_query_len,
+                     self.conv1d.weight.device,
+                     align=self.cache_config.mamba_cache_mode == "align",
++                    state_dtype=recurrent_state_dtype,
+                 )
+         decode_conv1d_weight = None
+         if (
+@@ -835,11 +838,13 @@
+             if isinstance(additional_config, dict)
+             else "auto"
+         )
++        # KIMI_EXP81_KDA_INT8_CUTE_V3: INT8 state dequantizes to BF16 before FlashInfer KDA prefill
++        _prefill_state_dtype = torch.bfloat16 if recurrent_state_dtype == torch.uint8 else recurrent_state_dtype
+         self.kda_prefill_backend = resolve_kda_prefill_backend(
+             backend,
+             self.head_dim,
+             vllm_config.model_config.dtype,
+-            recurrent_state_dtype,
++            _prefill_state_dtype,
+             self.gate_lower_bound,
+         )
+         self._flashkda_buffer_specs: (
+@@ -1395,11 +1400,19 @@
+ 
+                 assert non_spec_state_indices_tensor is not None
+                 assert has_initial_state is not None
+-                initial_state = gather_initial_states(
+-                    recurrent_state,
+-                    non_spec_state_indices_tensor,
+-                    has_initial_state,
+-                )
++                if recurrent_state.dtype == torch.uint8:
++                    from kimi_exp81_kda_int8_helpers import exp81_kda_int8_dequant_gather
++                    initial_state = exp81_kda_int8_dequant_gather(
++                        recurrent_state,
++                        non_spec_state_indices_tensor,
++                        has_initial_state,
++                    )
++                else:
++                    initial_state = gather_initial_states(
++                        recurrent_state,
++                        non_spec_state_indices_tensor,
++                        has_initial_state,
++                    )
+                 if self.kda_prefill_backend == "flashkda":
+                     assert self.gate_lower_bound is not None
+                     assert self._flashkda_buffer_specs is not None
+@@ -1517,9 +1530,17 @@
+                         cu_seqlens=non_spec_query_start_loc,
+                         out=non_spec_out,
+                     )
+-                recurrent_state[non_spec_state_indices_tensor] = (
+-                    last_recurrent_state.to(recurrent_state.dtype)
+-                )
++                if recurrent_state.dtype == torch.uint8:
++                    from kimi_exp81_kda_int8_helpers import exp81_kda_int8_quant_scatter
++                    exp81_kda_int8_quant_scatter(
++                        last_recurrent_state,
++                        recurrent_state,
++                        non_spec_state_indices_tensor,
++                    )
++                else:
++                    recurrent_state[non_spec_state_indices_tensor] = (
++                        last_recurrent_state.to(recurrent_state.dtype)
++                    )
+             else:
+                 # Pure non-speculative decode.
+                 assert non_spec_state_indices_tensor is not None
+@@ -1537,20 +1558,44 @@
+                     validate_data=True,
+                     out=packed_conv_out,
+                 )
+-                (
+-                    core_attn_out_non_spec,
+-                    _,
+-                ) = fused_recurrent_kda_packed_decode(
+-                    mixed_qkv=mixed_qkv_ns,
+-                    raw_g=g1_ns,
+-                    raw_beta=beta_ns,
+-                    A_log=self.A_log,
+-                    dt_bias=self.dt_bias,
+-                    lower_bound=self.gate_lower_bound,
+-                    initial_state=recurrent_state,
+-                    state_indices=decode_conv_indices,
+-                    out=non_spec_out,
+-                )
++                if recurrent_state.dtype == torch.uint8:
++                    from kimi_exp81_kda_int8_helpers import (
++                        exp81_kda_int8_dequant_gather,
++                        exp81_kda_int8_quant_scatter,
++                    )
++                    _ns_b = decode_conv_indices.shape[0]
++                    _ns_has = decode_conv_indices > 0
++                    _ns_tmp = exp81_kda_int8_dequant_gather(
++                        recurrent_state, decode_conv_indices, _ns_has
++                    )
++                    _ns_idx = torch.arange(_ns_b, dtype=torch.int32, device=decode_conv_indices.device)
++                    core_attn_out_non_spec, _ = fused_recurrent_kda_packed_decode(
++                        mixed_qkv=mixed_qkv_ns,
++                        raw_g=g1_ns,
++                        raw_beta=beta_ns,
++                        A_log=self.A_log,
++                        dt_bias=self.dt_bias,
++                        lower_bound=self.gate_lower_bound,
++                        initial_state=_ns_tmp,
++                        state_indices=_ns_idx,
++                        out=non_spec_out,
++                    )
++                    exp81_kda_int8_quant_scatter(_ns_tmp, recurrent_state, decode_conv_indices)
++                else:
++                    (
++                        core_attn_out_non_spec,
++                        _,
++                    ) = fused_recurrent_kda_packed_decode(
++                        mixed_qkv=mixed_qkv_ns,
++                        raw_g=g1_ns,
++                        raw_beta=beta_ns,
++                        A_log=self.A_log,
++                        dt_bias=self.dt_bias,
++                        lower_bound=self.gate_lower_bound,
++                        initial_state=recurrent_state,
++                        state_indices=decode_conv_indices,
++                        out=non_spec_out,
++                    )
+ 
+         # Restore the scheduler's original token order for mixed batches.
+         if core_attn_out_spec is not None and core_attn_out_non_spec is not None:
+--- a/vllm/models/kimi_k3/nvidia/ops/recoverssm.py
++++ b/vllm/models/kimi_k3/nvidia/ops/recoverssm.py
+@@ -642,6 +642,16 @@
+         raise ValueError("KDA RecoverSSM q, k, and gate heads must be contiguous")
+     if v.stride()[2:] != (value_dim, 1) or raw_beta.stride(2) != 1:
+         raise ValueError("KDA RecoverSSM v and beta heads must be contiguous")
++    # KIMI_EXP81_KDA_INT8_CUTE_V3: Triton fallback for planar Per-Row INT8+FP32 KDA verify
++    if checkpoint_state.dtype == torch.uint8:
++        from kimi_exp81_kda_int8_helpers import exp81_kda_recoverssm_verify_int8
++        return exp81_kda_recoverssm_verify_int8(
++            q=q, k=k, v=v, raw_g=raw_g, raw_beta=raw_beta,
++            A_log=A_log, dt_bias=dt_bias, lower_bound=lower_bound,
++            checkpoint_state=checkpoint_state, records=records,
++            query_start_loc=query_start_loc, state_indices=state_indices,
++            spec_query_len=spec_query_len, out=out,
++        )
+     if checkpoint_state.shape[1:] != (
+         num_heads,
+         value_dim,
+@@ -995,6 +1005,12 @@
+             )
+             return
+         state_ref = self.checkpoints[0]
++        if state_ref.dtype == torch.uint8:
++            from kimi_exp81_kda_int8_helpers import exp81_kda_commit_state_int8
++            exp81_kda_commit_state_int8(
++                self, state_indices, batch, num_layers, align_mode=(block_table is not None)
++            )
++            return
+         _, num_heads, value_dim, key_dim = state_ref.shape
+         block_k = triton.next_power_of_2(key_dim)
+         block_v = min(triton.next_power_of_2(value_dim), 32)
+@@ -1158,6 +1174,7 @@
+         self.conv_dim = int(self.conv_ref.shape[1])
+         self.conv_history_len = int(c0.conv_history_len)
+         self.num_heads = int(c0.checkpoints[0].shape[1])
++        self.state_dtype = c0.checkpoints[0].dtype
+         self.spec_query_len = int(c0.spec_query_len)
+         self.lower_bound = float(c0.lower_bound)
+         self.max_num_reqs = int(c0.commit_lens.shape[0])
+--- a/vllm/models/kimi_k3/nvidia/recoverssm/kernels.py
++++ b/vllm/models/kimi_k3/nvidia/recoverssm/kernels.py
+@@ -60,8 +60,13 @@
+         return False, f"it verifies 1 to {MAX_WINDOW} tokens per step"
+     if lower_bound is None:
+         return False, "it needs a bounded KDA gate (gate_lower_bound)"
+-    if (activation_dtype, conv_state_dtype, state_dtype) != (torch.bfloat16,) * 3:
+-        return False, "it needs bfloat16 activations, conv state and SSM state"
++    # KIMI_EXP81_KDA_INT8_CUTE_V3: native SM100 CuTe-DSL support for planar uint8 Per-Row INT8+FP32 KDA state
++    if (
++        activation_dtype != torch.bfloat16
++        or conv_state_dtype != torch.bfloat16
++        or state_dtype not in (torch.bfloat16, torch.uint8)
++    ):
++        return False, "it needs bfloat16 activations/conv and bfloat16/uint8 SSM state"
+     if conv_weight_dtype not in (torch.bfloat16, torch.float32):
+         return False, "it needs a bfloat16 or float32 convolution weight"
+     return True, None
+@@ -88,6 +93,7 @@
+     warp_specialized: bool,
+     conv_dim_first: bool,
+     conv_weight_dtype: torch.dtype,
++    state_int8: bool = False,
+ ):
+     import cutlass
+     import cutlass.cute as cute
+@@ -104,7 +110,7 @@
+         dynamic_fake(2, bf16),  # raw beta [T, H]
+         dynamic_fake(1, f32),  # A_log [H]
+         dynamic_fake(1, f32),  # dt_bias [HK]
+-        dynamic_fake(4, bf16),  # SSM state [slots, H, V, K]
++        dynamic_fake(4, torch.uint8 if state_int8 else bf16),  # SSM state [slots, H, V(+4), K]
+         dynamic_fake(4, f32),  # corrections [rows, H, Q, V]
+         dynamic_fake(4, bf16),  # key / gate records [rows, H, Q, 2K]
+         dynamic_fake(2, bf16),  # output [T, HV]
+@@ -115,10 +121,19 @@
+         dynamic_fake(1, i32),  # accepted tokens [B]
+         dynamic_fake(1, i32),  # work counter [1]
+     )
+-    if warp_specialized:
++    if state_int8:
++        from kimi_exp81_kda_int8_cutedsl import KdaTcVerify2Int8, KdaTcVerifyInt8
++        if warp_specialized:
++            kernel: Any = KdaTcVerify2Int8(heads, window, ctas, conv_weight_dtype == f32)
++        else:
++            kernel = KdaTcVerifyInt8(
++                heads, window, conv=True, ctas=ctas,
++                conv_dim_first=conv_dim_first, conv_weight_f32=conv_weight_dtype == f32,
++            )
++    elif warp_specialized:
+         from .cutedsl.verify_ws import KdaTcVerify2
+ 
+-        kernel: Any = KdaTcVerify2(heads, window, ctas, conv_weight_dtype == f32)
++        kernel = KdaTcVerify2(heads, window, ctas, conv_weight_dtype == f32)
+     else:
+         from .cutedsl.verify import KdaTcVerify
+ 
+@@ -148,7 +163,10 @@
+     """The KV cache pages, records and parameters the CuTe kernels read: the
+     state streams in by TMA (K-element rows of contiguous heads, slots a multiple
+     of 16 bytes apart), and every tensor starts on a 16-byte boundary."""
+-    if state.stride()[1:] != (K * K, K, 1) or state.stride(0) * 2 % 16:
++    _is_i8 = state.dtype == torch.uint8
++    _exp_stride = ((K + 4) * K, K, 1) if _is_i8 else (K * K, K, 1)
++    _elem_b = 1 if _is_i8 else 2
++    if state.stride()[1:] != _exp_stride or (state.stride(0) * _elem_b) % 16:
+         raise ValueError(
+             f"KDA RecoverSSM CuTe kernels: state strides {state.stride()} need "
+             "contiguous heads and 16-byte aligned slots"
+@@ -171,7 +189,9 @@
+         conv_dim_first: bool,
+         conv_weight_dtype: torch.dtype,
+         device: torch.device,
++        state_dtype: torch.dtype = torch.bfloat16,
+     ) -> None:
++        self.state_dtype = state_dtype
+         self.num_heads = num_heads
+         self.window = window
+         self.conv_dim_first = conv_dim_first
+@@ -200,6 +220,7 @@
+                 warp_specialized,
+                 self.conv_dim_first,
+                 self.conv_weight_dtype,
++                self.state_dtype == torch.uint8,
+             )
+ 
+     def __call__(
+@@ -313,6 +334,7 @@
+     param_dtype: torch.dtype,
+     align: bool,
+     heads_per_cta: int | None = None,
++    state_int8: bool = False,
+ ):
+     import cutlass
+     import cutlass.cute as cute
+@@ -341,7 +363,7 @@
+         dynamic_fake(1, i32),  # boundary lengths [B]
+     )
+     return cute.compile(
+-        KdaCommit(heads, window, align, heads_per_cta),  # KIMI_OPT_15_COMPILE_COMMIT_HPC
++        (__import__('kimi_exp81_kda_int8_cutedsl').KdaCommitInt8(heads, window, align, heads_per_cta) if state_int8 else KdaCommit(heads, window, align, heads_per_cta)),
+         *fakes,
+         cutlass.Float32(0),
+         cutlass.Int32(0),
+@@ -351,18 +373,19 @@
+ 
+ 
+ def compile_state_commit(
+-    num_heads: int, window: int, device: torch.device, align: bool
++    num_heads: int, window: int, device: torch.device, align: bool,
++    state_dtype: torch.dtype = torch.bfloat16,
+ ) -> None:
+     """Compile the CuTe state commit (before serving: it runs eagerly)."""
++    _is_i8 = state_dtype == torch.uint8
+     if not align and __import__('os').environ.get('VLLM_KIMI_K3_W44B_FUSED_SSM_COMMIT', '1') == '1':
+         _max_h = int(__import__('os').environ.get('VLLM_KIMI_K3_W44B_HEADS_PER_CTA', '8'))
+-        _compile_commit_fused(num_heads, window, _architecture(device), torch.float32, _max_h)
++        _compile_commit_fused(num_heads, window, _architecture(device), torch.float32, _max_h, _is_i8)
+     arch = _architecture(device)
+-    _compile_commit(num_heads, window, arch, torch.float32, align)
+-    # KIMI_OPT_15_PRECOMPILE_ADAPTIVE_COMMIT KIMI_OPT_15_PRECOMPILE_ADAPTIVE_V2: pre-compile adaptive heads_per_cta variants eagerly at boot
++    _compile_commit(num_heads, window, arch, torch.float32, align, None, _is_i8)
+     if __import__("os").environ.get("VLLM_KIMI_K3_KDA_COMMIT_ADAPTIVE", "0") == "1" and num_heads == 12:
+         for _hpc in (2, 4, 6, 12):
+-            _compile_commit(num_heads, window, arch, torch.float32, align, _hpc)
++            _compile_commit(num_heads, window, arch, torch.float32, align, _hpc, _is_i8)
+ 
+ 
+ def cute_recoverssm_commit(
+@@ -382,7 +405,8 @@
+         _architecture(state.device),
+         torch.float32,
+         align,
+-        _adaptive_commit_hpc(state.shape[1], batch),  # KIMI_OPT_15_DISPATCH_ADAPTIVE_COMMIT
++        _adaptive_commit_hpc(state.shape[1], batch),
++        state.dtype == torch.uint8,
+     )
+     compiled(
+         context.state_base_addrs,
+@@ -404,7 +428,8 @@
+ # MOON_W44B_KDA_COMMIT_FUSED_KERN_V1: single-launch 69-layer KdaCommitFused compiler & launcher
+ @cache
+ def _compile_commit_fused(
+-    heads: int, window: int, arch: str, param_dtype: torch.dtype, max_heads_per_cta: int = 8
++    heads: int, window: int, arch: str, param_dtype: torch.dtype, max_heads_per_cta: int = 8,
++    state_int8: bool = False,
+ ):
+     import cutlass
+     import cutlass.cute as cute
+@@ -431,7 +456,7 @@
+         dynamic_fake(1, i32),  # commit_lens [B]
+     )
+     return cute.compile(
+-        KdaCommitFused(heads, window, max_heads_per_cta),
++        (__import__('kimi_exp81_kda_int8_cutedsl').KdaCommitFusedInt8(heads, window, max_heads_per_cta) if state_int8 else KdaCommitFused(heads, window, max_heads_per_cta)),
+         *fakes,
+         cutlass.Int32(0),
+         cutlass.Float32(0),
+@@ -453,6 +478,7 @@
+         _architecture(fused_ctx.device),
+         torch.float32,
+         max_h,
++        getattr(fused_ctx, 'state_dtype', torch.bfloat16) == torch.uint8,
+     )
+     compiled(
+         fused_ctx.state_base_addrs,
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/__init__.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/__init__.py
+@@ -105,6 +105,9 @@
+         (torch.float32, torch.float32),
+         (torch.bfloat16, torch.bfloat16),
+         (torch.float32, torch.bfloat16),
++        # KIMI_EXP81_KDA_INT8_CUTE_V3: allow planar Per-Row INT8+FP32 KDA state (torch.uint8)
++        (torch.bfloat16, torch.uint8),
++        (torch.float32, torch.uint8),
+     )
+ 
+     from vllm import envs
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
+@@ -187,7 +187,8 @@
+         pitch = weight.shape[0]
+         from vllm.config import get_current_vllm_config as _gcvc
+         from . import kda_dtypes as _kda_dtypes
+-        _kda_is_bf16 = kind == "kda" and _kda_dtypes(_gcvc())[1] == torch.bfloat16
++        # KIMI_EXP81_KDA_INT8_CUTE_V3: route uint8 Per-Row INT8 KDA through stock CuTe KDA core
++        _kda_is_bf16 = kind == "kda" and _kda_dtypes(_gcvc())[1] in (torch.bfloat16, torch.uint8)
+         _kda_bf16 = _kda_is_bf16 and __import__("os").environ.get("VLLM_KIMI_K3_BF16_PREPARED_KDA", "0") != "1"
+         _kda_wide_off = _kda_is_bf16 and __import__("os").environ.get("VLLM_KIMI_K3_BF16_KDA_WIDE", "1") == "0"
+         _kda_wide_max = int(__import__("os").environ.get("VLLM_KIMI_K3_BF16_KDA_WIDE_MAX_B", "0")) if _kda_is_bf16 else 0  # KIMI_OPT_10_KDA_WIDE_MAX_B
