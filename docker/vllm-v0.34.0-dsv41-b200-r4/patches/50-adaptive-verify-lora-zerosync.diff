@@ -1,0 +1,242 @@
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -3274,11 +3274,12 @@
+             return
+ 
+         if self.lora_config is not None:
+-            # The per-token LoRA mapping is built from CPU placeholder boundaries,
+-            # while the trimmed batch's true boundaries are decided on the GPU.
+-            raise ValueError(
+-                "Adaptive verification is not currently compatible with LoRA"
+-            )
++            # DS41F_ADAPTIVE_LORA_ZEROSYNC: GPU-boundary LoRA mapping rebuild in model_runner.py
++            import os as _os_av
++            if _os_av.environ.get("DS41F_ADAPTIVE_VERIFY_LORA", "0") != "1":
++                raise ValueError(
++                    "Adaptive verification is not currently compatible with LoRA"
++                )
+ 
+         if not self.compilation_config.cudagraph_mode.has_full_cudagraphs():
+             raise ValueError(
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1662,6 +1662,118 @@
+             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
+         return input_batch
+ 
++    def _sync_adaptive_lora_gpu_zerosync(self, input_batch: InputBatch) -> None:
++        """DS41F_ADAPTIVE_LORA_ZEROSYNC: zero-sync GPU Punica metadata rebuild from
++        post-reallocation `query_start_loc` and `cu_num_logits`."""
++        import bisect
++        from vllm.lora.model_manager import DEFAULT_LANGUAGE_WRAPPER_KEY
++
++        adapter_mgr = self.lora_manager._adapter_manager
++        target_prefix = (
++            adapter_mgr.mm_mapping.language_model[0]
++            if adapter_mgr.supports_mm
++            else DEFAULT_LANGUAGE_WRAPPER_KEY
++        )
++        pw = adapter_mgr._get_punica_wrapper(target_prefix)
++        assert pw is not None
++        pw.is_prefill = True
++
++        num_reqs = input_batch.num_reqs
++        num_tok = input_batch.num_tokens
++        num_tok_pad = input_batch.num_tokens_after_padding
++        num_log = int(input_batch.logits_indices.shape[0])
++
++        id_to_slot = {
++            lid: slot
++            for slot, lid in enumerate(adapter_mgr.lora_index_to_id)
++            if lid is not None
++        }
++        req_lora_ids = self.lora_state.lora_ids[input_batch.idx_mapping_np]
++        req_slots_np = np.fromiter(
++            (id_to_slot.get(int(lid), -1) for lid in req_lora_ids),
++            dtype=np.int32,
++            count=num_reqs,
++        )
++        # Sorted unique active slots on CPU (every request has >= 1 bonus token).
++        unique_slots_np = np.unique(req_slots_np)
++        n_u = int(unique_slots_np.size)
++        no_lora = bool(n_u == 0 or (n_u == 1 and int(unique_slots_np[0]) == -1))
++
++        if not hasattr(self, "_av_req_slots_cpu"):
++            max_u = max(8, int(self.lora_config.max_loras) + 2)
++            self._av_ring = 0
++            self._av_req_slots_cpu = torch.empty(
++                (4, self.max_num_reqs), dtype=torch.int32, pin_memory=True
++            )
++            self._av_req_slots_gpu = torch.empty(
++                self.max_num_reqs, dtype=torch.int32, device=self.device
++            )
++            self._av_u_slots_cpu = torch.empty(
++                (4, max_u), dtype=torch.int32, pin_memory=True
++            )
++            self._av_tok_arange_gpu = torch.arange(
++                self.max_num_tokens, dtype=torch.int32, device=self.device
++            )
++
++        _r = self._av_ring & 3
++        self._av_ring += 1
++        _req_cpu = self._av_req_slots_cpu[_r, :num_reqs]
++        _req_cpu.copy_(torch.from_numpy(req_slots_np))
++        req_slots_gpu = self._av_req_slots_gpu[:num_reqs]
++        req_slots_gpu.copy_(_req_cpu, non_blocking=True)
++
++        q_ends = input_batch.query_start_loc[1 : num_reqs + 1]
++        tok_req_idx = torch.searchsorted(
++            q_ends, self._av_tok_arange_gpu[:num_tok], right=True
++        ).clamp_(max=num_reqs - 1)
++        tok_lora_idx = req_slots_gpu[tok_req_idx]
++
++        l_ends = input_batch.cu_num_logits[1 : num_reqs + 1]
++        log_req_idx = torch.searchsorted(
++            l_ends, self._av_tok_arange_gpu[:num_log], right=True
++        ).clamp_(max=num_reqs - 1)
++        samp_lora_idx = req_slots_gpu[log_req_idx]
++
++        pw._token_lora_indices[:num_tok].copy_(tok_lora_idx, non_blocking=True)
++        pw.indices_len[0] = num_tok
++        pw._sampler_indices[:num_log].copy_(samp_lora_idx, non_blocking=True)
++        pw.indices_len[1] = num_log
++
++        _u_cpu = self._av_u_slots_cpu[_r, :n_u]
++        if not no_lora:
++            _u_cpu.copy_(torch.from_numpy(unique_slots_np))
++
++        def _populate_meta_zerosync(meta, mapping_i32: torch.Tensor, n_items: int, n_pad: int) -> None:
++            meta._reset()
++            meta.no_lora_flag_cpu[0] = no_lora
++            if no_lora:
++                return
++            meta.token_lora_mapping[:n_items].copy_(mapping_i32, non_blocking=True)
++            if n_pad > n_items:
++                meta.token_lora_mapping[n_items:n_pad].fill_(-1)
++            _, sorted_idx = torch.sort(mapping_i32, stable=True)
++            meta.token_indices_sorted_by_lora_ids[:n_items].copy_(sorted_idx, non_blocking=True)
++            meta.active_lora_ids[:n_u].copy_(_u_cpu, non_blocking=True)
++            counts = (
++                mapping_i32.unsqueeze(0) == meta.active_lora_ids[:n_u].unsqueeze(1)
++            ).sum(dim=1, dtype=torch.int32)
++            meta.num_tokens_per_lora[:n_u].copy_(counts, non_blocking=True)
++            torch.cumsum(
++                meta.num_tokens_per_lora[:n_u],
++                dim=0,
++                out=meta.lora_token_start_loc[1 : 1 + n_u],
++            )
++            rounded = n_u
++            if meta.captured_lora_counts and rounded > 0:
++                idx = bisect.bisect_left(meta.captured_lora_counts, rounded)
++                if idx < len(meta.captured_lora_counts):
++                    rounded = meta.captured_lora_counts[idx]
++            meta.num_active_loras_cpu[0] = rounded
++
++        _populate_meta_zerosync(pw.token_mapping_meta, tok_lora_idx, num_tok, num_tok_pad)
++        _populate_meta_zerosync(pw.prompt_mapping_meta, samp_lora_idx, num_log, num_log)
++        adapter_mgr._last_mapping = None
++
+     def prepare_attn(
+         self, input_batch: InputBatch
+     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+@@ -1938,13 +2050,33 @@
+ 
+             if self.lora_config:
+                 # Activate LoRA adapters.
+-                lora_inputs = self.lora_state.make_lora_inputs(
+-                    input_batch.req_ids,
+-                    input_batch.idx_mapping_np,
+-                    input_batch.num_scheduled_tokens,
+-                    np.diff(input_batch.cu_num_logits_np),
+-                )
+-                self._set_active_loras(*lora_inputs)
++                import os as _os_av
++                if (
++                    self.adaptive_verification is not None
++                    and _os_av.environ.get("DS41F_ADAPTIVE_VERIFY_LORA", "0") == "1"
++                ):
++                    # DS41F_ADAPTIVE_LORA_ZEROSYNC: activate adapters only, then rebuild
++                    # Punica metadata on GPU from query_start_loc and cu_num_logits.
++                    _nreqs_av = input_batch.num_reqs
++                    _ones_av = np.ones(_nreqs_av, dtype=np.int32)
++                    _, _, _lora_reqs_av = self.lora_state.make_lora_inputs(
++                        input_batch.req_ids,
++                        input_batch.idx_mapping_np,
++                        _ones_av,
++                        _ones_av,
++                    )
++                    self._ensure_lora_enabled()
++                    self.lora_manager.set_active_adapters(_lora_reqs_av, None)
++                    if _nreqs_av > 0:
++                        self._sync_adaptive_lora_gpu_zerosync(input_batch)
++                else:
++                    lora_inputs = self.lora_state.make_lora_inputs(
++                        input_batch.req_ids,
++                        input_batch.idx_mapping_np,
++                        input_batch.num_scheduled_tokens,
++                        np.diff(input_batch.cu_num_logits_np),
++                    )
++                    self._set_active_loras(*lora_inputs)
+         else:
+             # No actual tokens to run. A dummy run for DP or memory profiling.
+             dummy_num_reqs = batch_desc.num_reqs or num_reqs
+--- a/vllm/lora/punica_wrapper/punica_gpu.py
++++ b/vllm/lora/punica_wrapper/punica_gpu.py
+@@ -82,11 +82,52 @@
+         self.is_prefill = mapping.is_prefill
+         self._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
+ 
+-        # TODO avoid gpu<->cpu sync here
+-        with gpu_sync_allowed():
+-            # Prepare cuda kernel metadata tensors
+-            self.token_mapping_meta.prepare_tensors(self.token_lora_indices)
+-            self.prompt_mapping_meta.prepare_tensors(self.sampler_indices)
++        # DS41F_ADAPTIVE_LORA_ZEROSYNC: avoid per-step GPU syncs via CPU-derived unique slots
++        import bisect as _zs_bisect
++        import os as _zs_os
++        if _zs_os.environ.get('DS41F_ZEROSYNC_PUNICA', '0') == '1':
++            _id_to_slot = {
++                lid: slot
++                for slot, lid in enumerate(lora_index_to_id)
++                if lid is not None
++            }
++            if not hasattr(self, '_zs_pg_ring'):
++                _max_u = max(8, int(max_loras) + 2)
++                self._zs_pg_ring = 0
++                self._zs_pg_u_cpu = torch.empty((8, _max_u), dtype=torch.int32, pin_memory=True)
++            def _prep_zerosync(_meta, _gpu_map, _cpu_ids):
++                _meta._reset()
++                _u_slots = sorted({_id_to_slot[x] if x > 0 else -1 for x in _cpu_ids})
++                _nu = len(_u_slots)
++                _no_lora = (_nu == 0) or (_nu == 1 and _u_slots[0] == -1)
++                _meta.no_lora_flag_cpu[0] = _no_lora
++                if _no_lora:
++                    return
++                _n = int(_gpu_map.size(0))
++                _meta.token_lora_mapping[:_n].copy_(_gpu_map, non_blocking=True)
++                _, _sidx = torch.sort(_gpu_map, stable=True)
++                _meta.token_indices_sorted_by_lora_ids[:_n].copy_(_sidx, non_blocking=True)
++                _r = self._zs_pg_ring & 7
++                self._zs_pg_ring += 1
++                _u_cpu = self._zs_pg_u_cpu[_r, :_nu]
++                for _i, _s in enumerate(_u_slots):
++                    _u_cpu[_i] = _s
++                _meta.active_lora_ids[:_nu].copy_(_u_cpu, non_blocking=True)
++                _cnt = (_gpu_map.unsqueeze(0) == _meta.active_lora_ids[:_nu].unsqueeze(1)).sum(dim=1, dtype=torch.int32)
++                _meta.num_tokens_per_lora[:_nu].copy_(_cnt, non_blocking=True)
++                torch.cumsum(_meta.num_tokens_per_lora[:_nu], dim=0, out=_meta.lora_token_start_loc[1 : 1 + _nu])
++                _rnd = _nu
++                if _meta.captured_lora_counts and _rnd > 0:
++                    _idx = _zs_bisect.bisect_left(_meta.captured_lora_counts, _rnd)
++                    if _idx < len(_meta.captured_lora_counts):
++                        _rnd = _meta.captured_lora_counts[_idx]
++                _meta.num_active_loras_cpu[0] = _rnd
++            _prep_zerosync(self.token_mapping_meta, self.token_lora_indices, mapping.index_mapping)
++            _prep_zerosync(self.prompt_mapping_meta, self.sampler_indices, mapping.prompt_mapping)
++        else:
++            with gpu_sync_allowed():
++                self.token_mapping_meta.prepare_tensors(self.token_lora_indices)
++                self.prompt_mapping_meta.prepare_tensors(self.sampler_indices)
+ 
+     def add_shrink(
+         self,

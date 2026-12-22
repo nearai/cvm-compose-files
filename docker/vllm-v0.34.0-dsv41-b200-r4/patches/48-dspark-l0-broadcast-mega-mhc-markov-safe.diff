@@ -1,0 +1,98 @@
+--- a/vllm/models/deepseek_v41/nvidia/dspark.py
++++ b/vllm/models/deepseek_v41/nvidia/dspark.py
+@@ -12,7 +12,10 @@
+ 
+ from collections.abc import Iterable
+ 
++import os
+ import regex as re
++# DSpark L0 broadcast: cached env toggle for DSpark L0 broadcast GEMM + hc_expand
++_DS41F_DSPARK_L0_BCAST = os.environ.get('DS41F_DSPARK_L0_BROADCAST', '0') == '1'
+ import torch
+ import torch.nn as nn
+ 
+@@ -235,8 +238,16 @@
+                 if getattr(self.config, "vision_n_layers", 0) > 0
+                 else None,
+             )
+-        # Expand to hc_mult copies for hyper-connections ([T, H] -> [T, hc, H]).
+-        hidden_states = inputs_embeds.unsqueeze(-2).repeat(1, self.hc_mult, 1)
++        # DSpark L0 broadcast: pass 2D inputs_embeds to layer 0 for single-read hc_expand + 4x smaller GEMM
++        if (
++            _DS41F_DSPARK_L0_BCAST
++            and len(self.layers) > 0
++            and getattr(self.layers[0], 'hc_attn_fn_broadcast', None) is not None
++            and getattr(self.layers[0], 'engram', None) is None
++        ):
++            hidden_states = inputs_embeds
++        else:
++            hidden_states = inputs_embeds.unsqueeze(-2).repeat(1, self.hc_mult, 1)
+ 
+         residual = post_mix = res_mix = pre_mix = None
+         for layer in self.layers:
+@@ -525,6 +536,20 @@
+                 weight_loader(param, loaded_weight)
+                 loaded_params.add(name)
+ 
++        # DSpark L0 broadcast: pre-sum DSpark layer 0 hc_attn_fn across hc_mult=4 copies
++        if _DS41F_DSPARK_L0_BCAST and len(self.model.layers) > 0:
++            _l0 = self.model.layers[0]
++            if isinstance(_l0, DeepseekV4DecoderLayer) and getattr(_l0, 'engram', None) is None:
++                _bcast = (
++                    _l0.hc_attn_fn.detach()
++                    .view(-1, _l0.hc_mult, _l0.hidden_size)
++                    .sum(dim=1)
++                    .contiguous()
++                )
++                if _l0.hc_attn_fn_broadcast is None:
++                    _l0.hc_attn_fn_broadcast = _bcast
++                else:
++                    _l0.hc_attn_fn_broadcast.copy_(_bcast)
+         logger.info_once("DSpark draft model loaded: %d params", len(loaded_params))
+         return loaded_params
+ 
+--- a/vllm/models/deepseek_v41/nvidia/ops/fused_markov.py
++++ b/vllm/models/deepseek_v41/nvidia/ops/fused_markov.py
+@@ -133,6 +133,8 @@
+     else:
+         winner = tl.argmax(values, axis=0, tie_break_left=True)
+         token = tl.sum(tl.where(p == winner, sums, 0.0)).to(tl.int64)
++    # FusedMarkov bounds guard: clamp token into [0, VOCAB) for padded/invalid/NaN rows
++    token = tl.where(is_valid & (token >= 0) & (token < VOCAB), token, tl.full((), 0, tl.int64))
+     tl.store(draft_tokens_ptr + req * draft_tokens_stride + step, token)
+     r = tl.arange(0, RANK)
+     tl.store(embed_ptr + req * RANK + r, tl.load(embed_weight_ptr + token * RANK + r))
+--- a/vllm/models/deepseek_v41/nvidia/ops/mega_mhc.py
++++ b/vllm/models/deepseek_v41/nvidia/ops/mega_mhc.py
+@@ -2,6 +2,9 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import functools
++import os
++# DeepGEMM mega_mhc aux: allow 1-kernel DeepGEMM mega_mhc on DSpark aux layers
++_DS41F_MEGA_MHC_AUX = os.environ.get('DS41F_MEGA_MHC_AUX', '0') == '1'
+ 
+ import torch
+ 
+@@ -38,7 +41,7 @@
+     return (
+         pre_mix is not None
+         and norm_weight is not None
+-        and not capture_aux
++        and (_DS41F_MEGA_MHC_AUX or not capture_aux)
+         and x.shape[0] <= 1 << 20
+         and is_mega_mhc_supported(x.shape[1], residual.shape[1])
+     )
+--- a/vllm/models/deepseek_v41/nvidia/ops/mhc.py
++++ b/vllm/models/deepseek_v41/nvidia/ops/mhc.py
+@@ -301,7 +301,9 @@
+             norm_weight,
+             norm_eps,
+         )
+-        return *outputs, x.new_empty(0, x.shape[1])
++        # DeepGEMM mega_mhc aux: compute aux as new_residual.mean(dim=1)
++        aux = outputs[0].mean(dim=1) if capture_aux else x.new_empty(0, x.shape[1])
++        return *outputs, aux
+ 
+     return mhc_fused_post_pre_delayed_tilelang(
+         x,

@@ -1,0 +1,650 @@
+--- /dev/null
++++ b/vllm_near_fast_engram.py
+@@ -0,0 +1,616 @@
++
++import ctypes
++import os
++import subprocess
++import time
++import torch
++import triton
++import triton.language as tl
++
++_C_SRC = """
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <omp.h>
++
++static int near_engram_prefill_threads(void) {
++    static int cached = 0;
++    if (cached == 0) {
++        const char* env = getenv("VLLM_NEAR_ENGRAM_OMP_THREADS");
++        int n = env ? atoi(env) : omp_get_max_threads();
++        if (n < 1) n = 1;
++        if (n > 16) n = 16;
++        cached = n;
++    }
++    return cached;
++}
++
++typedef struct {
++    uint64_t key;
++    int32_t val;
++    uint32_t gen;
++} Slot;
++
++typedef struct {
++    Slot* ht;
++    int64_t cap;
++    uint32_t gen;
++    int64_t* ul;
++    uint8_t* uo;
++    int32_t* li;
++    int64_t nt_cap;
++} HeadScratch;
++
++static HeadScratch* g_hs = NULL;
++static int64_t g_nheads = 0;
++
++static inline int64_t align16(int64_t x) {
++    return (x + 15) & ~15LL;
++}
++
++static void ensure_scratch(int64_t total_heads, int64_t nt) {
++    int64_t cap = 64;
++    while (cap < nt * 2) cap <<= 1;
++    if (total_heads > g_nheads) {
++        HeadScratch* nh = (HeadScratch*)calloc((size_t)total_heads, sizeof(HeadScratch));
++        if (g_hs) {
++            memcpy(nh, g_hs, (size_t)g_nheads * sizeof(HeadScratch));
++            free(g_hs);
++        }
++        g_hs = nh;
++        g_nheads = total_heads;
++    }
++    for (int64_t h = 0; h < total_heads; ++h) {
++        HeadScratch* s = &g_hs[h];
++        if (s->cap < cap) {
++            free(s->ht);
++            s->ht = (Slot*)calloc((size_t)cap, sizeof(Slot));
++            s->cap = cap;
++            s->gen = 1;
++        }
++        if (s->nt_cap < nt) {
++            int64_t ncap = nt < 4096 ? 4096 : nt;
++            free(s->ul); free(s->uo); free(s->li);
++            s->ul = (int64_t*)malloc((size_t)ncap * sizeof(int64_t));
++            s->uo = (uint8_t*)malloc((size_t)ncap * sizeof(uint8_t));
++            s->li = (int32_t*)malloc((size_t)ncap * sizeof(int32_t));
++            s->nt_cap = ncap;
++        }
++    }
++}
++
++int32_t probe_unique_pct(
++    const int32_t* ids,
++    int64_t nt, int64_t num_layers, int64_t total_cols,
++    int64_t layer_idx, int64_t hstart,
++    int64_t vstart, int64_t vlen
++) {
++    const int64_t S = 256;
++    if (nt <= S) return 100;
++    const int64_t layer_off = layer_idx * total_cols + hstart;
++    const int64_t row_stride = num_layers * total_cols;
++    uint64_t ht[1024];
++    memset(ht, 0, sizeof(ht));
++    const uint64_t mask = 1023ULL;
++    int64_t uc = 0;
++    for (int64_t i = 0; i < S; ++i) {
++        int64_t t = (i * nt) / S;
++        int64_t id = (int64_t)ids[t * row_stride + layer_off];
++        int64_t loc = id - vstart;
++        uint8_t own = (loc >= 0 && loc < vlen) ? 1 : 0;
++        uint64_t key = own ? ((uint64_t)loc + 2ULL) : 1ULL;
++        uint64_t slot = (key * 11400714819323198485ULL) & mask;
++        while (1) {
++            uint64_t k = ht[slot];
++            if (k == 0) { ht[slot] = key; ++uc; break; }
++            if (k == key) break;
++            slot = (slot + 1) & mask;
++        }
++    }
++    return (int32_t)((uc * 100) / S);
++}
++
++static inline void copy_row(
++    uint8_t* __restrict__ dst_v, uint8_t* __restrict__ dst_s,
++    const uint8_t* __restrict__ w_ptr, const uint8_t* __restrict__ s_ptr,
++    int64_t r, int64_t dim, int64_t nb
++) {
++    memcpy(dst_v, w_ptr + r * dim, (size_t)dim);
++    if (nb == 8) {
++        *(uint64_t*)dst_s = ((const uint64_t*)s_ptr)[r];
++    } else if (nb == 4) {
++        *(uint32_t*)dst_s = ((const uint32_t*)s_ptr)[r];
++    } else {
++        memcpy(dst_s, s_ptr + r * nb, (size_t)nb);
++    }
++}
++
++void gather_direct_2layer(
++    const int32_t* __restrict__ ids,
++    int64_t nt, int64_t num_layers, int64_t total_cols,
++    int64_t dim, int64_t nb, int64_t pf_dist,
++    int64_t l0_idx, int64_t l0_hstart, int64_t l0_heads, int64_t l0_vstart, int64_t l0_vlen,
++    const uint8_t* __restrict__ w0, const uint8_t* __restrict__ s0,
++    uint8_t* __restrict__ ov0, uint8_t* __restrict__ os0, uint8_t* __restrict__ oo0,
++    int64_t l1_idx, int64_t l1_hstart, int64_t l1_heads, int64_t l1_vstart, int64_t l1_vlen,
++    const uint8_t* __restrict__ w1, const uint8_t* __restrict__ s1,
++    uint8_t* __restrict__ ov1, uint8_t* __restrict__ os1, uint8_t* __restrict__ oo1
++) {
++    const int64_t n0 = nt * l0_heads;
++    const int64_t n1 = nt * l1_heads;
++    const int64_t ntot = n0 + n1;
++    const int64_t row_stride = num_layers * total_cols;
++    const int64_t loff[2] = {l0_idx * total_cols + l0_hstart, l1_idx * total_cols + l1_hstart};
++    const int64_t lheads[2] = {l0_heads, l1_heads};
++    const int64_t lvstart[2] = {l0_vstart, l1_vstart};
++    const int64_t lvlen[2] = {l0_vlen, l1_vlen};
++    const uint8_t* lw[2] = {w0, w1};
++    const uint8_t* ls[2] = {s0, s1};
++    uint8_t* lov[2] = {ov0, ov1};
++    uint8_t* los[2] = {os0, os1};
++    uint8_t* loo[2] = {oo0, oo1};
++    const int64_t lbnd[2] = {0, n0};
++    const int64_t lend[2] = {n0, ntot};
++
++    int _nth = (ntot >= 4096) ? near_engram_prefill_threads() : 4;
++    #pragma omp parallel if(ntot >= 256) num_threads(_nth)
++    {
++        int tid = omp_get_thread_num();
++        int nth = omp_get_num_threads();
++        int64_t chunk = (ntot + nth - 1) / nth;
++        int64_t gstart = (int64_t)tid * chunk;
++        int64_t gend = gstart + chunk;
++        if (gend > ntot) gend = ntot;
++
++        for (int L = 0; L < 2; ++L) {
++            int64_t s = gstart > lbnd[L] ? gstart : lbnd[L];
++            int64_t e = gend < lend[L] ? gend : lend[L];
++            if (s >= e) continue;
++            int64_t ls_idx = s - lbnd[L];
++            int64_t le_idx = e - lbnd[L];
++            const int64_t heads = lheads[L];
++            const int64_t off_l = loff[L];
++            const int64_t vs = lvstart[L];
++            const int64_t vl = lvlen[L];
++            const uint8_t* w_ptr = lw[L];
++            const uint8_t* s_ptr = ls[L];
++            uint8_t* out_v = lov[L];
++            uint8_t* out_s = los[L];
++            uint8_t* out_o = loo[L];
++
++            int64_t t = ls_idx / heads;
++            int64_t h = ls_idx - t * heads;
++            int64_t pf = ls_idx + pf_dist;
++            int64_t pt = pf < le_idx ? (pf / heads) : 0;
++            int64_t ph = pf < le_idx ? (pf - pt * heads) : 0;
++
++            int64_t prime_end = ls_idx + pf_dist;
++            if (prime_end > le_idx) prime_end = le_idx;
++            int64_t wt = t, wh = h;
++            for (int64_t p = ls_idx; p < prime_end; ++p) {
++                int64_t ploc = (int64_t)ids[wt * row_stride + off_l + wh] - vs;
++                if ((uint64_t)ploc < (uint64_t)vl) {
++                    __builtin_prefetch(w_ptr + ploc * dim, 0, 0);
++                    if (dim > 64) __builtin_prefetch(w_ptr + ploc * dim + 64, 0, 0);
++                    __builtin_prefetch(s_ptr + ploc * nb, 0, 0);
++                }
++                if (++wh == heads) { wh = 0; ++wt; }
++            }
++
++            for (int64_t idx = ls_idx; idx < le_idx; ++idx) {
++                if (pf < le_idx) {
++                    int64_t ploc = (int64_t)ids[pt * row_stride + off_l + ph] - vs;
++                    if ((uint64_t)ploc < (uint64_t)vl) {
++                        __builtin_prefetch(w_ptr + ploc * dim, 0, 0);
++                        if (dim > 64) __builtin_prefetch(w_ptr + ploc * dim + 64, 0, 0);
++                        __builtin_prefetch(s_ptr + ploc * nb, 0, 0);
++                    }
++                    ++pf;
++                    if (++ph == heads) { ph = 0; ++pt; }
++                }
++                int64_t loc = (int64_t)ids[t * row_stride + off_l + h] - vs;
++                if ((uint64_t)loc < (uint64_t)vl) {
++                    copy_row(out_v + idx * dim, out_s + idx * nb, w_ptr, s_ptr, loc, dim, nb);
++                    out_o[idx] = 1;
++                } else {
++                    out_o[idx] = 0;
++                }
++                if (++h == heads) { h = 0; ++t; }
++            }
++        }
++    }
++}
++
++void gather_dedup_2layer(
++    const int32_t* __restrict__ ids,
++    int64_t nt, int64_t num_layers, int64_t total_cols,
++    int64_t dim, int64_t nb, int64_t pf_dist,
++    int64_t l0_idx, int64_t l0_hstart, int64_t l0_heads, int64_t l0_vstart, int64_t l0_vlen,
++    const uint8_t* __restrict__ w0, const uint8_t* __restrict__ s0,
++    int64_t l1_idx, int64_t l1_hstart, int64_t l1_heads, int64_t l1_vstart, int64_t l1_vlen,
++    const uint8_t* __restrict__ w1, const uint8_t* __restrict__ s1,
++    uint8_t* __restrict__ pin_base,
++    int64_t* __restrict__ out_meta /* [11]: i0,v0,s0,o0,u0, i1,v1,s1,o1,u1, total_bytes */
++) {
++    const int64_t tot_h = l0_heads + l1_heads;
++    ensure_scratch(tot_h, nt);
++    const int64_t row_stride = num_layers * total_cols;
++    int64_t head_u[128];
++    int64_t head_base[128];
++
++    #pragma omp parallel for schedule(static) if(tot_h > 1) num_threads(near_engram_prefill_threads())
++    for (int64_t gh = 0; gh < tot_h; ++gh) {
++        int is1 = (gh >= l0_heads);
++        int64_t h = is1 ? (gh - l0_heads) : gh;
++        int64_t loff = is1 ? (l1_idx * total_cols + l1_hstart) : (l0_idx * total_cols + l0_hstart);
++        int64_t vs = is1 ? l1_vstart : l0_vstart;
++        int64_t vl = is1 ? l1_vlen : l0_vlen;
++
++        HeadScratch* hs = &g_hs[gh];
++        uint32_t gen = ++hs->gen;
++        if (gen == 0) {
++            memset(hs->ht, 0, (size_t)hs->cap * sizeof(Slot));
++            gen = hs->gen = 1;
++        }
++        Slot* ht = hs->ht;
++        const uint64_t mask = (uint64_t)(hs->cap - 1);
++        int64_t* ul = hs->ul;
++        uint8_t* uo = hs->uo;
++        int32_t* li = hs->li;
++        int64_t uc = 0;
++        const int32_t* col_base = ids + loff + h;
++        for (int64_t t = 0; t < nt; ++t) {
++            int64_t loc = (int64_t)col_base[t * row_stride] - vs;
++            uint8_t own = ((uint64_t)loc < (uint64_t)vl) ? 1 : 0;
++            uint64_t key = own ? ((uint64_t)loc + 2ULL) : 1ULL;
++            uint64_t slot = (key * 11400714819323198485ULL) & mask;
++            while (1) {
++                if (ht[slot].gen != gen) {
++                    int32_t u = (int32_t)uc++;
++                    ht[slot].key = key;
++                    ht[slot].val = u;
++                    ht[slot].gen = gen;
++                    ul[u] = own ? loc : 0;
++                    uo[u] = own;
++                    li[t] = u;
++                    break;
++                }
++                if (ht[slot].key == key) {
++                    li[t] = ht[slot].val;
++                    break;
++                }
++                slot = (slot + 1) & mask;
++            }
++        }
++        head_u[gh] = uc;
++    }
++
++    int64_t u0 = 0, u1 = 0;
++    for (int64_t h = 0; h < l0_heads; ++h) { head_base[h] = u0; u0 += head_u[h]; }
++    for (int64_t h = 0; h < l1_heads; ++h) { head_base[l0_heads + h] = u1; u1 += head_u[l0_heads + h]; }
++
++    const int64_t n0 = nt * l0_heads;
++    const int64_t n1 = nt * l1_heads;
++    const int64_t off_i0 = 0;
++    const int64_t off_i1 = align16(off_i0 + n0 * 4);
++    const int64_t off_v0 = align16(off_i1 + n1 * 4);
++    const int64_t off_v1 = align16(off_v0 + u0 * dim);
++    const int64_t off_s0 = align16(off_v1 + u1 * dim);
++    const int64_t off_s1 = align16(off_s0 + u0 * nb);
++    const int64_t off_o0 = align16(off_s1 + u1 * nb);
++    const int64_t off_o1 = align16(off_o0 + u0);
++    const int64_t total_bytes = align16(off_o1 + u1);
++
++    #pragma omp parallel for schedule(static) if(tot_h > 1) num_threads(near_engram_prefill_threads())
++    for (int64_t gh = 0; gh < tot_h; ++gh) {
++        int is1 = (gh >= l0_heads);
++        int64_t h = is1 ? (gh - l0_heads) : gh;
++        int64_t heads = is1 ? l1_heads : l0_heads;
++        const uint8_t* w_ptr = is1 ? w1 : w0;
++        const uint8_t* s_ptr = is1 ? s1 : s0;
++        uint8_t* ov = pin_base + (is1 ? off_v1 : off_v0);
++        uint8_t* os = pin_base + (is1 ? off_s1 : off_s0);
++        uint8_t* oo = pin_base + (is1 ? off_o1 : off_o0);
++        int32_t* oinv = (int32_t*)(pin_base + (is1 ? off_i1 : off_i0));
++
++        HeadScratch* hs = &g_hs[gh];
++        int64_t base = head_base[gh];
++        int64_t uc = head_u[gh];
++        const int64_t* ul = hs->ul;
++        const uint8_t* uo = hs->uo;
++        const int32_t* li = hs->li;
++
++        int64_t prime_end = uc < pf_dist ? uc : pf_dist;
++        for (int64_t p = 0; p < prime_end; ++p) {
++            if (uo[p]) {
++                int64_t pr = ul[p];
++                __builtin_prefetch(w_ptr + pr * dim, 0, 0);
++                if (dim > 64) __builtin_prefetch(w_ptr + pr * dim + 64, 0, 0);
++                __builtin_prefetch(s_ptr + pr * nb, 0, 0);
++            }
++        }
++        for (int64_t u = 0; u < uc; ++u) {
++            if (u + pf_dist < uc && uo[u + pf_dist]) {
++                int64_t pr = ul[u + pf_dist];
++                __builtin_prefetch(w_ptr + pr * dim, 0, 0);
++                if (dim > 64) __builtin_prefetch(w_ptr + pr * dim + 64, 0, 0);
++                __builtin_prefetch(s_ptr + pr * nb, 0, 0);
++            }
++            int64_t dst = base + u;
++            if (uo[u]) {
++                copy_row(ov + dst * dim, os + dst * nb, w_ptr, s_ptr, ul[u], dim, nb);
++                oo[dst] = 1;
++            } else {
++                oo[dst] = 0;
++            }
++        }
++        int32_t b32 = (int32_t)base;
++        for (int64_t t = 0; t < nt; ++t) {
++            oinv[t * heads + h] = b32 + li[t];
++        }
++    }
++
++    out_meta[0] = off_i0; out_meta[1] = off_v0; out_meta[2] = off_s0; out_meta[3] = off_o0; out_meta[4] = u0;
++    out_meta[5] = off_i1; out_meta[6] = off_v1; out_meta[7] = off_s1; out_meta[8] = off_o1; out_meta[9] = u1;
++    out_meta[10] = total_bytes;
++}
++"""
++
++_LIB = None
++
++
++def get_lib():
++    global _LIB
++    if _LIB is not None:
++        return _LIB
++    so_path = f"/tmp/libnear_engram_gather_v3b_{os.getpid()}.so"
++    c_path = f"/tmp/libnear_engram_gather_v3b_{os.getpid()}.c"
++    with open(c_path, "w") as f:
++        f.write(_C_SRC)
++    subprocess.run(
++        ["gcc", "-O3", "-march=native", "-fopenmp", "-shared", "-fPIC", c_path, "-o", so_path],
++        check=True,
++    )
++    os.remove(c_path)
++    lib = ctypes.CDLL(so_path)
++    p = ctypes.c_void_p
++    i64 = ctypes.c_int64
++    lib.probe_unique_pct.argtypes = [p, i64, i64, i64, i64, i64, i64, i64]
++    lib.probe_unique_pct.restype = ctypes.c_int32
++    lib.gather_direct_2layer.argtypes = [
++        p, i64, i64, i64, i64, i64, i64,
++        i64, i64, i64, i64, i64, p, p, p, p, p,
++        i64, i64, i64, i64, i64, p, p, p, p, p,
++    ]
++    lib.gather_direct_2layer.restype = None
++    lib.gather_dedup_2layer.argtypes = [
++        p, i64, i64, i64, i64, i64, i64,
++        i64, i64, i64, i64, i64, p, p,
++        i64, i64, i64, i64, i64, p, p,
++        p, p,
++    ]
++    lib.gather_dedup_2layer.restype = None
++    _LIB = lib
++    return lib
++
++
++@triton.jit
++def _fused_dequant_2layer_br_kernel(
++    buf_fp8, buf_u8, buf_i32,
++    v0_off, s0_off, o0_off, i0_off4, out0_ptr, n0,
++    v1_off, s1_off, o1_off, i1_off4, out1_ptr, n1,
++    DIM: tl.constexpr,
++    BLOCK: tl.constexpr,
++    NB: tl.constexpr,
++    BLOCK_R: tl.constexpr,
++    HAS_INV: tl.constexpr,
++):
++    pid = tl.program_id(0).to(tl.int64)
++    n0_blocks = (n0 + BLOCK_R - 1) // BLOCK_R
++    offs_r = tl.arange(0, BLOCK_R).to(tl.int64)
++    offs_d = tl.arange(0, DIM).to(tl.int64)
++    if pid < n0_blocks:
++        rows = pid * BLOCK_R + offs_r
++        rmask = rows < n0
++        if HAS_INV:
++            src_rows = tl.load(buf_i32 + i0_off4 + rows, mask=rmask, other=0).to(tl.int64)
++        else:
++            src_rows = rows
++        own = tl.load(buf_u8 + o0_off + src_rows, mask=rmask, other=0)[:, None]
++        v_f32 = tl.load(buf_fp8 + v0_off + src_rows[:, None] * DIM + offs_d[None, :], mask=rmask[:, None], other=0.0).to(tl.float32)
++        s_u8 = tl.load(buf_u8 + s0_off + src_rows[:, None] * NB + (offs_d[None, :] // BLOCK), mask=rmask[:, None], other=0)
++        s_u32 = s_u8.to(tl.uint32)
++        scale_u32 = tl.where(s_u32 == 0, tl.full([BLOCK_R, DIM], 0x00400000, tl.uint32), s_u32 << 23)
++        scale_f32 = scale_u32.to(tl.float32, bitcast=True)
++        deq = tl.where(own != 0, v_f32 * scale_f32, 0.0)
++        tl.store(out0_ptr + rows[:, None] * DIM + offs_d[None, :], deq.to(tl.bfloat16), mask=rmask[:, None])
++    else:
++        rows = (pid - n0_blocks) * BLOCK_R + offs_r
++        rmask = rows < n1
++        if HAS_INV:
++            src_rows = tl.load(buf_i32 + i1_off4 + rows, mask=rmask, other=0).to(tl.int64)
++        else:
++            src_rows = rows
++        own = tl.load(buf_u8 + o1_off + src_rows, mask=rmask, other=0)[:, None]
++        v_f32 = tl.load(buf_fp8 + v1_off + src_rows[:, None] * DIM + offs_d[None, :], mask=rmask[:, None], other=0.0).to(tl.float32)
++        s_u8 = tl.load(buf_u8 + s1_off + src_rows[:, None] * NB + (offs_d[None, :] // BLOCK), mask=rmask[:, None], other=0)
++        s_u32 = s_u8.to(tl.uint32)
++        scale_u32 = tl.where(s_u32 == 0, tl.full([BLOCK_R, DIM], 0x00400000, tl.uint32), s_u32 << 23)
++        scale_f32 = scale_u32.to(tl.float32, bitcast=True)
++        deq = tl.where(own != 0, v_f32 * scale_f32, 0.0)
++        tl.store(out1_ptr + rows[:, None] * DIM + offs_d[None, :], deq.to(tl.bfloat16), mask=rmask[:, None])
++
++
++def _align16(x: int) -> int:
++    return (x + 15) & ~15
++
++
++def _plain_copy_(dst: torch.Tensor, src: torch.Tensor) -> None:
++    try:
++        from vllm.v1 import conf_compute_utils as _cc
++        _cc._orig_copy_(dst, src, non_blocking=True)
++    except Exception:
++        dst.copy_(src, non_blocking=True)
++
++
++_ST = {
++    "pin": None,
++    "dev": None,
++    "steps": 0,
++    "infwd_steps": 0,
++    "dedup_steps": 0,
++    "dedup_skipped": 0,
++    "dedup_u": 0,
++    "dedup_n": 0,
++    "c_time_s": 0.0,
++    "h2d_time_s": 0.0,
++    "deq_time_s": 0.0,
++}
++
++
++def fast_stage(hashes_cpu: torch.Tensor, engrams: list, device: torch.device, infwd: bool = False) -> bool:
++    nt = int(hashes_cpu.shape[0])
++    if nt == 0 or not engrams:
++        return True
++    if len(engrams) != 2 or hashes_cpu.ndim != 3:
++        return False
++    if hashes_cpu.dtype != torch.int32 or not hashes_cpu.is_contiguous():
++        hashes_cpu = hashes_cpu.to(torch.int32).contiguous()
++    num_layers = int(hashes_cpu.shape[1])
++    total_cols = int(hashes_cpu.shape[2])
++
++    e0, e1 = engrams[0], engrams[1]
++    t0_, t1_ = e0.embed_tokens, e1.embed_tokens
++    dim0 = t0_.dim
++    blk0 = t0_.block_size
++    for e, t_ in ((e0, t0_), (e1, t1_)):
++        heads = min(t_.head_start + t_.part_n_hash_cols, t_.n_hash_cols) - t_.head_start
++        if heads != t_.part_n_hash_cols or heads > 64 or t_.dim != dim0 or t_.block_size != blk0:
++            return False
++        if e.staged_rows.shape[0] < nt or e.staged_rows.dtype != torch.bfloat16 or not e.staged_rows.is_contiguous():
++            return False
++
++    lib = get_lib()
++    ids_ptr = hashes_cpu.data_ptr()
++    pf_dist = int(os.environ.get("VLLM_NEAR_ENGRAM_PF_DIST", "24"))
++
++    dedup_enabled = os.environ.get("VLLM_NEAR_ENGRAM_DEDUP", "1") == "1"
++    dedup_min_nt = int(os.environ.get("VLLM_NEAR_ENGRAM_DEDUP_MIN_NT", "512"))
++    dedup_decode = os.environ.get("VLLM_NEAR_ENGRAM_DEDUP_DECODE", "0") == "1"
++    want_dedup = dedup_enabled and (infwd or dedup_decode) and nt >= dedup_min_nt
++    use_dedup = False
++    if want_dedup:
++        max_pct = int(os.environ.get("VLLM_NEAR_ENGRAM_DEDUP_MAX_PCT", "85"))
++        pct_probe = int(lib.probe_unique_pct(
++            ids_ptr, nt, num_layers, total_cols,
++            int(e0.layer_hash_index), int(t0_.head_start),
++            int(t0_.vocab_start_idx), int(t0_.part_num_embeddings),
++        ))
++        if pct_probe <= max_pct:
++            use_dedup = True
++        else:
++            _ST["dedup_skipped"] += 1
++
++    nb = dim0 // blk0
++    h0, h1 = int(t0_.part_n_hash_cols), int(t1_.part_n_hash_cols)
++    n0, n1 = nt * h0, nt * h1
++    worst = (
++        _align16(n0 * dim0) + _align16(n1 * dim0)
++        + _align16(n0 * nb) + _align16(n1 * nb)
++        + _align16(n0) + _align16(n1)
++        + (_align16(n0 * 4) + _align16(n1 * 4) if use_dedup else 0)
++        + 4096
++    )
++    cap_need = _align16(max(worst, 1 << 25))
++    if _ST["pin"] is None or _ST["pin"].numel() < cap_need:
++        _ST["pin"] = torch.empty(cap_need, dtype=torch.uint8, pin_memory=True)
++    if _ST["dev"] is None or _ST["dev"].numel() < cap_need or _ST["dev"].device != device:
++        _ST["dev"] = torch.empty(cap_need, dtype=torch.uint8, device=device)
++
++    pin = _ST["pin"]
++    dev = _ST["dev"]
++    pin_base = pin.data_ptr()
++
++    w0_cpu, s0_cpu = (t0_._shared_memory.weight, t0_._shared_memory.weight_scale_inv) if t0_._shared_memory is not None else (t0_.weight.data, t0_.weight_scale_inv.data)
++    w1_cpu, s1_cpu = (t1_._shared_memory.weight, t1_._shared_memory.weight_scale_inv) if t1_._shared_memory is not None else (t1_.weight.data, t1_.weight_scale_inv.data)
++
++    t_c0 = time.perf_counter()
++    if use_dedup:
++        meta_arr = (ctypes.c_int64 * 11)()
++        lib.gather_dedup_2layer(
++            ids_ptr, nt, num_layers, total_cols, int(dim0), int(nb), pf_dist,
++            int(e0.layer_hash_index), int(t0_.head_start), h0, int(t0_.vocab_start_idx), int(t0_.part_num_embeddings),
++            w0_cpu.data_ptr(), s0_cpu.data_ptr(),
++            int(e1.layer_hash_index), int(t1_.head_start), h1, int(t1_.vocab_start_idx), int(t1_.part_num_embeddings),
++            w1_cpu.data_ptr(), s1_cpu.data_ptr(),
++            pin_base, ctypes.byref(meta_arr),
++        )
++        i0_off, v0_off, s0_off, o0_off, u0 = meta_arr[0], meta_arr[1], meta_arr[2], meta_arr[3], meta_arr[4]
++        i1_off, v1_off, s1_off, o1_off, u1 = meta_arr[5], meta_arr[6], meta_arr[7], meta_arr[8], meta_arr[9]
++        off = int(meta_arr[10])
++        _ST["dedup_u"] += int(u0 + u1)
++        _ST["dedup_n"] += int(n0 + n1)
++    else:
++        v0_off = 0
++        v1_off = _align16(v0_off + n0 * dim0)
++        s0_off = _align16(v1_off + n1 * dim0)
++        s1_off = _align16(s0_off + n0 * nb)
++        o0_off = _align16(s1_off + n1 * nb)
++        o1_off = _align16(o0_off + n0)
++        off = _align16(o1_off + n1)
++        i0_off = i1_off = 0
++        lib.gather_direct_2layer(
++            ids_ptr, nt, num_layers, total_cols, int(dim0), int(nb), pf_dist,
++            int(e0.layer_hash_index), int(t0_.head_start), h0, int(t0_.vocab_start_idx), int(t0_.part_num_embeddings),
++            w0_cpu.data_ptr(), s0_cpu.data_ptr(), pin_base + v0_off, pin_base + s0_off, pin_base + o0_off,
++            int(e1.layer_hash_index), int(t1_.head_start), h1, int(t1_.vocab_start_idx), int(t1_.part_num_embeddings),
++            w1_cpu.data_ptr(), s1_cpu.data_ptr(), pin_base + v1_off, pin_base + s1_off, pin_base + o1_off,
++        )
++
++    t_c1 = time.perf_counter()
++    _plain_copy_(dev[:off], pin[:off])
++    t_h2d = time.perf_counter()
++
++    dev_fp8 = dev.view(torch.float8_e4m3fn)
++    dev_i32 = dev.view(torch.int32)
++    block_r = 4
++    grid_n = ((n0 + block_r - 1) // block_r) + ((n1 + block_r - 1) // block_r)
++    _fused_dequant_2layer_br_kernel[(grid_n,)](
++        dev_fp8, dev, dev_i32,
++        v0_off, s0_off, o0_off, i0_off >> 2, e0.staged_rows[:nt], n0,
++        v1_off, s1_off, o1_off, i1_off >> 2, e1.staged_rows[:nt], n1,
++        DIM=dim0, BLOCK=blk0, NB=nb, BLOCK_R=block_r, HAS_INV=use_dedup,
++        num_warps=4,
++    )
++
++    t_deq = time.perf_counter()
++    port = os.environ.get("DS_PORT", "19100")
++    if not infwd:
++        _ST["steps"] += 1
++        _ST["c_time_s"] += (t_c1 - t_c0)
++        _ST["h2d_time_s"] += (t_h2d - t_c1)
++        _ST["deq_time_s"] += (t_deq - t_h2d)
++        if _ST["steps"] in (1, 1000) or (_ST["steps"] % 5000 == 0):
++            if port == "19100" or _ST["steps"] == 1:
++                st = _ST["steps"]
++                print(
++                    f"NEAR fast_engram_v3 decode [port={port}]: "
++                    f"steps={st} avg_c={_ST['c_time_s']/st*1e6:.0f}us "
++                    f"avg_h2d={_ST['h2d_time_s']/st*1e6:.0f}us avg_deq={_ST['deq_time_s']/st*1e6:.0f}us",
++                    flush=True,
++                )
++    else:
++        _ST["infwd_steps"] += 1
++        if use_dedup:
++            _ST["dedup_steps"] += 1
++        if _ST["infwd_steps"] in (1, 20) or (_ST["infwd_steps"] % 100 == 0):
++            if port == "19100" or _ST["infwd_steps"] == 1:
++                pct = 100.0 * _ST["dedup_u"] / max(1, _ST["dedup_n"])
++                print(
++                    f"NEAR fast_engram_v3 infwd [port={port}]: "
++                    f"steps={_ST['infwd_steps']} dedup={_ST['dedup_steps']} skip={_ST['dedup_skipped']} "
++                    f"dedup_unique={pct:.1f}% (last nt={nt} mode={'dedup' if use_dedup else 'direct'} "
++                    f"c={(t_c1-t_c0)*1e3:.2f}ms h2d={(t_h2d-t_c1)*1e3:.2f}ms deq={(t_deq-t_h2d)*1e3:.2f}ms)",
++                    flush=True,
++                )
++    return True
+--- a/vllm/models/deepseek_v41/common/engram.py
++++ b/vllm/models/deepseek_v41/common/engram.py
+@@ -2124,7 +2124,28 @@
+                     "prestage" if key == "chk" else "in-forward", c[0], lim, c[1], c[2], c[3])
+ 
+ 
++# ---- NEAR fast C+Triton Engram stage ----
+ def near_packed_stage(hashes_cpu: torch.Tensor, engrams: list, device: torch.device, infwd: bool = False) -> None:
++    if os.environ.get("VLLM_NEAR_ENGRAM_FAST_C_TRITON") == "1":
++        if __import__("vllm_near_fast_engram").fast_stage(hashes_cpu, engrams, device, infwd=infwd):
++            for _eg in engrams:
++                if _eg._prefetch_done is not None:
++                    _eg._prefetch_done.record(torch.cuda.current_stream())
++            if infwd:
++                if _near_packed["chk_fwd"][0] < _NEAR_PACKED_CHECK_FWD:
++                    try:
++                        _near_packed_check(hashes_cpu, engrams, "chk_fwd")
++                    except Exception as e:
++                        logger.error("NEAR packed upload check failed: %s", type(e).__name__)
++                        _near_packed["chk_fwd"][0] = _NEAR_PACKED_CHECK_FWD
++            else:
++                if _near_packed["chk"][0] < _NEAR_PACKED_CHECK:
++                    try:
++                        _near_packed_check(hashes_cpu, engrams)
++                    except Exception as e:
++                        logger.error("NEAR packed upload check failed: %s", type(e).__name__)
++                        _near_packed["chk"][0] = _NEAR_PACKED_CHECK
++            return
+     """Stage every prestaged Engram layer's rows for this step with one pinned buffer and one H2D. The next step's
+     host sync on the hashes orders the buffer's reuse after this copy (same stream)."""
+     s = _near_packed
