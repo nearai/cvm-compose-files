@@ -30,6 +30,19 @@ CI derives the name from the rendered file (`ci/checks/names.py`); paths in `ci/
   fetches the same repo at the same `--revision`. Env names `UPPER_SNAKE`.
 - Comment wording follows [docs.md](docs.md).
 
+## Instances and registrars
+An instance is one engine set and everything only for it: router, proxy, registrar and its own published ports.
+A deployment stops the registrar to take the instance out of rotation, updates the rest and starts the registrar
+again. Each instance has its own registrar, also when a file serves several models. `ci/checks/registrar.py` requires:
+- `registrar.stop`: `stop_grace_period` of 90 s or more; a TERM trap and an unregister; no foreground sleep over 10 s
+  before the stop. The script unregisters again after 35 s, one sync interval of the proxies later.
+- `registrar.health`: the health check reads `/tmp/registrar_registered`, which the script sets to the time of each
+  successful registration and to 0 when it unregisters. The first registration follows a 2xx answer to a real request.
+- `registrar.busy`: 503, a dropped connection or a timeout counts as busy only when `/healthz` is good.
+- `registrar.instance`: a proxy has one backend, an engine or its router, and a registrar one instance.
+
+New files follow the rules. `registrar_pending_files` in `ci/data/services.allow.json` only shrinks.
+
 ## Port-block stacks
 A stack whose external ports are a block starting at `HOST_PORT_BASE` (HTTP at +0, TLS at +44, or the explicit
 `HOST_HTTP_PORT` and `HOST_TLS_PORT`) is listed under `port_block_files` in `ci/data/services.allow.json`:
