@@ -1,5 +1,5 @@
 # z-ai/glm-5.3-flash | vLLM | P/D disaggregation, 2 pairs per host
-# Pair A prefill GPUs 0-1, decode 2-3. Pair B prefill 4-5, decode 6-7. Edit pairs together with router and scrape jobs.
+# Pair A prefill GPUs 0-1, decode 2-3. Pair B prefill 4-5, decode 6-7. Edit pairs together with router, proxy, registrar and scrape jobs.
 x-logging-conf: &logging-conf
   driver: "json-file"
   options:
@@ -67,12 +67,16 @@ services:
     image: nginx@sha256:9e596d26590907ed433eb53c83c4016038025d4e004b15922786ba85c8957264
     container_name: nginx
     depends_on:
-      proxy-glm53:
+      proxy-glm53-a:
+        condition: service_started
+      proxy-glm53-b:
         condition: service_started
     command: /bin/sh -c 'certs="/etc/letsencrypt/live/completions.near.ai/fullchain.pem"; last=$$(stat -L -c %Y $$certs 2>/dev/null); while :; do sleep 60; cur=$$(stat -L -c %Y $$certs 2>/dev/null); if [ -n "$$cur" ] && [ "$$cur" != "$$last" ]; then last=$$cur; echo "certs changed, reloading nginx"; nginx -s reload; fi; done & while :; do sleep 6h; nginx -s reload; done & nginx -g "daemon off;"'
     ports:
       - "8000:8000"
       - "8444:443"
+      - "8001:8001"
+      - "8002:8002"
     volumes:
       - certs:/etc/letsencrypt:ro
     configs:
@@ -84,17 +88,20 @@ services:
     labels:
       com.datadoghq.ad.logs: '[{"source":"nginx","service":"nginx","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-w4afp8-2xpd-dp2ep2-nixl-mtp3-prefix-cc"]}]'
 
-  model-proxy-registrar:
+  model-proxy-registrar-a: &glm53-registrar
     image: curlimages/curl@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17
-    container_name: model-proxy-registrar
+    container_name: model-proxy-registrar-a
     entrypoint: ["sh", "/register.sh"]
     restart: unless-stopped
+    # Room to unregister, wait out the proxies' 30 s sync and unregister again.
+    stop_grace_period: 90s
+    # Green only while the last successful registration is recent. The start period covers model loading.
     healthcheck:
-      test: ["CMD-SHELL", "[ $$(( $$(date +%s) - $$(cat /tmp/registrar_alive 2>/dev/null || echo 0) )) -lt 180 ]"]
-      interval: 30s
+      test: ["CMD-SHELL", "[ $$(( $$(date +%s) - $$(cat /tmp/registrar_registered 2>/dev/null || echo 0) )) -lt 180 ]"]
+      interval: 10s
       timeout: 10s
-      retries: 3
-      start_period: 1800s
+      retries: 2
+      start_period: 3600s
     environment:
       - HOST_IP=${HOST_IP}
       - HTTP_PORT=${HTTP_PORT:-8000}
@@ -107,57 +114,64 @@ services:
         mode: 0755
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"model-proxy-registrar","service":"model-proxy-registrar","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-w4afp8-2xpd-dp2ep2-nixl-mtp3-prefix-cc"]}]'
+      com.datadoghq.ad.logs: '[{"source":"model-proxy-registrar","service":"model-proxy-registrar-a","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-w4afp8-2xpd-dp2ep2-nixl-mtp3-prefix-cc"]}]'
 
-  proxy-glm53:
+  # Same script, for pair B's published ports.
+  model-proxy-registrar-b:
+    <<: *glm53-registrar
+    container_name: model-proxy-registrar-b
+    environment:
+      - HOST_IP=${HOST_IP}
+      - HTTP_PORT=8001
+      - TLS_PORT=8002
+      - MODEL_PROXY_TOKEN=${MODEL_PROXY_TOKEN}
+      - PROXY_TOKEN=${PROXY_TOKEN}
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"model-proxy-registrar","service":"model-proxy-registrar-b","tags":["model:z-ai/glm-5.3-flash","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-w4afp8-2xpd-dp2ep2-nixl-mtp3-prefix-cc"]}]'
+
+  proxy-glm53-a:
     <<: *vllm-proxy-common
-    container_name: proxy-glm53
+    container_name: proxy-glm53-a
     networks:
       - default
       - engine-glm53-a
-      - engine-glm53-b
     depends_on:
       engine-egress-probe:
         condition: service_completed_successfully
       pd-router-glm53-a:
         condition: service_started
-      pd-router-glm53-b:
-        condition: service_started
-    environment:
-      - NVIDIA_VISIBLE_DEVICES=all
-      - CLOUD_API_URL=https://cloud-api.near.ai
-      - CLOUD_API_USAGE_TOKEN=${CLOUD_API_USAGE_TOKEN}
-      - COMPOSE_MANAGER_URL=http://compose-manager:8080
-      - LOG_FORMAT=json
-      - MODEL_NAME=z-ai/glm-5.3-flash
-      - VLLM_PROXY_STRICT_REQUEST_MODEL=1
-      - VLLM_PROXY_PRIORITY_LOWER_FIRST=1
-      - OHTTP_ENABLED=true
-      - TOKEN=${PROXY_TOKEN}${PROXY_TOKEN_NEXT:+,${PROXY_TOKEN_NEXT}}
-      - VLLM_BACKEND_URLS=http://pd-router-glm53-a:9200,http://pd-router-glm53-b:9201
-      - VLLM_BACKEND_CONVERSATION_AFFINITY=1
-      - VLLM_BACKEND_AFFINITY_MAX_IMBALANCE=64
-      # Per pair (one pd-router = one backend); keep at or below the engines' --max-num-seqs.
-      - VLLM_BACKEND_MAX_INFLIGHT=64
-      - VLLM_PROXY_MAX_REQUEST_SIZE=104857600
-      - VLLM_PROXY_POOL_IDLE_TIMEOUT_SECS=3
-      - TLS_CERT_PATH=/etc/letsencrypt/live/completions.near.ai/fullchain.pem
-      - USE_NV_ATTESTATION_SDK=true
-      - WEB_CONTEXT_SEARCH_URL=https://api.search.brave.com/res/v1/llm/context
-      - WEB_CONTEXT_SEARCH_API_KEY=${WEB_CONTEXT_SEARCH_API_KEY}
-      - VLLM_PROXY_INLINE_MEDIA=${VLLM_PROXY_INLINE_MEDIA:-1}
-      - VLLM_PROXY_REJECTED_CONTENT_PART_TYPES=${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}
-      - VLLM_PROXY_DISABLED_ROUTES=/v1/embeddings,/v1/rerank,/v1/score,/v1/privacy/classify,/v1/images/generations,/v1/images/edits,/v1/audio/transcriptions
-      - REPLICA_STATE_REDIS_URL=${REPLICA_STATE_REDIS_URL:-}
-      - REPLICA_STATE_REDIS_CA_CERT=${REPLICA_STATE_REDIS_CA_CERT:-}
-      - REPLICA_STATE_HOST_ID=${CVM_HOST:-}
-    labels:
+    environment: &glm53-proxy-env
+      NVIDIA_VISIBLE_DEVICES: all
+      CLOUD_API_URL: https://cloud-api.near.ai
+      CLOUD_API_USAGE_TOKEN: "${CLOUD_API_USAGE_TOKEN}"
+      COMPOSE_MANAGER_URL: http://compose-manager:8080
+      LOG_FORMAT: json
+      MODEL_NAME: z-ai/glm-5.3-flash
+      VLLM_PROXY_STRICT_REQUEST_MODEL: "1"
+      VLLM_PROXY_PRIORITY_LOWER_FIRST: "1"
+      OHTTP_ENABLED: "true"
+      TOKEN: "${PROXY_TOKEN}${PROXY_TOKEN_NEXT:+,${PROXY_TOKEN_NEXT}}"
+      # Per proxy, which fronts one pd-router; keep at or below the engines' --max-num-seqs.
+      VLLM_BACKEND_MAX_INFLIGHT: "64"
+      VLLM_PROXY_MAX_REQUEST_SIZE: "104857600"
+      VLLM_PROXY_POOL_IDLE_TIMEOUT_SECS: "3"
+      TLS_CERT_PATH: /etc/letsencrypt/live/completions.near.ai/fullchain.pem
+      USE_NV_ATTESTATION_SDK: "true"
+      WEB_CONTEXT_SEARCH_URL: https://api.search.brave.com/res/v1/llm/context
+      WEB_CONTEXT_SEARCH_API_KEY: "${WEB_CONTEXT_SEARCH_API_KEY}"
+      VLLM_PROXY_INLINE_MEDIA: "${VLLM_PROXY_INLINE_MEDIA:-1}"
+      VLLM_PROXY_REJECTED_CONTENT_PART_TYPES: "${VLLM_PROXY_REJECTED_CONTENT_PART_TYPES:-video_url}"
+      VLLM_PROXY_DISABLED_ROUTES: /v1/embeddings,/v1/rerank,/v1/score,/v1/privacy/classify,/v1/images/generations,/v1/images/edits,/v1/audio/transcriptions
+      REPLICA_STATE_REDIS_URL: "${REPLICA_STATE_REDIS_URL:-}"
+      REPLICA_STATE_REDIS_CA_CERT: "${REPLICA_STATE_REDIS_CA_CERT:-}"
+      VLLM_BACKEND_URLS: http://pd-router-glm53-a:9200
+      REPLICA_STATE_HOST_ID: "${CVM_HOST:+${CVM_HOST}-a}"
+    labels: &glm53-proxy-labels
       com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:z-ai/glm-5.3-flash","port:8000","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-w4afp8-2xpd-dp2ep2-nixl-mtp3-prefix-cc"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "inference-proxy"
       nearai.otel.service: "vllm-proxy"
       nearai.otel.source: "vllm-proxy"
-      nearai.otel.container_name: "proxy-glm53"
       nearai.otel.port: "8000"
       nearai.otel.path: "/metrics"
       nearai.otel.model: "z-ai/glm-5.3-flash"
@@ -169,6 +183,28 @@ services:
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
       nearai.otel.config_variant: "vllm0340-w4afp8-2xpd-dp2ep2-nixl-mtp3-prefix-cc"
+      nearai.otel.container_name: "proxy-glm53-a"
+
+  # Same as proxy-glm53-a except for what names the pair.
+  proxy-glm53-b:
+    <<: *vllm-proxy-common
+    container_name: proxy-glm53-b
+    networks:
+      - default
+      - engine-glm53-b
+    depends_on:
+      engine-egress-probe:
+        condition: service_completed_successfully
+      pd-router-glm53-b:
+        condition: service_started
+    environment:
+      <<: *glm53-proxy-env
+      VLLM_BACKEND_URLS: http://pd-router-glm53-b:9201
+      REPLICA_STATE_HOST_ID: "${CVM_HOST:+${CVM_HOST}-b}"
+    labels:
+      <<: *glm53-proxy-labels
+      com.datadoghq.ad.logs: '[{"source":"vllm-proxy","service":"vllm-proxy","tags":["model:z-ai/glm-5.3-flash","port:8001","deployment:glm-5.3-flash-vllm-pd2x2","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-w4afp8-2xpd-dp2ep2-nixl-mtp3-prefix-cc"]}]'
+      nearai.otel.container_name: "proxy-glm53-b"
 
   # Network namespace of the two engines of pair A: they reach each other on loopback, and the
   # router, the proxy and the collector reach them by name on one internal network.
@@ -947,7 +983,7 @@ services:
         done
         hits=$$(mktemp)
         for host in $$hosts; do
-          ( for port in 22 80 8000 8001 8080 8444; do
+          ( for port in 22 80 8000 8001 8002 8080 8444; do
               if nc -z -w 2 "$$host" "$$port" 2>/dev/null; then echo "$$host:$$port" >> "$$hits"; fi
             done ) &
         done
@@ -1555,7 +1591,7 @@ configs:
                       model: "z-ai/glm-5.3-flash"
                       served_model: "z-ai/glm-5.3-flash"
                       replica: "b"
-                      port: "8000"
+                      port: "8001"
                       env: "${ENV}"
                       host: "${CVM_HOST}"
                       host_machine: "${CVM_HOST}"
@@ -1614,7 +1650,7 @@ configs:
                       ppcie: "true"
                       deployment: "glm-5.3-flash-vllm-pd2x2"
                       config_variant: "vllm0340-w4afp8-2xpd-dp2ep2-nixl-mtp3-prefix-cc"
-              - job_name: inference-proxy-proxy-glm53
+              - job_name: inference-proxy-proxy-glm53-a
                 scrape_interval: 15s
                 metrics_path: /metrics
                 metric_relabel_configs:
@@ -1632,13 +1668,46 @@ configs:
                   - regex: 'ip|__tmp_m'
                     action: labeldrop
                 static_configs:
-                  - targets: ['proxy-glm53:8000']
+                  - targets: ['proxy-glm53-a:8000']
                     labels:
                       service: "vllm-proxy"
                       source: "vllm-proxy"
-                      container_name: "proxy-glm53"
+                      container_name: "proxy-glm53-a"
                       model: "z-ai/glm-5.3-flash"
                       port: "8000"
+                      env: "${ENV}"
+                      host: "${CVM_HOST}"
+                      host_machine: "${CVM_HOST}"
+                      cvm_name: "${CVM_NAME}"
+                      ip: "${HOST_IP}"
+                      ppcie: "true"
+                      deployment: "glm-5.3-flash-vllm-pd2x2"
+                      config_variant: "vllm0340-w4afp8-2xpd-dp2ep2-nixl-mtp3-prefix-cc"
+              - job_name: inference-proxy-proxy-glm53-b
+                scrape_interval: 15s
+                metrics_path: /metrics
+                metric_relabel_configs:
+                  - source_labels: [__name__]
+                    regex: 'inference_proxy_(input_tokens|request_duration_seconds)(_sum|_count)?'
+                    action: drop
+                  - source_labels: [method]
+                    regex: '(GET|POST|HEAD|OPTIONS|PUT|DELETE|PATCH)'
+                    target_label: __tmp_m
+                    replacement: 'ok'
+                    action: replace
+                  - source_labels: [__name__, __tmp_m]
+                    regex: 'http_requests?_[a-z_]+;'
+                    action: drop
+                  - regex: 'ip|__tmp_m'
+                    action: labeldrop
+                static_configs:
+                  - targets: ['proxy-glm53-b:8000']
+                    labels:
+                      service: "vllm-proxy"
+                      source: "vllm-proxy"
+                      container_name: "proxy-glm53-b"
+                      model: "z-ai/glm-5.3-flash"
+                      port: "8001"
                       env: "${ENV}"
                       host: "${CVM_HOST}"
                       host_machine: "${CVM_HOST}"
@@ -1827,13 +1896,30 @@ configs:
       fi
 
       ENDPOINT="$${HOST_IP}:$${HTTP_PORT}"
+      # Time of the last successful registration, 0 when there is none; the health check reads it.
+      STAMP=/tmp/registrar_registered
+      STATUS_FILE=/tmp/registrar_status
       REGISTERED=false
+      DROPPING=false
       FAILURE_COUNT=0
       MAX_RETRIES=3
+      CHILD=
+      # /tmp survives a container restart.
+      echo 0 > "$$STAMP"
+
+      # Long commands run in the background so that a stop signal interrupts the wait at once.
+      run() {
+        "$$@" &
+        CHILD=$$!
+        wait "$$CHILD"
+        run_status=$$?
+        CHILD=
+        return "$$run_status"
+      }
 
       register_endpoint() {
         echo "Registering endpoint $$1 with routing port $$2"
-        curl -fsS --max-time 10 -X POST "$$PROXY_URL/register/endpoint" \
+        run curl -fsS --max-time 10 -X POST "$$PROXY_URL/register/endpoint" \
           -H "Authorization: Bearer $$TOKEN" \
           -H "Content-Type: application/json" \
           -d "{\"endpoint\":\"$$1\",\"routing_port\":$$2}"
@@ -1841,23 +1927,38 @@ configs:
 
       unregister_endpoint() {
         echo "Unregistering endpoint $$1"
-        curl -fsS --max-time 10 -X POST "$$PROXY_URL/unregister/endpoint" \
+        run curl -fsS --max-time 5 -X POST "$$PROXY_URL/unregister/endpoint" \
           -H "Authorization: Bearer $$TOKEN" \
           -H "Content-Type: application/json" \
           -d "{\"endpoint\":\"$$1\"}"
       }
 
       register_model() {
-        curl -fsS --max-time 10 -X POST "$$PROXY_URL/register/model" \
+        run curl -fsS --max-time 10 -X POST "$$PROXY_URL/register/model" \
           -H "Authorization: Bearer $$TOKEN" \
           -H "Content-Type: application/json" \
           -d "{\"model\":\"$$1\",\"domain\":\"$$2\"}"
       }
 
+      # Retries until success or the given epoch second.
+      unregister_until() {
+        until unregister_endpoint "$$ENDPOINT"; do
+          echo "[glm-5.3-flash-vllm-pd2x2] Unregister of $$ENDPOINT failed"
+          [ "$$(date +%s)" -ge "$$1" ] && return 1
+          sleep 2
+        done
+      }
+
+      # The second unregister follows one 30 s sync interval of the proxies.
       cleanup() {
-        echo "SIGTERM received, unregistering $$ENDPOINT"
-        unregister_endpoint "$$ENDPOINT"
-        REGISTERED=false
+        trap '' TERM INT
+        [ -n "$$CHILD" ] && kill "$$CHILD" 2>/dev/null
+        echo 0 > "$$STAMP"
+        stopped_at=$$(date +%s)
+        echo "Stop requested, unregistering $$ENDPOINT"
+        unregister_until $$((stopped_at + 20))
+        sleep 35
+        unregister_until $$((stopped_at + 75))
         exit 0
       }
       trap cleanup TERM INT
@@ -1867,43 +1968,43 @@ configs:
           echo "[glm-5.3-flash-vllm-pd2x2] Endpoint registration failed; retrying on the next loop"
           return 1
         fi
+        REGISTERED=true
         if ! register_model "z-ai/glm-5.3-flash" "glm-5-3-flash.completions.near.ai"; then
           echo "[glm-5.3-flash-vllm-pd2x2] Model registration failed; retrying on the next loop"
           return 1
         fi
-        if [ "$$REGISTERED" = false ]; then
+        if [ "$$(cat "$$STAMP")" = 0 ]; then
           echo "[glm-5.3-flash-vllm-pd2x2] Registered z-ai/glm-5.3-flash at $$ENDPOINT"
         fi
-        REGISTERED=true
+        date +%s > "$$STAMP"
       }
 
+      # /healthz asks the proxy, and through it the router, whether every engine of the pair is up. It takes no
+      # place in the queue, so it tells a busy pair from a dead one.
+      busy_or_down() {
+        if run curl -fsS --connect-timeout 5 --max-time 10 -o /dev/null "http://$${HOST_IP}:$${HTTP_PORT}/healthz"; then
+          echo "[glm-5.3-flash-vllm-pd2x2] $$1; /healthz is good, treating as alive but saturated"
+          return 2
+        fi
+        echo "[glm-5.3-flash-vllm-pd2x2] $$1; /healthz is not good"
+        return 1
+      }
 
-      # Probe the host-published nginx port. The inference-proxy health-manages
-      # both internal replicas, so registration represents the pooled endpoint.
+      # Probes this pair through its published nginx port. 0: answers, 1: failing, 2: alive but saturated.
       check_inference() {
-        status=$$(curl -sS --connect-timeout 10 --max-time 45 -o /dev/null -w "%{http_code}" \
+        run curl -sS --connect-timeout 10 --max-time 45 -o /dev/null -w "%{http_code}" \
           -X POST "http://$${HOST_IP}:$${HTTP_PORT}/v1/chat/completions" \
           -H "Authorization: Bearer $$INFERENCE_TOKEN" \
           -H "Content-Type: application/json" \
-          -d '{"model":"z-ai/glm-5.3-flash","messages":[{"role":"user","content":"hi"}],"max_tokens":1}')
+          -d '{"model":"z-ai/glm-5.3-flash","messages":[{"role":"user","content":"hi"}],"max_tokens":1}' > "$$STATUS_FILE"
         curl_status=$$?
+        status=$$(cat "$$STATUS_FILE")
 
         if [ "$$curl_status" -ne 0 ]; then
           case "$$curl_status" in
-            52|56)
-              echo "[glm-5.3-flash-vllm-pd2x2] Health probe hit connection-level backpressure (curl $$curl_status); treating as alive but saturated"
-              return 2
-              ;;
-            28)
-              # /v1/models answers from the HTTP layer, so a 2xx means busy, not down.
-              if curl -sf --connect-timeout 5 --max-time 10 \
-                -H "Authorization: Bearer $$INFERENCE_TOKEN" \
-                "http://$${HOST_IP}:$${HTTP_PORT}/v1/models" > /dev/null 2>&1; then
-                echo "[glm-5.3-flash-vllm-pd2x2] Health probe timed out but /v1/models is live; treating as alive but saturated"
-                return 2
-              fi
-              echo "[glm-5.3-flash-vllm-pd2x2] Health probe timed out and /v1/models is unreachable"
-              return 1
+            28|52|56)
+              busy_or_down "Health probe hit backpressure (curl $$curl_status)"
+              return
               ;;
           esac
           echo "[glm-5.3-flash-vllm-pd2x2] Health probe curl failed with status $$curl_status"
@@ -1915,8 +2016,8 @@ configs:
             return 0
             ;;
           503)
-            echo "[glm-5.3-flash-vllm-pd2x2] Backend returned 503; treating as alive but saturated"
-            return 2
+            busy_or_down "Backend returned 503"
+            return
             ;;
           *)
             echo "[glm-5.3-flash-vllm-pd2x2] Backend returned HTTP $$status"
@@ -1925,55 +2026,46 @@ configs:
         esac
       }
 
-      READY_URL="http://$${HOST_IP}:$${HTTP_PORT}/v1/models"
-      echo "Waiting for model to be ready (probing $$READY_URL)..."
-      ready_attempts=0
-      until curl --connect-timeout 5 --max-time 10 -sf \
-        -H "Authorization: Bearer $$INFERENCE_TOKEN" \
-        "$$READY_URL" > /dev/null 2>&1; do
-        ready_attempts=$$((ready_attempts + 1))
-        if [ "$$ready_attempts" -ge 30 ]; then
-          echo "WARN: model not reachable at $$READY_URL after $$ready_attempts attempts (~20m); entering registration loop anyway"
-          break
-        fi
-        echo "Model not ready yet (attempt $$ready_attempts/30), retrying in 30s..."
-        sleep 30
-      done
-      echo "Model ready, starting registration loop"
-
+      echo "Probing $$ENDPOINT until it answers"
       while true; do
-        date +%s > /tmp/registrar_alive
         check_inference
-        health_status=$$?
-        case "$$health_status" in
+        case "$$?" in
           0)
-            if mark_registered; then
-              FAILURE_COUNT=0
-            else
-              FAILURE_COUNT=$$((FAILURE_COUNT + 1))
-            fi
+            FAILURE_COUNT=0
+            DROPPING=false
+            mark_registered
             ;;
           2)
-            echo "[glm-5.3-flash-vllm-pd2x2] Keeping $$ENDPOINT registered while backend is saturated"
-            if mark_registered; then
-              FAILURE_COUNT=0
-            else
-              FAILURE_COUNT=$$((FAILURE_COUNT + 1))
+            # Saturation keeps a registration and never starts one.
+            FAILURE_COUNT=0
+            if [ "$$REGISTERED" = true ]; then
+              echo "[glm-5.3-flash-vllm-pd2x2] Keeping $$ENDPOINT registered while backend is saturated"
+              mark_registered
             fi
             ;;
           *)
             FAILURE_COUNT=$$((FAILURE_COUNT + 1))
-            echo "[glm-5.3-flash-vllm-pd2x2] Health check failed ($$FAILURE_COUNT/$$MAX_RETRIES)"
+            echo "[glm-5.3-flash-vllm-pd2x2] Health check failed ($$FAILURE_COUNT in a row)"
             if [ "$$REGISTERED" = true ] && [ "$$FAILURE_COUNT" -ge "$$MAX_RETRIES" ]; then
               echo "[glm-5.3-flash-vllm-pd2x2] Retry limit reached, unregistering $$ENDPOINT"
-              unregister_endpoint "$$ENDPOINT"
               REGISTERED=false
-              echo "[glm-5.3-flash-vllm-pd2x2] Exiting to refresh DNS (container will auto-restart)"
-              exit 1
+              DROPPING=true
+              echo 0 > "$$STAMP"
             fi
             ;;
         esac
-        sleep 60
+        if [ "$$DROPPING" = true ]; then
+          if unregister_endpoint "$$ENDPOINT"; then
+            DROPPING=false
+          else
+            echo "[glm-5.3-flash-vllm-pd2x2] Unregister of $$ENDPOINT failed; retrying on the next loop"
+          fi
+        fi
+        if [ "$$REGISTERED" = true ]; then
+          run sleep 60
+        else
+          run sleep 30
+        fi
       done
   nginx_conf:
     content: |
@@ -2022,8 +2114,17 @@ configs:
         listen 8000;
         access_log /var/log/nginx/access.log json_combined;
         location / {
-          set $$proxy_glm53 http://proxy-glm53:8000;
-          proxy_pass $$proxy_glm53;
+          set $$proxy_glm53_a http://proxy-glm53-a:8000;
+          proxy_pass $$proxy_glm53_a;
+        }
+      }
+
+      server {
+        listen 8001;
+        access_log /var/log/nginx/access.log json_combined;
+        location / {
+          set $$proxy_glm53_b http://proxy-glm53-b:8000;
+          proxy_pass $$proxy_glm53_b;
         }
       }
 
@@ -2043,7 +2144,23 @@ configs:
         location ^~ /metrics { return 404; }
         location ^~ /v1/metrics { return 404; }
         location / {
-          set $$proxy_glm53 http://proxy-glm53:8000;
-          proxy_pass $$proxy_glm53;
+          set $$proxy_glm53_a http://proxy-glm53-a:8000;
+          proxy_pass $$proxy_glm53_a;
+        }
+      }
+
+      server {
+        listen 8002 ssl http2;
+        access_log /var/log/nginx/access.log json_combined;
+        server_name glm-5-3-flash.completions.near.ai
+                    glm-5-3-flash.completions-stg.near.ai
+                    ~^glm-5-3-flash-i\d+\.completions(-stg)?\.near\.ai$$;
+        keepalive_timeout 1h;
+        keepalive_requests 1000000;
+        location ^~ /metrics { return 404; }
+        location ^~ /v1/metrics { return 404; }
+        location / {
+          set $$proxy_glm53_b http://proxy-glm53-b:8000;
+          proxy_pass $$proxy_glm53_b;
         }
       }
