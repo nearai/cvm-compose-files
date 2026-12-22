@@ -43,7 +43,7 @@ COPY lattice-e8-mla/lattice_e8_mla/ /usr/local/lib/python3.12/dist-packages/latt
 COPY lattice-e8-mla/dist-info/ /usr/local/lib/python3.12/dist-packages/lattice_e8_mla-0.1.0.dist-info/
 COPY --from=lattice-e8-build --chmod=755 /work/lattice-e8-mla/lattice_e8_mla/_cuda.cpython-312-x86_64-linux-gnu.so /usr/local/lib/python3.12/dist-packages/lattice_e8_mla/_cuda.cpython-312-x86_64-linux-gnu.so
 
-COPY tests/test_metadata_diagnostics.py tests/test_structured_output_requests.py /usr/share/nearai/vllm-v0.34.0-glm53-e8-r1/tests/
+COPY tests/ /usr/share/nearai/vllm-v0.34.0-glm53-e8-r1/tests/
 
 RUN cd /usr/share/nearai/vllm-v0.34.0-glm53-e8-r1 \
     && sha256sum --check --strict SHA256SUMS \

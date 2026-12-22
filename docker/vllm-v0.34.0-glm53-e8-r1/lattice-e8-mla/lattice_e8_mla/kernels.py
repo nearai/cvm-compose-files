@@ -14,6 +14,7 @@ folded into W_UK) and the output stays there (``A^T`` folded into W_UV).
 from __future__ import annotations
 
 import functools
+import logging
 import math
 import os
 
@@ -23,6 +24,16 @@ import triton.language as tl
 
 from lattice_e8_mla import cuda_ops
 from lattice_e8_mla.format import ROTATION_SEED, MLAFormat
+
+_logger = logging.getLogger(__name__)
+_TRITON_FALLBACK_WARNED: set[tuple[str, str]] = set()
+
+
+def _warn_triton_fallback(op: str, reason: str) -> None:
+    key = (op, reason)
+    if key not in _TRITON_FALLBACK_WARNED:
+        _TRITON_FALLBACK_WARNED.add(key)
+        _logger.warning("Lattice-E8-MLA %s falling back to Triton (%s)", op, reason)
 
 LOG2E = 1.4426950408889634
 
@@ -251,17 +262,26 @@ def encode(
         return
     assert kv_cache.dtype == torch.uint8 and kv_cache.shape[-1] == fmt.row_bytes
     assert kv_cache.stride(1) == fmt.row_bytes and kv_cache.stride(2) == 1
-    if _use_cuda(kv_c, fmt) and kv_c.dtype == torch.bfloat16 and kv_c.is_contiguous() and kv_c.data_ptr() % 16 == 0:
-        pe_cuda = None if k_pe is None else k_pe[:N].reshape(N, fmt.rope_dim).contiguous()
-        cuda_ops.encode(
-            kv_c[:N],
-            pe_cuda,
-            kv_cache,
-            slot_mapping,
-            fmt,
-            rotation_signs_u64(fmt.latent_dim, kv_c.device),
-        )
-        return
+    if _use_cuda(kv_c, fmt):
+        reasons = []
+        if kv_c.dtype != torch.bfloat16:
+            reasons.append(f"kv_c.dtype={kv_c.dtype}")
+        if not kv_c.is_contiguous():
+            reasons.append("kv_c non-contiguous")
+        if kv_c.data_ptr() % 16 != 0:
+            reasons.append("kv_c unaligned")
+        if not reasons:
+            pe_cuda = None if k_pe is None else k_pe[:N].reshape(N, fmt.rope_dim).contiguous()
+            cuda_ops.encode(
+                kv_c[:N],
+                pe_cuda,
+                kv_cache,
+                slot_mapping,
+                fmt,
+                rotation_signs_u64(fmt.latent_dim, kv_c.device),
+            )
+            return
+        _warn_triton_fallback("encode", ", ".join(reasons))
     y = kv_c[:N].float() @ A
     R = fmt.rope_dim
     pe = k_pe[:N].reshape(N, R) if R else y
@@ -601,29 +621,36 @@ def sparse_attention(
         out = torch.empty((T, H, D), dtype=q.dtype, device=q.device)
     if T == 0:
         return (out, None) if return_lse else out
-    if (
-        _use_cuda(q, fmt)
-        and q.dtype == torch.bfloat16
-        and out.dtype == torch.bfloat16
-        and q.stride(0) % 8 == 0
-        and q.stride(1) % 8 == 0
-        and (q.data_ptr() % 16 == 0)
-        and (kv_cache.data_ptr() % 16 == 0)
-        and block_h is None
-        and block_n == 32
-    ):
-        return cuda_ops.sparse_attention(
-            q,
-            q_pe if R else None,
-            kv_cache,
-            topk_indices,
-            valid_counts,
-            scale,
-            fmt,
-            num_splits=num_splits,
-            out=out,
-            return_lse=return_lse,
-        )
+    if _use_cuda(q, fmt):
+        reasons = []
+        if q.dtype != torch.bfloat16:
+            reasons.append(f"q.dtype={q.dtype}")
+        if out.dtype != torch.bfloat16:
+            reasons.append(f"out.dtype={out.dtype}")
+        if q.stride(0) % 8 != 0 or q.stride(1) % 8 != 0:
+            reasons.append(f"q.stride=({q.stride(0)}, {q.stride(1)})")
+        if q.data_ptr() % 16 != 0:
+            reasons.append("q unaligned")
+        if kv_cache.data_ptr() % 16 != 0:
+            reasons.append("kv_cache unaligned")
+        if block_h is not None:
+            reasons.append(f"block_h={block_h}")
+        if block_n != 32:
+            reasons.append(f"block_n={block_n}")
+        if not reasons:
+            return cuda_ops.sparse_attention(
+                q,
+                q_pe if R else None,
+                kv_cache,
+                topk_indices,
+                valid_counts,
+                scale,
+                fmt,
+                num_splits=num_splits,
+                out=out,
+                return_lse=return_lse,
+            )
+        _warn_triton_fallback("sparse_attention", ", ".join(reasons))
     BH = block_h or max(16, min(32, triton.next_power_of_2(H)))
     HB = triton.cdiv(H, BH)
     K = topk_indices.shape[1]

@@ -102,6 +102,9 @@ __device__ __forceinline__ void mma(float* c, uint32_t a0, uint32_t a1,
 __device__ __forceinline__ void cp_async16(uint32_t dst, const void* src) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src));
 }
+__device__ __forceinline__ void cp_async4(uint32_t dst, const void* src) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(dst), "l"(src));
+}
 __device__ __forceinline__ void cp_commit() {
   asm volatile("cp.async.commit_group;");
 }
@@ -544,9 +547,25 @@ lattice_e8_mla_attn_stage1_kernel(const __nv_bfloat16* __restrict__ q,
         const uint8_t* src_a = raw_row - mis;
         const uint32_t dst_a =
             static_cast<uint32_t>(__cvta_generic_to_shared(&sm.raw_smem[stage][row_in_tile][0]));
+        if constexpr (F::ROW % 16 == 0) {
 #pragma unroll
-        for (int c = sub; c < F::CHUNKS; c += 16) {
-          cp_async16(dst_a + 16 * c, src_a + 16 * c);
+          for (int c = sub; c < F::CHUNKS; c += 16) {
+            cp_async16(dst_a + 16 * c, src_a + 16 * c);
+          }
+        } else {
+          // Non-16-aligned rows (R=0) must stop at mis + F::ROW so the last row in kv_cache never over-reads.
+          const uint32_t end_off = mis + static_cast<uint32_t>(F::ROW);
+#pragma unroll
+          for (int c = sub; c < F::CHUNKS; c += 16) {
+            const uint32_t off = static_cast<uint32_t>(16 * c);
+            if (off + 16 <= end_off) {
+              cp_async16(dst_a + off, src_a + off);
+            } else {
+              for (uint32_t k = off; k + 4 <= end_off; k += 4) {
+                cp_async4(dst_a + k, src_a + k);
+              }
+            }
+          }
         }
       } else {
         if (sub == 0) {

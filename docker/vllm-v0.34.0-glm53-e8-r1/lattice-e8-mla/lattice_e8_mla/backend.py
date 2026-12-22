@@ -174,12 +174,13 @@ class LatticeE8MLASparseImpl(SparseMLACommonImpl[Any]):
         self.supports_quant_query_input = False
         self._rot: torch.Tensor | None = None
         logger.info_once(
-            "Lattice-E8-MLA: %s, %d B/token (%.2f bits/latent value, %.2fx vs bf16, engine=%s)",
+            "Lattice-E8-MLA: %s, %d B/token (%.2f bits/latent value, %.2fx vs bf16, cuda_available=%s, cuda_enabled=%s)",
             kv_cache_dtype,
             self.fmt.row_bytes,
             self.fmt.bits_per_latent_value,
             self.fmt.compression_vs_bf16(),
-            "cuda" if kernels.cuda_ops.is_available() and kernels.os.environ.get("VLLM_LATTICE_E8_MLA_CUDA", "1") != "0" else "triton",
+            kernels.cuda_ops.is_available(),
+            kernels.os.environ.get("VLLM_LATTICE_E8_MLA_CUDA", "1") != "0",
         )
 
     # -- weights ---------------------------------------------------------- #

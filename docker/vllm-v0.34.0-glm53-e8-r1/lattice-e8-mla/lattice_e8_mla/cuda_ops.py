@@ -21,7 +21,7 @@ def is_available() -> bool:
         return False
     if getattr(_ext, "CODE_LAYOUT", None) != CODE_LAYOUT:
         return False
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 9
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
 
 
 @functools.lru_cache(maxsize=None)
