@@ -40,6 +40,8 @@ again. Each instance has its own registrar, also when a file serves several mode
   successful registration and to 0 when it unregisters. The first registration follows a 2xx answer to a real request.
 - `registrar.busy`: 503, a dropped connection or a timeout counts as busy only when `/healthz` is good.
 - `registrar.instance`: a proxy has one backend, an engine or its router, and a registrar one instance.
+- `registrar.hash`: the label `config-hash` is the hash of the script; the check prints it. Compose does not restart a
+  service when only the content of its config changes.
 
 New files follow the rules. `registrar_pending_files` in `ci/data/services.allow.json` only shrinks.
 

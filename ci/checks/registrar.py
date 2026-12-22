@@ -7,17 +7,20 @@ service whose script calls register/endpoint, and to every inference proxy of a 
 The checks read the render with `interpolate=False` (see stack.py).
 """
 
+import hashlib
 import json
 import re
 
 from common import Finding, SERVICES
 from stack import as_list, config_sources, config_text, env_of
 
-RULES = ["registrar.stop", "registrar.health", "registrar.busy", "registrar.instance", "registrar.pending"]
+RULES = ["registrar.stop", "registrar.health", "registrar.busy", "registrar.instance", "registrar.hash",
+         "registrar.pending"]
 DIFF_RULES = []
 
 PENDING = "registrar_pending_files"
 MARKER = "/tmp/registrar_registered"
+HASH_LABEL = "config-hash"
 MIN_GRACE_S = 90
 MAX_SLEEP_S = 10
 ENDPOINT_CALL = re.compile(r"(?<!un)register/endpoint")
@@ -38,6 +41,11 @@ def seconds(value):
     if not re.fullmatch(r"(\d+[hms])+", text):
         return 0
     return sum(int(n) * {"h": 3600, "m": 60, "s": 1}[u] for n, u in DURATION.findall(text))
+
+
+def script_hash(script):
+    """Twelve hex digits of the SHA-256 of the script as rendered, `$$` included."""
+    return hashlib.sha256(script.encode()).hexdigest()[:12]
 
 
 def check_stop(where, name, svc, script, bad):
@@ -75,6 +83,10 @@ def check_file(path, model, out):
         if PORT_LOOP.search(script):
             bad("registrar.instance", f"{where}: registers several instances; each has its own registrar",
                 f"{name}:ports")
+        # Compose compares labels and not the content of a config, so without this an edit never restarts the service.
+        if (svc.get("labels") or {}).get(HASH_LABEL) != script_hash(script):
+            bad("registrar.hash", f"{where}.labels.{HASH_LABEL} must be '{script_hash(script)}', the hash of its script",
+                f"{name}:hash")
     for name, svc in sorted(services.items()):
         if found and "," in (env_of(svc).get("VLLM_BACKEND_URLS") or ""):
             bad("registrar.instance", f"{path}: services.{name}.environment.VLLM_BACKEND_URLS must name one "
@@ -134,7 +146,8 @@ done
 
 def _model(script=SCRIPT, proxy="http://pd-router-a:9200", **registrar):
     svc = {"configs": [{"source": "s"}], "stop_grace_period": "1m30s",
-           "healthcheck": {"test": ["CMD-SHELL", f"[ $$(cat {MARKER}) -gt 0 ]"]}}
+           "healthcheck": {"test": ["CMD-SHELL", f"[ $$(cat {MARKER}) -gt 0 ]"]},
+           "labels": {HASH_LABEL: script_hash(script)}}
     svc.update(registrar)
     return {"configs": {"s": {"content": script}},
             "services": {"model-proxy-registrar-a": svc, "proxy-a": {"environment": {"VLLM_BACKEND_URLS": proxy}}}}
@@ -171,6 +184,8 @@ CASES = [
     _case("one proxy for two engine sets", "registrar.instance", _model(proxy=TWO)),
     _case("one registrar for several ports", "registrar.instance",
           _script("while true; do\n", "for port in 8002 8003; do echo; done\nwhile true; do\n")),
+    _case("no hash of the script", "registrar.hash", _model(labels=None)),
+    _case("script edited, hash not", "registrar.hash", _model(SCRIPT + "# edited\n", labels={HASH_LABEL: script_hash(SCRIPT)})),
     _case("pending file", None, _model(proxy=TWO), [P]),
     _case("pending file that follows the rules", "registrar.pending", _model(), [P]),
     _case("pending file that is gone", "registrar.pending", _model(), ["prod/gone.yaml"]),
