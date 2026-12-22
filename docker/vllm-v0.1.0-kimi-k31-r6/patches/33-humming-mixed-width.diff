@@ -1,0 +1,1860 @@
+--- a/humming/config/config.py
++++ b/humming/config/config.py
+@@ -63,6 +63,12 @@
+ 
+     # packed-K layout (wgmma + 8-bit activation + even-bit weight only)
+     use_packed_k_layout: bool | None = None
++    # 2.50 bpw VQ-8D-4096 compressed FP4-E2M1 weight (decoded in SMEM before UMMA SS)
++    use_vq25_weight: bool = False
++    # Single-pass mixed-width SM100 grouped GEMM: [0..hot_experts) 3-bit + [hot_experts..E) 2-bit
++    use_mixed_b3_b2: bool = False
++    # TMEM/SMEM-resident fused w13 -> SiTU(4,25) + FWHT_16 + 4/6 NVFP4 epilogue (C_tok=0.15625)
++    use_situ_nvfp4_epilogue: bool = False
+ 
+     _cpp_extra_names: ClassVar[tuple[str, ...]] = (
+         "is_channel_weight_scale",
+@@ -109,7 +115,7 @@
+         has_supported_fp8_scales = has_fp8_epilogue_scales or has_mx_scales
+         use_fp8_umma = has_fp8_output and has_fp8_activation and has_supported_fp8_scales
+         fp4_dtypes = (dtypes.float4e2m1, dtypes.float4e0m3)
+-        has_fp4_weights = self.b_dtype in fp4_dtypes or self.b_dtype.is_integer_type
++        has_fp4_weights = self.b_dtype in fp4_dtypes or self.b_dtype in (dtypes.float3e0m2, dtypes.float2e0m1) or self.b_dtype.is_integer_type
+         has_fp4_operands = self.a_dtype in fp4_dtypes and has_fp4_weights
+         fp4_group_size = self.input_scale_group_size or self.weight_scale_group_size
+         fp4_scale_dtype = (self.as_dtype or self.bs_dtype) if self.is_group_input_scale else self.bs_dtype
+--- a/humming/csrc/launcher/elf.h
++++ b/humming/csrc/launcher/elf.h
+@@ -100,6 +100,12 @@
+     return getUint32(name) > 0;
+   }
+ 
++  bool getBoolOrDefault(const std::string &name, bool def_val) {
++    auto it = symbolOffsets.find(name);
++    if (it == symbolOffsets.end()) return def_val;
++    return getUint32(name) > 0;
++  }
++
+   const std::vector<std::string> &getKernelNames() const {
+     return kernelNames;
+   }
+--- a/humming/csrc/launcher/launcher.cpp
++++ b/humming/csrc/launcher/launcher.cpp
+@@ -131,7 +131,10 @@
+     std::optional<Tensor> locks_,
+     int64_t top_k,
+     int64_t valid_shape_m,
+-    bool should_check_tensor = true) {
++    bool should_check_tensor = true,
++    std::optional<Tensor> b_cold_ = std::nullopt,
++    int64_t hot_experts = 0,
++    std::optional<Tensor> c_scale_ = std::nullopt) {
+ 
+   if (locks_.has_value() && locks_->numel() == 0) locks_.reset();
+   int64_t dev = a.get_device();
+@@ -151,10 +154,18 @@
+   Tensor tensor_map_buffer = make_tensor_map_buffer(a, kernel_data, num_ctas);
+   a = torch_contiguous(a);
+ 
++  if (kernel_data.use_mixed_b3_b2) {
++    ASSERT_CHECK(b_cold_.has_value(), "b_cold must be provided when use_mixed_b3_b2 is enabled");
++  }
+   if (should_check_tensor) {
+     check_tensor_a(a, kernel_data, dev);
+-    check_tensor_b(b, kernel_data, dev);
++    if (kernel_data.use_mixed_b3_b2) {
++      check_tensor_b_mixed(b, b_cold_.value(), kernel_data, dev, hot_experts);
++    } else {
++      check_tensor_b(b, kernel_data, dev);
++    }
+     check_tensor_c(c, kernel_data, dev, shape_m, top_k);
++    check_tensor_c_scale(c_scale_, kernel_data, dev, shape_m, top_k);
+     check_tensor_as(as_, kernel_data, dev, shape_m, top_k);
+     check_tensor_as2(as2_, kernel_data, dev, shape_m);
+     check_tensor_bs(bs, kernel_data, dev);
+@@ -167,7 +178,9 @@
+ 
+   void *a_ptr = a.data_ptr();
+   void *b_ptr = b.data_ptr();
++  void *b_cold_ptr = b_cold_.has_value() ? b_cold_->data_ptr() : nullptr;
+   void *c_ptr = c.data_ptr();
++  void *c_scale_ptr = c_scale_.has_value() ? c_scale_->data_ptr() : nullptr;
+   void *as_ptr = as_.has_value() ? as_->data_ptr() : nullptr;
+   void *as2_ptr = as2_.has_value() ? as2_->data_ptr() : nullptr;
+   void *bs_ptr = bs.data_ptr();
+@@ -185,6 +198,9 @@
+   auto tensor_map_as = make_tma_desc_as(as_, kernel_data);
+   auto tensor_map_as2 = make_tma_desc_as2(as2_, kernel_data);
+   auto tensor_map_b = make_tma_desc_b(b, kernel_data);
++  auto tensor_map_b_cold = (kernel_data.use_mixed_b3_b2 && b_cold_.has_value())
++                               ? make_tma_desc_b_cold(b_cold_.value(), kernel_data)
++                               : CUtensorMap();
+   auto tensor_map_c = make_tma_desc_c(c, kernel_data);
+   auto tensor_map_bs = make_tma_desc_bs(bs, kernel_data);
+   auto tensor_map_bzp = make_tma_desc_bzp(bzp_, kernel_data);
+@@ -198,28 +214,37 @@
+ 
+   uint32_t shape_m_u32 = static_cast<uint32_t>(shape_m);
+   uint32_t top_k_u32 = static_cast<uint32_t>(top_k);
++  uint32_t hot_experts_u32 = static_cast<uint32_t>(hot_experts);
+   ASSERT_CHECK(static_cast<int64_t>(shape_m_u32) == shape_m, "shape_m overflows uint32_t: ", shape_m);
+   ASSERT_CHECK(static_cast<int64_t>(top_k_u32) == top_k, "top_k overflows uint32_t: ", top_k);
+ 
+-  void *kernel_args[] = {
+-      kernel_data.use_tma_a ? to_void_ptr(&tensor_map_a) : to_void_ptr(&a_ptr),
+-      kernel_data.use_tma_b ? to_void_ptr(&tensor_map_b) : to_void_ptr(&b_ptr),
+-      kernel_data.use_tma_c ? to_void_ptr(&tensor_map_c) : to_void_ptr(&c_ptr),
+-      kernel_data.use_tma_as ? to_void_ptr(&tensor_map_as) : to_void_ptr(&as_ptr),
+-      kernel_data.use_tma_as2 ? to_void_ptr(&tensor_map_as2) : to_void_ptr(&as2_ptr),
+-      kernel_data.use_tma_bs ? to_void_ptr(&tensor_map_bs) : to_void_ptr(&bs_ptr),
+-      kernel_data.use_tma_bzp ? to_void_ptr(&tensor_map_bzp) : to_void_ptr(&bzp_ptr),
+-      kernel_data.use_tma_bias ? to_void_ptr(&tensor_map_bias) : to_void_ptr(&bias_ptr),
+-      kernel_data.use_tma_bs2 ? to_void_ptr(&tensor_map_bs2) : to_void_ptr(&bs2_ptr),
+-      &sorted_ids_ptr,
+-      &expert_ids_ptr,
+-      &num_tokens_padded_ptr,
+-      &expert_layout_ptr,
+-      &tensor_map_buffer_ptr,
+-      &locks_ptr,
+-      &shape_m_u32,
+-      &top_k_u32,
+-      &use_int64_expert_layout};
++  void *kernel_args[24];
++  int ka = 0;
++  kernel_args[ka++] = kernel_data.use_tma_a ? to_void_ptr(&tensor_map_a) : to_void_ptr(&a_ptr);
++  kernel_args[ka++] = kernel_data.use_tma_b ? to_void_ptr(&tensor_map_b) : to_void_ptr(&b_ptr);
++  kernel_args[ka++] = kernel_data.use_tma_c ? to_void_ptr(&tensor_map_c) : to_void_ptr(&c_ptr);
++  kernel_args[ka++] = kernel_data.use_tma_as ? to_void_ptr(&tensor_map_as) : to_void_ptr(&as_ptr);
++  kernel_args[ka++] = kernel_data.use_tma_as2 ? to_void_ptr(&tensor_map_as2) : to_void_ptr(&as2_ptr);
++  kernel_args[ka++] = kernel_data.use_tma_bs ? to_void_ptr(&tensor_map_bs) : to_void_ptr(&bs_ptr);
++  kernel_args[ka++] = kernel_data.use_tma_bzp ? to_void_ptr(&tensor_map_bzp) : to_void_ptr(&bzp_ptr);
++  kernel_args[ka++] = kernel_data.use_tma_bias ? to_void_ptr(&tensor_map_bias) : to_void_ptr(&bias_ptr);
++  kernel_args[ka++] = kernel_data.use_tma_bs2 ? to_void_ptr(&tensor_map_bs2) : to_void_ptr(&bs2_ptr);
++  kernel_args[ka++] = &sorted_ids_ptr;
++  kernel_args[ka++] = &expert_ids_ptr;
++  kernel_args[ka++] = &num_tokens_padded_ptr;
++  kernel_args[ka++] = &expert_layout_ptr;
++  kernel_args[ka++] = &tensor_map_buffer_ptr;
++  kernel_args[ka++] = &locks_ptr;
++  kernel_args[ka++] = &shape_m_u32;
++  kernel_args[ka++] = &top_k_u32;
++  kernel_args[ka++] = &use_int64_expert_layout;
++  if (kernel_data.use_mixed_b3_b2) {
++    kernel_args[ka++] = kernel_data.use_tma_b ? to_void_ptr(&tensor_map_b_cold) : to_void_ptr(&b_cold_ptr);
++    kernel_args[ka++] = &hot_experts_u32;
++  }
++  if (kernel_data.use_situ_nvfp4_epilogue) {
++    kernel_args[ka++] = &c_scale_ptr;
++  }
+ 
+   CUlaunchConfig config = {};
+   config.gridDimX = num_ctas;
+@@ -338,7 +363,10 @@
+       reader.getBool("USE_RAW_WEIGHT"),
+       reader.getBool("USE_FLAT_WEIGHT"),
+       reader.getBool("USE_LDMATRIX_DEQUANT"),
+-      reader.getBool("USE_BLOCK_SCALED_MMA")};
++      reader.getBool("USE_BLOCK_SCALED_MMA"),
++      reader.getBoolOrDefault("USE_VQ25_WEIGHT", false),
++      reader.getBoolOrDefault("USE_MIXED_B3_B2", false),
++      reader.getBoolOrDefault("USE_SITU_NVFP4_EPILOGUE", false)};
+ 
+   std::unique_lock lock(g_kernel_mutex);
+   auto path_it = g_path_ids.find(cubin_path);
+@@ -412,6 +440,91 @@
+                       num_tokens_padded_, expert_layout_, locks, top_k, valid_shape_m, should_check_tensor);
+ }
+ 
++Tensor launch_kernel_mixed(
++    Tensor configs_t,
++    Tensor a,
++    Tensor b,
++    Tensor b_cold,
++    Tensor bs,
++    std::optional<Tensor> bs2_,
++    std::optional<Tensor> as_,
++    std::optional<Tensor> as2_,
++    std::optional<Tensor> bzp_,
++    std::optional<Tensor> bias_,
++    std::optional<Tensor> c_,
++    std::optional<Tensor> sorted_ids_,
++    std::optional<Tensor> expert_ids_,
++    std::optional<Tensor> num_tokens_padded_,
++    std::optional<Tensor> expert_layout_,
++    std::optional<Tensor> locks_,
++    int64_t top_k,
++    int64_t valid_shape_m,
++    int64_t hot_experts,
++    bool should_check_tensor = true) {
++  ASSERT_CHECK(configs_t.scalar_type() == ScalarType::Long, "configs must be int64 tensor.");
++  ASSERT_CHECK(configs_t.is_contiguous(), "configs must be contiguous.");
++  ASSERT_CHECK(configs_t.get_device() < 0, "configs must be a CPU tensor.");
++  IntArrayRef configs(static_cast<int64_t *>(configs_t.data_ptr()),
++                      static_cast<size_t>(configs_t.numel()));
++  return launch_kernel_impl(configs, a, b, bs, bs2_, as_, as2_, bzp_, bias_, c_, sorted_ids_, expert_ids_,
++                            num_tokens_padded_, expert_layout_, locks_, top_k, valid_shape_m, should_check_tensor,
++                            b_cold, hot_experts);
++}
++
++void launch_kernel_mixed_out(
++    Tensor configs_t,
++    Tensor a,
++    Tensor b,
++    Tensor b_cold,
++    Tensor bs,
++    std::optional<Tensor> bs2_,
++    std::optional<Tensor> as_,
++    std::optional<Tensor> as2_,
++    std::optional<Tensor> bzp_,
++    std::optional<Tensor> bias_,
++    Tensor c,
++    std::optional<Tensor> sorted_ids_,
++    std::optional<Tensor> expert_ids_,
++    std::optional<Tensor> num_tokens_padded_,
++    std::optional<Tensor> expert_layout_,
++    Tensor locks,
++    int64_t top_k,
++    int64_t valid_shape_m,
++    int64_t hot_experts,
++    bool should_check_tensor = true) {
++  if (!a.is_cuda()) return;
++  (void)launch_kernel_mixed(configs_t, a, b, b_cold, bs, bs2_, as_, as2_, bzp_, bias_, c, sorted_ids_, expert_ids_,
++                            num_tokens_padded_, expert_layout_, locks, top_k, valid_shape_m, hot_experts, should_check_tensor);
++}
++
++
++void launch_kernel_situ_out(
++    Tensor configs_t,
++    Tensor a,
++    Tensor b,
++    std::optional<Tensor> b_cold_,
++    Tensor bs,
++    std::optional<Tensor> bs2_,
++    std::optional<Tensor> as_,
++    std::optional<Tensor> as2_,
++    Tensor c,
++    Tensor c_scale,
++    std::optional<Tensor> expert_layout_,
++    Tensor locks,
++    int64_t top_k,
++    int64_t valid_shape_m,
++    int64_t hot_experts,
++    bool should_check_tensor = true) {
++  ASSERT_CHECK(configs_t.scalar_type() == ScalarType::Long, "configs must be int64 tensor.");
++  ASSERT_CHECK(configs_t.is_contiguous(), "configs must be contiguous.");
++  ASSERT_CHECK(configs_t.get_device() < 0, "configs must be a CPU tensor.");
++  IntArrayRef configs(static_cast<int64_t *>(configs_t.data_ptr()),
++                      static_cast<size_t>(configs_t.numel()));
++  launch_kernel_impl(configs, a, b, bs, bs2_, as_, as2_, std::nullopt, std::nullopt, c,
++                     std::nullopt, std::nullopt, std::nullopt, expert_layout_, locks,
++                     top_k, valid_shape_m, should_check_tensor, b_cold_, hot_experts, c_scale);
++}
++
+ COMMON_TORCH_LIBRARY(humming, m) {
+   m.def(
+       "launch_kernel(Tensor configs, Tensor a, Tensor b, Tensor bs, "
+@@ -423,6 +536,20 @@
+       "Tensor? bs2, Tensor? as_, Tensor? as2, Tensor? bzp, Tensor? bias, Tensor(a!) c, "
+       "Tensor? sorted_ids, Tensor? expert_ids, Tensor? num_tokens_padded, Tensor? expert_layout, "
+       "Tensor(b!) locks, SymInt top_k, SymInt valid_shape_m, bool should_check_tensor = True) -> ()");
++  m.def(
++      "launch_kernel_mixed(Tensor configs, Tensor a, Tensor b, Tensor b_cold, Tensor bs, "
++      "Tensor? bs2, Tensor? as_, Tensor? as2, Tensor? bzp, Tensor? bias, Tensor? c, "
++      "Tensor? sorted_ids, Tensor? expert_ids, Tensor? num_tokens_padded, Tensor? expert_layout, "
++      "Tensor? locks, SymInt top_k, SymInt valid_shape_m, SymInt hot_experts, bool should_check_tensor = True) -> Tensor");
++  m.def(
++      "launch_kernel_mixed.out(Tensor configs, Tensor a, Tensor b, Tensor b_cold, Tensor bs, "
++      "Tensor? bs2, Tensor? as_, Tensor? as2, Tensor? bzp, Tensor? bias, Tensor(a!) c, "
++      "Tensor? sorted_ids, Tensor? expert_ids, Tensor? num_tokens_padded, Tensor? expert_layout, "
++      "Tensor(b!) locks, SymInt top_k, SymInt valid_shape_m, SymInt hot_experts, bool should_check_tensor = True) -> ()");
++  m.def(
++      "launch_kernel_situ.out(Tensor configs, Tensor a, Tensor b, Tensor? b_cold, Tensor bs, Tensor? bs2, Tensor? a_scale, Tensor? a_scale2, "
++      "Tensor(a!) c, Tensor(c!) c_scale, Tensor? expert_layout, Tensor(b!) locks, SymInt top_k, SymInt valid_shape_m, "
++      "SymInt hot_experts, bool should_check_tensor = True) -> ()");
+   m.def("register_kernel(str cubin_path) -> (int, str)");
+   m.def("register_process_input_kernel(str cubin_path) -> (int, str)");
+   m.def("get_kernel_smem_size(int kernel_id) -> int");
+@@ -437,9 +564,12 @@
+ 
+ COMMON_TORCH_LIBRARY_IMPL(humming, CUDA, m) {
+   m.impl("launch_kernel", COMMON_TORCH_BOX(&launch_kernel));
++  m.impl("launch_kernel_mixed", COMMON_TORCH_BOX(&launch_kernel_mixed));
+   m.impl("launch_process_input", COMMON_TORCH_BOX(&launch_process_input));
+   m.impl("launch_process_input.inplace", COMMON_TORCH_BOX(&launch_process_input_inplace));
+   m.impl("launch_kernel.out", COMMON_TORCH_BOX(&launch_kernel_out));
++  m.impl("launch_kernel_mixed.out", COMMON_TORCH_BOX(&launch_kernel_mixed_out));
++  m.impl("launch_kernel_situ.out", COMMON_TORCH_BOX(&launch_kernel_situ_out));
+ };
+ 
+ COMMON_TORCH_LIBRARY_IMPL(humming, Undefined, m) {
+@@ -450,6 +580,7 @@
+ 
+ COMMON_TORCH_LIBRARY_IMPL(humming, Meta, m) {
+   m.impl("launch_kernel.out", COMMON_TORCH_BOX(&launch_kernel_out));
++  m.impl("launch_kernel_mixed.out", COMMON_TORCH_BOX(&launch_kernel_mixed_out));
+   m.impl("launch_process_input", COMMON_TORCH_BOX(&launch_process_input));
+   m.impl("launch_process_input.inplace", COMMON_TORCH_BOX(&launch_process_input_inplace));
+ };
+--- a/humming/csrc/launcher/tensor.h
++++ b/humming/csrc/launcher/tensor.h
+@@ -87,7 +87,11 @@
+ 
+   std::vector<int64_t> expected_shape = {};
+   if (kernel_data.gemm_type_id != 0) expected_shape.push_back(kernel_data.num_experts);
+-  if (kernel_data.use_raw_weight || kernel_data.use_flat_weight) {
++  if (kernel_data.use_vq25_weight) {
++    ASSERT_CHECK(problem_shape_n % 2 == 0 && problem_shape_k % 128 == 0, "vq25 requires N%2==0 and K%128==0");
++    expected_shape.push_back(problem_shape_n / 2);
++    expected_shape.push_back((problem_shape_k / 128) * 20);
++  } else if (kernel_data.use_raw_weight || kernel_data.use_flat_weight) {
+     if (!kernel_data.use_ldmatrix_dequant && get_dtype_num_bits(kernel_data.a_dtype_id) == 8 && num_bits < 8)
+       problem_shape_k = CEIL_DIV(problem_shape_k, 128) * 128;
+     expected_shape.push_back(problem_shape_n);
+@@ -99,13 +103,54 @@
+   check_tensor_common(tensor, "b", dev, ScalarType::Int, expected_shape);
+ };
+ 
++inline void check_tensor_b_mixed(Tensor &b_hot, Tensor &b_cold, KernelData &kernel_data, int64_t dev, int64_t hot_experts) {
++  ASSERT_CHECK(kernel_data.gemm_type_id != 0, "mixed_b3_b2 requires grouped/MoE gemm");
++  ASSERT_CHECK(hot_experts > 0 && hot_experts < kernel_data.num_experts,
++               "hot_experts must be in (0, num_experts), got ", hot_experts);
++  uint32_t problem_shape_n = kernel_data.problem_shape_n;
++  uint32_t problem_shape_k = kernel_data.problem_shape_k;
++  uint32_t pack_size_k = 256 / get_dtype_num_bits(kernel_data.a_dtype_id);
++  if (kernel_data.use_packed_k_layout) pack_size_k = 64;
++  std::vector<int64_t> hot_shape = {hot_experts, problem_shape_k / pack_size_k, problem_shape_n * pack_size_k * 3 / 32};
++  std::vector<int64_t> cold_shape = {kernel_data.num_experts - hot_experts, problem_shape_k / pack_size_k, problem_shape_n * pack_size_k * 2 / 32};
++  check_tensor_common(b_hot, "b", dev, ScalarType::Int, hot_shape);
++  check_tensor_common(b_cold, "b_cold", dev, ScalarType::Int, cold_shape);
++};
++
++inline CUtensorMap make_tma_desc_b_cold(Tensor &tensor, KernelData &kernel_data) {
++  if (!kernel_data.use_tma_b) return CUtensorMap();
++  uint32_t num_bits = 2;
++  uint32_t block_shape_n = kernel_data.block_shape_n;
++  uint32_t block_shape_k = kernel_data.block_shape_k;
++  uint32_t pack_size_k = 256 / get_dtype_num_bits(kernel_data.a_dtype_id);
++  if (kernel_data.use_packed_k_layout) pack_size_k = 64;
++  tensor = torch_view_shape(tensor, {-1, tensor.size(-1)});
++  tensor = torch_view_shape(tensor, {tensor.size(0), -1, pack_size_k});
++  return make_tma_desc(tensor, {pack_size_k, block_shape_n * num_bits / 32, block_shape_k / pack_size_k}, 0, "b_cold");
++};
++
+ inline void check_tensor_c(Tensor &tensor, KernelData &kernel_data, int64_t dev, int64_t shape_m, int64_t top_k) {
+-  std::vector<int64_t> expected_shape = {shape_m * (kernel_data.gemm_type_id == 1 ? top_k : 1)};
+-  expected_shape.push_back(kernel_data.problem_shape_n - kernel_data.pad_shape_n);
++  int64_t out_m = shape_m * (kernel_data.gemm_type_id == 1 ? top_k : 1);
++  int64_t out_n = kernel_data.problem_shape_n - kernel_data.pad_shape_n;
++  if (kernel_data.use_situ_nvfp4_epilogue) {
++    std::vector<int64_t> expected_shape = {out_m, out_n / 4};
++    check_tensor_common(tensor, "c", dev, ScalarType::Byte, expected_shape);
++    return;
++  }
++  std::vector<int64_t> expected_shape = {out_m, out_n};
+   auto expected_dtype = dtype_id_to_tensor_dtype(kernel_data.c_dtype_id);
+   check_tensor_common(tensor, "c", dev, expected_dtype, expected_shape);
+ };
+ 
++inline void check_tensor_c_scale(std::optional<Tensor> &tensor, KernelData &kernel_data, int64_t dev, int64_t shape_m, int64_t top_k) {
++  if (!kernel_data.use_situ_nvfp4_epilogue) return;
++  ASSERT_CHECK(tensor.has_value(), "c_scale must be provided when use_situ_nvfp4_epilogue is enabled");
++  int64_t out_m = shape_m * (kernel_data.gemm_type_id == 1 ? top_k : 1);
++  int64_t out_n = kernel_data.problem_shape_n - kernel_data.pad_shape_n;
++  std::vector<int64_t> expected_shape = {out_m, out_n / 128};
++  check_tensor_common(tensor.value(), "c_scale", dev, ScalarType::Int, expected_shape);
++};
++
+ inline void check_tensor_as(std::optional<Tensor> &tensor, KernelData &kernel_data, int64_t dev, int64_t shape_m, int64_t top_k) {
+   if (get_dtype_num_bits(kernel_data.a_dtype_id) == 16) {
+     ASSERT_CHECK(!tensor.has_value(), "as must be none when input quantization is disabled");
+@@ -409,6 +454,13 @@
+     return descriptor;
+   }
+ 
++  if (kernel_data.use_vq25_weight) {
++    auto rows = torch_view_shape(tensor, {-1, tensor.size(-1)});
++    uint32_t box_k_i32 = (block_shape_k / 128) * 20;
++    uint32_t box_sr = std::min(128u, std::max(64u, block_shape_n / 2));
++    return make_tma_desc(rows, {box_k_i32, box_sr}, 0, "b");
++  }
++
+   if (kernel_data.use_raw_weight) {
+     // FP4/FP6 in an f8f6f4 instruction uses padded 16-element blocks in SMEM.
+     bool expand_low_bit = num_bits < 8 && get_dtype_num_bits(kernel_data.a_dtype_id) == 8;
+--- a/humming/csrc/launcher/utils.h
++++ b/humming/csrc/launcher/utils.h
+@@ -182,6 +182,9 @@
+   bool use_flat_weight;
+   bool use_ldmatrix_dequant;
+   bool use_block_scaled_mma;
++  bool use_vq25_weight;
++  bool use_mixed_b3_b2;
++  bool use_situ_nvfp4_epilogue;
+ };
+ 
+ struct LoadedKernel {
+--- a/humming/include/humming/arith/exp_offset.cuh
++++ b/humming/include/humming/arith/exp_offset.cuh
+@@ -15,6 +15,11 @@
+       if constexpr (SourceType::kIsFloatingPointType) {
+         if constexpr (SourceType::kExponentBits == 0) {
+           if constexpr (TargetType::kBits == 16) return 0;
++          if constexpr (std::is_same<TargetType, Float8E4M3>::value &&
++                        (std::is_same<SourceType, Float3E0M2>::value ||
++                         std::is_same<SourceType, Float2E0M1>::value)) {
++            return 0;
++          }
+           return (1 << (TargetType::kExponentBits - 1)) - 2 + TargetType::kMantissaBits;
+         } else {
+           constexpr uint32_t source_exp_offset = 1 << (SourceType::kExponentBits - 1);
+--- a/humming/include/humming/datatype/dequant_single.cuh
++++ b/humming/include/humming/datatype/dequant_single.cuh
+@@ -115,6 +115,34 @@
+ };
+ 
+ 
++// CUSTOM_NF3_LOG2_AND_NF2_V2:
++// NF3-Log2: {+0.125 (0x20), +0.25 (0x28), +0.5 (0x30), +1.0 (0x38),
++//            -0.125 (0xA0), -0.25 (0xA8), -0.5 (0xB0), -1.0 (0xB8)} in 2 SASS instructions.
++// Bitwise dequantization for SM100 tcgen05 MX-UMMA.
++template <>
++CUDA_INLINE uint32_t fp_to_fp<Float3E0M2, Float8E4M3>(uint32_t val) {
++  return (0x20202020u | (val & 0x80808080u)) | ((val & 0x60606060u) >> 2);
++}
++
++// NF2: {+0.5 (0x30), +1.5 (0x3C), -0.5 (0xB0), -1.5 (0xBC)} in 3 ALU instructions!
++template <>
++CUDA_INLINE uint32_t fp_to_fp<Float2E0M1, Float8E4M3>(uint32_t val) {
++  uint32_t m = val & 0x40404040u;
++  return (0x30303030u | (val & 0x80808080u)) | (m >> 3) | (m >> 4);
++}
++
++// B5-3bit -> Native Blackwell FP4 E2M1: {+0.5,+1.5,+3,+6,-0.5,-1.5,-3,-6} in 1 LOP3 instruction!
++template <>
++CUDA_INLINE uint32_t fp_to_fp<Float3E0M2, Float4E2M1>(uint32_t val) {
++  return (val & 0xEEEEEEEEu) | 0x11111111u;
++}
++
++// B5-2bit -> Native Blackwell FP4 E2M1: {+1.5,+6,-1.5,-6} in 1 LOP3 instruction!
++template <>
++CUDA_INLINE uint32_t fp_to_fp<Float2E0M1, Float4E2M1>(uint32_t val) {
++  return (val & 0x88888888u) | ((val >> 1) & 0x22222222u) | 0x11111111u;
++}
++
+ template <>
+ CUDA_INLINE uint32_t fp_to_fp<Float8E8M0, Float16>(uint32_t val) {
+   // FP16 scales are prepacked as E5M0: high five bits are the biased exponent.
+--- a/humming/include/humming/datatype/vq25_lut.cuh
++++ b/humming/include/humming/datatype/vq25_lut.cuh
+@@ -0,0 +1,518 @@
++#pragma once
++
++
++// Auto-generated 4096-entry 8D unsigned FP4-E2M1 VQ codebook (2.50 bpw payload + E8M0/32 = 2.75 bpw)
++__device__ __constant__ unsigned int kVq25Lut[4096] = {
++    0x10100000u, 0x02100000u, 0x21110000u, 0x11020000u, 0x00101000u, 0x11201000u, 0x21011000u, 0x12011000u,
++    0x00211000u, 0x12311000u, 0x11022000u, 0x00010100u, 0x00110100u, 0x02110100u, 0x00001100u, 0x10101100u,
++    0x22111100u, 0x01211100u, 0x02021100u, 0x00121100u, 0x21121100u, 0x13131100u, 0x11231100u, 0x10112100u,
++    0x11312100u, 0x12122100u, 0x14122100u, 0x12422100u, 0x01213100u, 0x21020200u, 0x11120200u, 0x21011200u,
++    0x22111200u, 0x23111200u, 0x01121200u, 0x12102200u, 0x21302200u, 0x01112200u, 0x31112200u, 0x10212200u,
++    0x11022200u, 0x11023200u, 0x01123200u, 0x12012300u, 0x01111400u, 0x13113500u, 0x21100010u, 0x01010010u,
++    0x11110010u, 0x41110010u, 0x22110010u, 0x11001010u, 0x24001010u, 0x31101010u, 0x11011010u, 0x12011010u,
++    0x31111010u, 0x41211010u, 0x12211010u, 0x14211010u, 0x13311010u, 0x01411010u, 0x01021010u, 0x10121010u,
++    0x11221010u, 0x10131010u, 0x21131010u, 0x02102010u, 0x01202010u, 0x22112010u, 0x11312010u, 0x20133010u,
++    0x11224010u, 0x22100110u, 0x20110110u, 0x02110110u, 0x01210110u, 0x02210110u, 0x11310110u, 0x10410110u,
++    0x32120110u, 0x30220110u, 0x02220110u, 0x12320110u, 0x11240110u, 0x10001110u, 0x32101110u, 0x10301110u,
++    0x51011110u, 0x01111110u, 0x21111110u, 0x12111110u, 0x20211110u, 0x22211110u, 0x23311110u, 0x33411110u,
++    0x20021110u, 0x42121110u, 0x23121110u, 0x11221110u, 0x11321110u, 0x11421110u, 0x01131110u, 0x02131110u,
++    0x22131110u, 0x04131110u, 0x31241110u, 0x01002110u, 0x12202110u, 0x12402110u, 0x30012110u, 0x21112110u,
++    0x02112110u, 0x12112110u, 0x13112110u, 0x00212110u, 0x41212110u, 0x22212110u, 0x31312110u, 0x11122110u,
++    0x31222110u, 0x12322110u, 0x21242110u, 0x41113110u, 0x13113110u, 0x21213110u, 0x13213110u, 0x02023110u,
++    0x11115110u, 0x21000210u, 0x11100210u, 0x21210210u, 0x02310210u, 0x22410210u, 0x22120210u, 0x11220210u,
++    0x10001210u, 0x01001210u, 0x00101210u, 0x03101210u, 0x10201210u, 0x20011210u, 0x11111210u, 0x31111210u,
++    0x24111210u, 0x31211210u, 0x03211210u, 0x24211210u, 0x01311210u, 0x13121210u, 0x04121210u, 0x12221210u,
++    0x11321210u, 0x31231210u, 0x20012210u, 0x32012210u, 0x23212210u, 0x14312210u, 0x21022210u, 0x12022210u,
++    0x10122210u, 0x41322210u, 0x31142210u, 0x22103210u, 0x22123210u, 0x10114210u, 0x01114210u, 0x11101310u,
++    0x12201310u, 0x10111310u, 0x21111310u, 0x21021310u, 0x21221310u, 0x11421310u, 0x21231310u, 0x01202310u,
++    0x11012310u, 0x21122310u, 0x11322310u, 0x13322310u, 0x11110410u, 0x21321410u, 0x11112410u, 0x21112410u,
++    0x22112410u, 0x13132410u, 0x11214410u, 0x11100020u, 0x11120020u, 0x00101020u, 0x21201020u, 0x02011020u,
++    0x10111020u, 0x21111020u, 0x11021020u, 0x11002020u, 0x12012020u, 0x01212020u, 0x13122020u, 0x11232020u,
++    0x21103020u, 0x12114020u, 0x10100120u, 0x13100120u, 0x11120120u, 0x30101120u, 0x01101120u, 0x12101120u,
++    0x14101120u, 0x11201120u, 0x31201120u, 0x00011120u, 0x12011120u, 0x32011120u, 0x23011120u, 0x41111120u,
++    0x42111120u, 0x31311120u, 0x02311120u, 0x22411120u, 0x42121120u, 0x12321120u, 0x21131120u, 0x11431120u,
++    0x01141120u, 0x21002120u, 0x11212120u, 0x31312120u, 0x11122120u, 0x21122120u, 0x24122120u, 0x11222120u,
++    0x23032120u, 0x13132120u, 0x13103120u, 0x11203120u, 0x21323120u, 0x12200220u, 0x21110220u, 0x13110220u,
++    0x24110220u, 0x23210220u, 0x21120220u, 0x02120220u, 0x04120220u, 0x31320220u, 0x21101220u, 0x11301220u,
++    0x41011220u, 0x10111220u, 0x24411220u, 0x11031220u, 0x10141220u, 0x11112220u, 0x13112220u, 0x11312220u,
++    0x01132220u, 0x21103220u, 0x11213220u, 0x11224220u, 0x11110320u, 0x10120320u, 0x10001320u, 0x23211320u,
++    0x32221320u, 0x11212320u, 0x32113320u, 0x11011420u, 0x11302420u, 0x23313420u, 0x11110030u, 0x11212030u,
++    0x21212030u, 0x31110130u, 0x12110130u, 0x21011130u, 0x20111130u, 0x31111130u, 0x12211130u, 0x22211130u,
++    0x21411130u, 0x12021130u, 0x11321130u, 0x33131130u, 0x11002130u, 0x10122130u, 0x21313130u, 0x22313130u,
++    0x11214130u, 0x41134130u, 0x11100230u, 0x10010230u, 0x11211230u, 0x21211230u, 0x10121230u, 0x12121230u,
++    0x12321230u, 0x21112230u, 0x31212230u, 0x11203230u, 0x32131330u, 0x22112330u, 0x22111040u, 0x21210140u,
++    0x11011140u, 0x21321140u, 0x12131140u, 0x12111240u, 0x22114340u, 0x13131440u, 0x11111150u, 0x11100001u,
++    0x02010001u, 0x10101001u, 0x21101001u, 0x12101001u, 0x01011001u, 0x10211001u, 0x32021001u, 0x10121001u,
++    0x13221001u, 0x31131001u, 0x11231001u, 0x21231001u, 0x00102001u, 0x10202001u, 0x22012001u, 0x20222001u,
++    0x33113001u, 0x10023001u, 0x11000101u, 0x01100101u, 0x21100101u, 0x11200101u, 0x21110101u, 0x13110101u,
++    0x31210101u, 0x02210101u, 0x10410101u, 0x21020101u, 0x22020101u, 0x01220101u, 0x21220101u, 0x12130101u,
++    0x31330101u, 0x11140101u, 0x00001101u, 0x00101101u, 0x20101101u, 0x02101101u, 0x42101101u, 0x32301101u,
++    0x13301101u, 0x01011101u, 0x02011101u, 0x30111101u, 0x01111101u, 0x23111101u, 0x31211101u, 0x12211101u,
++    0x24211101u, 0x21311101u, 0x31411101u, 0x12411101u, 0x12021101u, 0x01121101u, 0x22121101u, 0x23121101u,
++    0x32221101u, 0x13131101u, 0x43231101u, 0x22341101u, 0x11441101u, 0x00102101u, 0x11102101u, 0x21202101u,
++    0x20302101u, 0x23012101u, 0x41312101u, 0x02312101u, 0x21122101u, 0x11222101u, 0x33222101u, 0x21422101u,
++    0x22142101u, 0x21103101u, 0x13103101u, 0x04103101u, 0x24113101u, 0x12313101u, 0x11233101u, 0x10104101u,
++    0x11014101u, 0x21224101u, 0x11234101u, 0x00100201u, 0x12010201u, 0x20110201u, 0x22130201u, 0x10101201u,
++    0x30101201u, 0x14101201u, 0x31011201u, 0x11111201u, 0x12111201u, 0x10211201u, 0x44311201u, 0x01021201u,
++    0x31121201u, 0x10221201u, 0x22421201u, 0x20131201u, 0x31131201u, 0x24331201u, 0x11141201u, 0x22141201u,
++    0x13141201u, 0x01002201u, 0x01302201u, 0x01112201u, 0x13112201u, 0x21212201u, 0x13212201u, 0x21412201u,
++    0x31022201u, 0x11232201u, 0x30133201u, 0x13043201u, 0x31114201u, 0x11135201u, 0x20210301u, 0x12320301u,
++    0x41111301u, 0x13111301u, 0x21211301u, 0x10311301u, 0x12311301u, 0x31121301u, 0x12121301u, 0x21321301u,
++    0x10231301u, 0x31002301u, 0x10112301u, 0x11112301u, 0x41212301u, 0x22022301u, 0x22132301u, 0x21223301u,
++    0x22223301u, 0x12211401u, 0x22114401u, 0x01111501u, 0x30000011u, 0x21000011u, 0x14100011u, 0x00200011u,
++    0x21200011u, 0x10210011u, 0x10020011u, 0x21120011u, 0x22030011u, 0x02130011u, 0x21230011u, 0x01101011u,
++    0x21101011u, 0x01201011u, 0x20011011u, 0x11011011u, 0x32011011u, 0x14011011u, 0x10111011u, 0x11111011u,
++    0x02111011u, 0x23111011u, 0x34111011u, 0x11311011u, 0x21411011u, 0x01121011u, 0x42221011u, 0x34221011u,
++    0x12321011u, 0x30231011u, 0x01231011u, 0x24231011u, 0x21041011u, 0x02141011u, 0x12141011u, 0x23141011u,
++    0x13102011u, 0x20112011u, 0x01112011u, 0x21212011u, 0x04212011u, 0x01312011u, 0x12412011u, 0x22022011u,
++    0x20122011u, 0x01122011u, 0x11222011u, 0x02032011u, 0x10132011u, 0x11242011u, 0x11442011u, 0x00003011u,
++    0x11203011u, 0x11303011u, 0x10113011u, 0x20113011u, 0x12313011u, 0x11123011u, 0x00223011u, 0x21323011u,
++    0x13323011u, 0x11423011u, 0x11143011u, 0x13143011u, 0x10114011u, 0x21114011u, 0x12114011u, 0x22214011u,
++    0x12314011u, 0x01024011u, 0x14124011u, 0x11000111u, 0x12000111u, 0x02100111u, 0x21200111u, 0x13200111u,
++    0x12300111u, 0x10010111u, 0x41010111u, 0x13010111u, 0x33010111u, 0x10110111u, 0x20110111u, 0x32110111u,
++    0x32210111u, 0x11020111u, 0x11120111u, 0x21120111u, 0x23120111u, 0x03220111u, 0x11320111u, 0x13320111u,
++    0x10230111u, 0x20430111u, 0x01040111u, 0x21140111u, 0x32140111u, 0x11001111u, 0x03001111u, 0x50101111u,
++    0x41101111u, 0x24201111u, 0x21301111u, 0x00011111u, 0x11011111u, 0x21011111u, 0x41011111u, 0x10111111u,
++    0x02111111u, 0x43111111u, 0x53111111u, 0x44111111u, 0x15111111u, 0x00211111u, 0x01211111u, 0x33211111u,
++    0x04211111u, 0x34211111u, 0x15211111u, 0x21311111u, 0x51311111u, 0x52311111u, 0x43311111u, 0x41411111u,
++    0x12411111u, 0x13411111u, 0x14411111u, 0x35411111u, 0x11511111u, 0x21511111u, 0x12511111u, 0x14511111u,
++    0x21021111u, 0x22021111u, 0x03021111u, 0x14021111u, 0x34021111u, 0x20121111u, 0x40121111u, 0x11121111u,
++    0x24121111u, 0x44121111u, 0x51221111u, 0x02221111u, 0x13221111u, 0x14221111u, 0x10321111u, 0x20321111u,
++    0x11321111u, 0x21321111u, 0x42321111u, 0x23321111u, 0x24321111u, 0x11421111u, 0x21421111u, 0x12421111u,
++    0x41521111u, 0x31031111u, 0x10131111u, 0x41131111u, 0x32131111u, 0x15131111u, 0x41231111u, 0x12231111u,
++    0x52231111u, 0x23231111u, 0x04231111u, 0x12331111u, 0x22431111u, 0x23431111u, 0x43431111u, 0x14431111u,
++    0x11531111u, 0x21041111u, 0x11141111u, 0x31141111u, 0x03141111u, 0x53141111u, 0x34141111u, 0x45141111u,
++    0x41241111u, 0x12241111u, 0x22241111u, 0x13241111u, 0x13341111u, 0x24341111u, 0x15341111u, 0x41441111u,
++    0x12441111u, 0x32541111u, 0x13541111u, 0x11151111u, 0x42151111u, 0x21251111u, 0x13251111u, 0x15251111u,
++    0x11351111u, 0x11002111u, 0x11102111u, 0x32102111u, 0x12202111u, 0x32302111u, 0x21402111u, 0x23402111u,
++    0x31012111u, 0x42012111u, 0x10112111u, 0x51112111u, 0x22112111u, 0x42112111u, 0x33112111u, 0x25112111u,
++    0x35112111u, 0x41212111u, 0x02212111u, 0x23212111u, 0x14212111u, 0x34212111u, 0x13312111u, 0x54312111u,
++    0x01412111u, 0x31412111u, 0x24412111u, 0x11512111u, 0x00122111u, 0x41122111u, 0x12122111u, 0x42122111u,
++    0x03122111u, 0x24122111u, 0x10222111u, 0x22222111u, 0x14222111u, 0x24222111u, 0x03422111u, 0x11522111u,
++    0x12522111u, 0x31132111u, 0x23132111u, 0x14132111u, 0x31232111u, 0x12232111u, 0x23232111u, 0x11332111u,
++    0x21332111u, 0x41332111u, 0x32142111u, 0x01342111u, 0x41342111u, 0x12152111u, 0x33352111u, 0x25452111u,
++    0x31103111u, 0x13103111u, 0x14013111u, 0x41113111u, 0x12113111u, 0x22113111u, 0x32113111u, 0x03113111u,
++    0x34113111u, 0x44113111u, 0x00213111u, 0x22213111u, 0x43213111u, 0x21313111u, 0x23313111u, 0x53313111u,
++    0x14313111u, 0x11413111u, 0x13413111u, 0x42513111u, 0x22023111u, 0x01123111u, 0x41123111u, 0x33123111u,
++    0x14123111u, 0x20223111u, 0x12223111u, 0x22223111u, 0x32223111u, 0x40323111u, 0x11323111u, 0x52323111u,
++    0x11423111u, 0x33423111u, 0x32033111u, 0x11133111u, 0x23133111u, 0x24133111u, 0x44133111u, 0x51233111u,
++    0x34233111u, 0x22333111u, 0x23433111u, 0x41143111u, 0x22143111u, 0x14143111u, 0x11243111u, 0x21343111u,
++    0x11443111u, 0x11153111u, 0x33153111u, 0x41253111u, 0x11553111u, 0x30104111u, 0x15104111u, 0x11204111u,
++    0x11114111u, 0x21114111u, 0x51114111u, 0x13114111u, 0x23114111u, 0x43114111u, 0x31214111u, 0x13214111u,
++    0x41314111u, 0x22314111u, 0x44314111u, 0x21414111u, 0x14414111u, 0x13514111u, 0x30124111u, 0x21124111u,
++    0x12124111u, 0x15124111u, 0x10224111u, 0x23224111u, 0x31424111u, 0x13424111u, 0x15424111u, 0x11524111u,
++    0x11134111u, 0x21134111u, 0x12234111u, 0x42234111u, 0x21334111u, 0x11434111u, 0x11144111u, 0x13144111u,
++    0x12344111u, 0x13354111u, 0x31115111u, 0x11215111u, 0x42415111u, 0x11225111u, 0x31225111u, 0x12225111u,
++    0x11435111u, 0x34145111u, 0x41155111u, 0x11455111u, 0x21100211u, 0x22200211u, 0x11300211u, 0x00010211u,
++    0x10010211u, 0x20010211u, 0x12010211u, 0x23110211u, 0x11310211u, 0x14220211u, 0x22230211u, 0x10101211u,
++    0x31101211u, 0x22101211u, 0x32101211u, 0x10401211u, 0x33011211u, 0x44111211u, 0x54111211u, 0x51211211u,
++    0x42211211u, 0x13211211u, 0x11311211u, 0x41311211u, 0x41411211u, 0x12411211u, 0x11511211u, 0x32021211u,
++    0x42121211u, 0x24121211u, 0x00221211u, 0x02221211u, 0x22221211u, 0x32221211u, 0x13221211u, 0x33221211u,
++    0x34221211u, 0x15421211u, 0x24031211u, 0x01131211u, 0x51131211u, 0x22131211u, 0x43131211u, 0x20231211u,
++    0x21331211u, 0x41331211u, 0x12331211u, 0x31431211u, 0x12431211u, 0x41141211u, 0x33141211u, 0x04141211u,
++    0x24141211u, 0x21241211u, 0x02241211u, 0x10441211u, 0x11151211u, 0x23002211u, 0x20102211u, 0x51102211u,
++    0x12102211u, 0x30202211u, 0x21012211u, 0x23112211u, 0x43112211u, 0x14112211u, 0x24112211u, 0x44112211u,
++    0x12212211u, 0x12312211u, 0x42312211u, 0x11412211u, 0x22412211u, 0x34412211u, 0x20022211u, 0x04022211u,
++    0x10122211u, 0x30122211u, 0x41122211u, 0x12122211u, 0x32122211u, 0x10222211u, 0x01222211u, 0x22222211u,
++    0x14222211u, 0x15222211u, 0x20322211u, 0x21322211u, 0x12322211u, 0x23322211u, 0x31422211u, 0x11132211u,
++    0x41132211u, 0x42232211u, 0x13232211u, 0x01142211u, 0x42142211u, 0x23142211u, 0x13342211u, 0x11442211u,
++    0x21003211u, 0x01203211u, 0x21203211u, 0x00113211u, 0x02113211u, 0x13113211u, 0x33113211u, 0x15113211u,
++    0x41213211u, 0x13213211u, 0x11313211u, 0x31313211u, 0x21413211u, 0x41413211u, 0x31023211u, 0x51123211u,
++    0x12123211u, 0x23123211u, 0x53123211u, 0x15123211u, 0x02223211u, 0x12133211u, 0x13133211u, 0x01233211u,
++    0x14233211u, 0x11433211u, 0x21143211u, 0x11243211u, 0x21243211u, 0x32243211u, 0x31443211u, 0x13153211u,
++    0x12114211u, 0x00214211u, 0x41214211u, 0x13214211u, 0x31314211u, 0x12314211u, 0x22314211u, 0x24314211u,
++    0x33414211u, 0x42124211u, 0x12224211u, 0x11324211u, 0x11134211u, 0x22134211u, 0x44434211u, 0x12534211u,
++    0x41444211u, 0x11115211u, 0x42115211u, 0x13115211u, 0x11315211u, 0x51125211u, 0x21245211u, 0x02110311u,
++    0x22110311u, 0x01210311u, 0x23310311u, 0x10120311u, 0x23120311u, 0x31101311u, 0x12011311u, 0x01111311u,
++    0x13111311u, 0x15111311u, 0x35111311u, 0x41211311u, 0x14211311u, 0x31311311u, 0x15311311u, 0x11411311u,
++    0x31411311u, 0x13411311u, 0x23021311u, 0x41121311u, 0x32121311u, 0x04121311u, 0x34121311u, 0x40221311u,
++    0x12221311u, 0x52221311u, 0x14321311u, 0x21421311u, 0x42421311u, 0x54421311u, 0x11031311u, 0x11131311u,
++    0x21131311u, 0x22131311u, 0x12231311u, 0x21141311u, 0x12141311u, 0x14241311u, 0x13341311u, 0x32441311u,
++    0x22151311u, 0x12451311u, 0x02102311u, 0x12102311u, 0x10202311u, 0x21112311u, 0x32112311u, 0x23112311u,
++    0x21212311u, 0x13212311u, 0x11312311u, 0x31312311u, 0x12312311u, 0x11122311u, 0x12122311u, 0x13122311u,
++    0x14122311u, 0x22322311u, 0x02032311u, 0x34332311u, 0x12432311u, 0x11142311u, 0x12142311u, 0x14442311u,
++    0x21152311u, 0x14152311u, 0x12252311u, 0x01213311u, 0x15313311u, 0x14413311u, 0x12513311u, 0x10023311u,
++    0x33123311u, 0x12223311u, 0x32133311u, 0x21433311u, 0x12243311u, 0x11114311u, 0x22114311u, 0x13114311u,
++    0x34114311u, 0x21214311u, 0x12214311u, 0x55214311u, 0x11414311u, 0x11124311u, 0x22224311u, 0x11324311u,
++    0x21134311u, 0x12134311u, 0x43234311u, 0x11144311u, 0x41144311u, 0x53154311u, 0x11115311u, 0x14315311u,
++    0x32525311u, 0x11135311u, 0x14135311u, 0x35235311u, 0x20100411u, 0x01110411u, 0x01120411u, 0x41230411u,
++    0x31111411u, 0x41111411u, 0x22111411u, 0x33111411u, 0x14111411u, 0x24111411u, 0x44111411u, 0x21211411u,
++    0x03211411u, 0x11311411u, 0x31311411u, 0x53311411u, 0x34311411u, 0x21411411u, 0x12411411u, 0x12511411u,
++    0x22021411u, 0x11121411u, 0x41121411u, 0x03121411u, 0x24121411u, 0x10221411u, 0x21221411u, 0x22221411u,
++    0x43221411u, 0x11321411u, 0x51421411u, 0x32421411u, 0x12131411u, 0x14131411u, 0x13231411u, 0x11331411u,
++    0x14431411u, 0x11531411u, 0x11141411u, 0x21141411u, 0x51141411u, 0x23141411u, 0x43141411u, 0x12241411u,
++    0x32241411u, 0x41441411u, 0x22451411u, 0x11102411u, 0x12102411u, 0x14112411u, 0x12212411u, 0x32212411u,
++    0x12312411u, 0x22512411u, 0x11122411u, 0x21122411u, 0x13122411u, 0x23422411u, 0x11132411u, 0x43132411u,
++    0x10232411u, 0x12232411u, 0x41142411u, 0x21242411u, 0x11342411u, 0x11303411u, 0x10113411u, 0x41113411u,
++    0x23113411u, 0x51313411u, 0x33313411u, 0x31413411u, 0x31123411u, 0x25123411u, 0x11223411u, 0x11423411u,
++    0x14133411u, 0x34143411u, 0x42253411u, 0x31214411u, 0x12214411u, 0x52514411u, 0x11124411u, 0x31224411u,
++    0x11244411u, 0x41115411u, 0x11315411u, 0x11111511u, 0x12111511u, 0x42111511u, 0x14111511u, 0x24111511u,
++    0x21211511u, 0x12211511u, 0x14411511u, 0x11121511u, 0x12131511u, 0x31231511u, 0x21151511u, 0x12532511u,
++    0x55142511u, 0x12342511u, 0x11113511u, 0x22113511u, 0x13313511u, 0x12133511u, 0x11114511u, 0x24534511u,
++    0x15345511u, 0x10300021u, 0x31320021u, 0x01001021u, 0x22011021u, 0x14011021u, 0x31111021u, 0x32111021u,
++    0x13111021u, 0x23111021u, 0x20211021u, 0x31211021u, 0x21311021u, 0x11411021u, 0x12021021u, 0x10221021u,
++    0x11221021u, 0x10131021u, 0x02231021u, 0x12202021u, 0x11112021u, 0x12112021u, 0x21312021u, 0x00022021u,
++    0x22122021u, 0x22222021u, 0x01322021u, 0x11032021u, 0x21132021u, 0x11142021u, 0x00113021u, 0x11123021u,
++    0x02204021u, 0x11314021u, 0x31234021u, 0x11434021u, 0x00010121u, 0x02210121u, 0x23210121u, 0x11310121u,
++    0x21310121u, 0x11510121u, 0x11120121u, 0x41120121u, 0x22220121u, 0x32420121u, 0x12130121u, 0x00101121u,
++    0x40101121u, 0x10201121u, 0x11201121u, 0x03201121u, 0x11011121u, 0x20111121u, 0x01111121u, 0x31111121u,
++    0x33111121u, 0x15111121u, 0x21211121u, 0x41211121u, 0x12211121u, 0x42211121u, 0x43211121u, 0x04211121u,
++    0x10311121u, 0x31311121u, 0x33311121u, 0x11411121u, 0x42411121u, 0x23511121u, 0x53511121u, 0x20021121u,
++    0x21021121u, 0x00221121u, 0x10221121u, 0x21221121u, 0x33221121u, 0x34221121u, 0x21321121u, 0x41321121u,
++    0x14321121u, 0x24321121u, 0x12421121u, 0x21521121u, 0x01031121u, 0x12031121u, 0x53131121u, 0x14131121u,
++    0x11331121u, 0x13431121u, 0x30141121u, 0x11141121u, 0x51141121u, 0x34241121u, 0x11341121u, 0x11541121u,
++    0x23151121u, 0x21251121u, 0x13351121u, 0x01102121u, 0x41202121u, 0x12302121u, 0x31402121u, 0x10012121u,
++    0x20112121u, 0x30112121u, 0x31112121u, 0x41112121u, 0x43112121u, 0x14112121u, 0x24112121u, 0x42212121u,
++    0x13212121u, 0x23212121u, 0x01312121u, 0x51312121u, 0x15312121u, 0x21412121u, 0x32122121u, 0x31222121u,
++    0x41222121u, 0x55522121u, 0x21132121u, 0x31132121u, 0x42132121u, 0x41232121u, 0x23232121u, 0x31332121u,
++    0x43332121u, 0x12432121u, 0x21142121u, 0x12242121u, 0x22342121u, 0x13203121u, 0x33013121u, 0x31113121u,
++    0x12113121u, 0x24113121u, 0x15113121u, 0x11213121u, 0x21213121u, 0x41213121u, 0x14313121u, 0x22413121u,
++    0x44413121u, 0x11513121u, 0x23513121u, 0x20123121u, 0x51123121u, 0x12123121u, 0x23123121u, 0x21223121u,
++    0x32223121u, 0x24223121u, 0x24323121u, 0x22423121u, 0x10133121u, 0x11233121u, 0x14143121u, 0x11353121u,
++    0x22104121u, 0x31014121u, 0x11114121u, 0x12114121u, 0x32214121u, 0x11024121u, 0x21124121u, 0x32124121u,
++    0x02224121u, 0x22224121u, 0x11324121u, 0x02134121u, 0x11234121u, 0x11144121u, 0x22144121u, 0x15154121u,
++    0x21115121u, 0x11125121u, 0x12125121u, 0x30110221u, 0x13110221u, 0x14210221u, 0x21310221u, 0x13310221u,
++    0x10020221u, 0x13220221u, 0x12030221u, 0x00001221u, 0x22001221u, 0x11101221u, 0x02101221u, 0x03201221u,
++    0x11401221u, 0x20011221u, 0x01111221u, 0x21111221u, 0x02111221u, 0x42111221u, 0x23111221u, 0x43111221u,
++    0x00211221u, 0x12211221u, 0x22211221u, 0x42211221u, 0x20411221u, 0x21411221u, 0x13411221u, 0x43411221u,
++    0x11121221u, 0x31121221u, 0x41121221u, 0x02121221u, 0x12121221u, 0x11221221u, 0x22221221u, 0x11421221u,
++    0x34521221u, 0x14031221u, 0x32131221u, 0x12231221u, 0x11331221u, 0x01141221u, 0x21141221u, 0x12141221u,
++    0x22241221u, 0x43241221u, 0x33251221u, 0x52551121u, 0x01112221u, 0x41112221u, 0x12112221u, 0x14112221u,
++    0x20212221u, 0x14212221u, 0x32312221u, 0x31412221u, 0x32412221u, 0x10022221u, 0x12022221u, 0x20122221u,
++    0x30122221u, 0x12122221u, 0x22122221u, 0x13122221u, 0x34122221u, 0x20322221u, 0x12422221u, 0x22132221u,
++    0x32132221u, 0x01232221u, 0x11142221u, 0x32142221u, 0x21342221u, 0x14103221u, 0x11013221u, 0x32113221u,
++    0x33113221u, 0x11213221u, 0x11413221u, 0x12413221u, 0x14123221u, 0x22323221u, 0x10133221u, 0x14243221u,
++    0x21114221u, 0x12114221u, 0x32114221u, 0x11214221u, 0x21314221u, 0x41124221u, 0x12324221u, 0x21134221u,
++    0x43134221u, 0x22125221u, 0x13155221u, 0x42555221u, 0x10110321u, 0x42110321u, 0x31310321u, 0x13330321u,
++    0x21201321u, 0x13201321u, 0x31111321u, 0x41111321u, 0x33111321u, 0x14111321u, 0x24211321u, 0x10311321u,
++    0x22311321u, 0x13311321u, 0x41411321u, 0x12411321u, 0x12021321u, 0x22121321u, 0x03221321u, 0x22421321u,
++    0x12031321u, 0x33131321u, 0x14231321u, 0x25231321u, 0x31141321u, 0x11241321u, 0x31441321u, 0x51151321u,
++    0x31102321u, 0x31012321u, 0x21112321u, 0x51112321u, 0x12112321u, 0x13112321u, 0x43112321u, 0x21212321u,
++    0x32212321u, 0x13212321u, 0x11412321u, 0x11222321u, 0x12222321u, 0x11132321u, 0x31132321u, 0x31232321u,
++    0x41113321u, 0x35113321u, 0x31213321u, 0x35513321u, 0x21223321u, 0x13223321u, 0x12233321u, 0x22443321u,
++    0x21114321u, 0x52114321u, 0x12124321u, 0x31424321u, 0x11434321u, 0x31111421u, 0x02111421u, 0x22111421u,
++    0x01211421u, 0x21211421u, 0x23211421u, 0x11311421u, 0x01121421u, 0x21121421u, 0x31121421u, 0x51121421u,
++    0x23121421u, 0x22221421u, 0x11321421u, 0x12421421u, 0x20131421u, 0x22212421u, 0x42212421u, 0x12122421u,
++    0x23232421u, 0x15242421u, 0x12342421u, 0x12003421u, 0x01113421u, 0x12113421u, 0x44313421u, 0x11323421u,
++    0x21143421u, 0x21114421u, 0x31314421u, 0x31134421u, 0x43134421u, 0x21334421u, 0x12044421u, 0x12111521u,
++    0x11411521u, 0x43411521u, 0x23321521u, 0x11231521u, 0x31112521u, 0x13122521u, 0x35222521u, 0x44442521u,
++    0x31443521u, 0x12200031u, 0x11010031u, 0x10210031u, 0x21101031u, 0x22101031u, 0x31201031u, 0x21111031u,
++    0x41111031u, 0x51111031u, 0x10211031u, 0x13211031u, 0x11311031u, 0x31021031u, 0x23221031u, 0x22112031u,
++    0x33112031u, 0x14222031u, 0x31324031u, 0x11015031u, 0x14110131u, 0x32210131u, 0x22120131u, 0x01220131u,
++    0x11140131u, 0x10201131u, 0x41301131u, 0x12011131u, 0x10111131u, 0x42111131u, 0x23111131u, 0x44111131u,
++    0x23211131u, 0x34211131u, 0x15211131u, 0x12311131u, 0x41411131u, 0x13411131u, 0x31511131u, 0x11021131u,
++    0x34021131u, 0x41121131u, 0x14121131u, 0x12221131u, 0x43221131u, 0x22421131u, 0x21131131u, 0x24131131u,
++    0x31231131u, 0x12231131u, 0x23331131u, 0x14331131u, 0x31531131u, 0x22141131u, 0x33141131u, 0x24141131u,
++    0x11241131u, 0x12341131u, 0x31441131u, 0x14541131u, 0x21151131u, 0x11451131u, 0x12102131u, 0x31202131u,
++    0x13302131u, 0x11402131u, 0x12012131u, 0x41112131u, 0x32112131u, 0x43112131u, 0x14112131u, 0x41212131u,
++    0x02212131u, 0x22412131u, 0x21122131u, 0x02122131u, 0x23122131u, 0x12222131u, 0x33522131u, 0x15522131u,
++    0x13132131u, 0x15132131u, 0x11142131u, 0x41142131u, 0x11242131u, 0x32242131u, 0x11342131u, 0x41152131u,
++    0x33452131u, 0x21013131u, 0x23013131u, 0x20113131u, 0x42113131u, 0x11213131u, 0x11313131u, 0x02313131u,
++    0x31123131u, 0x22123131u, 0x11423131u, 0x21233131u, 0x11143131u, 0x11153131u, 0x31114131u, 0x41114131u,
++    0x14114131u, 0x21214131u, 0x51214131u, 0x41414131u, 0x10224131u, 0x21234131u, 0x13434131u, 0x21354131u,
++    0x11115131u, 0x11315131u, 0x12415131u, 0x24135131u, 0x02100231u, 0x10110231u, 0x12110231u, 0x11210231u,
++    0x21310231u, 0x21120231u, 0x10230231u, 0x11001231u, 0x21101231u, 0x22101231u, 0x50011231u, 0x41111231u,
++    0x14111231u, 0x25111231u, 0x41211231u, 0x03211231u, 0x14211231u, 0x22311231u, 0x11411231u, 0x14411231u,
++    0x13511231u, 0x22021231u, 0x20121231u, 0x10221231u, 0x20221231u, 0x01131231u, 0x15131231u, 0x23231231u,
++    0x11331231u, 0x22141231u, 0x55241231u, 0x14341231u, 0x12151231u, 0x21202231u, 0x21012231u, 0x31112231u,
++    0x14112231u, 0x23212231u, 0x11312231u, 0x13312231u, 0x33312231u, 0x11122231u, 0x22222231u, 0x01322231u,
++    0x11522231u, 0x12132231u, 0x23132231u, 0x12232231u, 0x14432231u, 0x12142231u, 0x00103231u, 0x22113231u,
++    0x31213231u, 0x22213231u, 0x01123231u, 0x21123231u, 0x11323231u, 0x25133231u, 0x51533231u, 0x22143231u,
++    0x32343231u, 0x12204231u, 0x11114231u, 0x13314231u, 0x21514231u, 0x15124231u, 0x13134231u, 0x14335231u,
++    0x12110331u, 0x11130331u, 0x21201331u, 0x32111331u, 0x53111331u, 0x44111331u, 0x20211331u, 0x21411331u,
++    0x01121331u, 0x41121331u, 0x14121331u, 0x10221331u, 0x22221331u, 0x13221331u, 0x11421331u, 0x21331331u,
++    0x11141331u, 0x01241331u, 0x11351331u, 0x12102331u, 0x11202331u, 0x01012331u, 0x11312331u, 0x11022331u,
++    0x21422331u, 0x41142331u, 0x33152331u, 0x20113331u, 0x12113331u, 0x14113331u, 0x14513331u, 0x24323331u,
++    0x31153331u, 0x41114331u, 0x23114331u, 0x21214331u, 0x23414331u, 0x11144331u, 0x11110431u, 0x41111431u,
++    0x12111431u, 0x13111431u, 0x43111431u, 0x11211431u, 0x21211431u, 0x15211431u, 0x23311431u, 0x34121431u,
++    0x13141431u, 0x12151431u, 0x21112431u, 0x13112431u, 0x11412431u, 0x21122431u, 0x31322431u, 0x35452431u,
++    0x23113431u, 0x23313431u, 0x11114431u, 0x13134431u, 0x15115431u, 0x12215431u, 0x54125431u, 0x45355431u,
++    0x11111531u, 0x14211531u, 0x41521531u, 0x21131531u, 0x21241531u, 0x11322531u, 0x12123531u, 0x11314531u,
++    0x01111041u, 0x02121041u, 0x11421041u, 0x11102041u, 0x21222041u, 0x21110141u, 0x03210141u, 0x32130141u,
++    0x12101141u, 0x10111141u, 0x11111141u, 0x31111141u, 0x41111141u, 0x22111141u, 0x13111141u, 0x33111141u,
++    0x14111141u, 0x25111141u, 0x21211141u, 0x12211141u, 0x10311141u, 0x11311141u, 0x43311141u, 0x35311141u,
++    0x21411141u, 0x12411141u, 0x23411141u, 0x14411141u, 0x11511141u, 0x00121141u, 0x02121141u, 0x11221141u,
++    0x22221141u, 0x13221141u, 0x31321141u, 0x31131141u, 0x41131141u, 0x34131141u, 0x21231141u, 0x21431141u,
++    0x13531141u, 0x11141141u, 0x13141141u, 0x11341141u, 0x13151141u, 0x10102141u, 0x10012141u, 0x11112141u,
++    0x52112141u, 0x13112141u, 0x23112141u, 0x01212141u, 0x13212141u, 0x33212141u, 0x14212141u, 0x30312141u,
++    0x31122141u, 0x11132141u, 0x41132141u, 0x32132141u, 0x14332141u, 0x41342141u, 0x13442141u, 0x10103141u,
++    0x31113141u, 0x11213141u, 0x12213141u, 0x32213141u, 0x15213141u, 0x11123141u, 0x34123141u, 0x12223141u,
++    0x12333141u, 0x11343141u, 0x21114141u, 0x12114141u, 0x21314141u, 0x12314141u, 0x22324141u, 0x11134141u,
++    0x23134141u, 0x12234141u, 0x44334141u, 0x13154141u, 0x23115141u, 0x11215141u, 0x41315141u, 0x11145141u,
++    0x42445141u, 0x11111241u, 0x21111241u, 0x22111241u, 0x13111241u, 0x15111241u, 0x11211241u, 0x31211241u,
++    0x12211241u, 0x22211241u, 0x32211241u, 0x11311241u, 0x14311241u, 0x21121241u, 0x02121241u, 0x22121241u,
++    0x11221241u, 0x12221241u, 0x14131241u, 0x12231241u, 0x41331241u, 0x11141241u, 0x11102241u, 0x12112241u,
++    0x24112241u, 0x10212241u, 0x11412241u, 0x21122241u, 0x42122241u, 0x13122241u, 0x32222241u, 0x21132241u,
++    0x13142241u, 0x54442241u, 0x13113241u, 0x01114241u, 0x12114241u, 0x33114241u, 0x31124241u, 0x51334241u,
++    0x11111341u, 0x21111341u, 0x44311341u, 0x31411341u, 0x52221341u, 0x31131341u, 0x33241341u, 0x11341341u,
++    0x31112341u, 0x21212341u, 0x12132341u, 0x21313341u, 0x33123341u, 0x11323341u, 0x11133341u, 0x11114341u,
++    0x11415341u, 0x11310441u, 0x42111441u, 0x13111441u, 0x14111441u, 0x31211441u, 0x12311441u, 0x11121441u,
++    0x33131441u, 0x31441441u, 0x11112441u, 0x51212441u, 0x11243441u, 0x35314441u, 0x11124441u, 0x11534441u,
++    0x52144441u, 0x44425441u, 0x12121541u, 0x52141541u, 0x13141541u, 0x31112541u, 0x13422541u, 0x15443541u,
++    0x42524541u, 0x22354541u, 0x31101151u, 0x01111151u, 0x12111151u, 0x23111151u, 0x13311151u, 0x11411151u,
++    0x32411151u, 0x11121151u, 0x31121151u, 0x41321151u, 0x43131151u, 0x11331151u, 0x44331151u, 0x12141151u,
++    0x11112151u, 0x21212151u, 0x32212151u, 0x21122151u, 0x21142151u, 0x22452151u, 0x41113151u, 0x11423151u,
++    0x14133151u, 0x45143151u, 0x12114151u, 0x11214151u, 0x13424151u, 0x21524151u, 0x11134151u, 0x31134151u,
++    0x43145151u, 0x11111251u, 0x52511251u, 0x14112251u, 0x15233251u, 0x21254251u, 0x42115251u, 0x11111351u,
++    0x33111351u, 0x21311351u, 0x13312351u, 0x24132351u, 0x21232351u, 0x32113351u, 0x11213351u, 0x31313351u,
++    0x35353351u, 0x12234351u, 0x21111451u, 0x12251451u, 0x41112451u, 0x11132451u, 0x44432451u, 0x41321551u,
++    0x11312551u, 0x24512551u, 0x23113551u, 0x31235551u, 0x10110002u, 0x31110002u, 0x02110002u, 0x21310002u,
++    0x21120002u, 0x30201002u, 0x10301002u, 0x10111002u, 0x22211002u, 0x12112002u, 0x32212002u, 0x10122002u,
++    0x12214002u, 0x11100102u, 0x00200102u, 0x10010102u, 0x02010102u, 0x22110102u, 0x10101102u, 0x31201102u,
++    0x12111102u, 0x12211102u, 0x30021102u, 0x11021102u, 0x02121102u, 0x21221102u, 0x22221102u, 0x21202102u,
++    0x11012102u, 0x01112102u, 0x31112102u, 0x32112102u, 0x10212102u, 0x20312102u, 0x11122102u, 0x24122102u,
++    0x12132102u, 0x21113102u, 0x23113102u, 0x11213102u, 0x33213102u, 0x32114102u, 0x21124102u, 0x31010202u,
++    0x01110202u, 0x13120202u, 0x21101202u, 0x11201202u, 0x40111202u, 0x32111202u, 0x01211202u, 0x31311202u,
++    0x22311202u, 0x13221202u, 0x11131202u, 0x22131202u, 0x20231202u, 0x12102202u, 0x14112202u, 0x10122202u,
++    0x31113202u, 0x10101302u, 0x22201302u, 0x12011302u, 0x20111302u, 0x31211302u, 0x11311302u, 0x31121302u,
++    0x25121302u, 0x30221302u, 0x11221302u, 0x03331302u, 0x11112302u, 0x23112302u, 0x12212302u, 0x11022302u,
++    0x22122302u, 0x31222302u, 0x10123302u, 0x21123302u, 0x12011402u, 0x01112402u, 0x21112402u, 0x21312402u,
++    0x22122402u, 0x22100012u, 0x22300012u, 0x00010012u, 0x20110012u, 0x12110012u, 0x11210012u, 0x01020012u,
++    0x13120012u, 0x20101012u, 0x12101012u, 0x23101012u, 0x22011012u, 0x23111012u, 0x14111012u, 0x11211012u,
++    0x31311012u, 0x32311012u, 0x12221012u, 0x13321012u, 0x12131012u, 0x11141012u, 0x21241012u, 0x12402012u,
++    0x01312012u, 0x31122012u, 0x41122012u, 0x04122012u, 0x12222012u, 0x21322012u, 0x22322012u, 0x22132012u,
++    0x11232012u, 0x11103012u, 0x14103012u, 0x12213012u, 0x21204012u, 0x11224012u, 0x21000112u, 0x12000112u,
++    0x41100112u, 0x02400112u, 0x11210112u, 0x02210112u, 0x10410112u, 0x11120112u, 0x12120112u, 0x01320112u,
++    0x01030112u, 0x21030112u, 0x20130112u, 0x14140112u, 0x20001112u, 0x21001112u, 0x13001112u, 0x01101112u,
++    0x41201112u, 0x32011112u, 0x14011112u, 0x24011112u, 0x41111112u, 0x42111112u, 0x43111112u, 0x25111112u,
++    0x20211112u, 0x12211112u, 0x42211112u, 0x43211112u, 0x14211112u, 0x34211112u, 0x15311112u, 0x11411112u,
++    0x41411112u, 0x13411112u, 0x23411112u, 0x14411112u, 0x10021112u, 0x31021112u, 0x41121112u, 0x51121112u,
++    0x32121112u, 0x42121112u, 0x13121112u, 0x33121112u, 0x00221112u, 0x21221112u, 0x31221112u, 0x13221112u,
++    0x33221112u, 0x41321112u, 0x21421112u, 0x51421112u, 0x22421112u, 0x24421112u, 0x45421112u, 0x21521112u,
++    0x11031112u, 0x23031112u, 0x11131112u, 0x21131112u, 0x32131112u, 0x24131112u, 0x31231112u, 0x14231112u,
++    0x24231112u, 0x12331112u, 0x54331112u, 0x11431112u, 0x12531112u, 0x12041112u, 0x41141112u, 0x12141112u,
++    0x11241112u, 0x21341112u, 0x11151112u, 0x21151112u, 0x23151112u, 0x11002112u, 0x13002112u, 0x31102112u,
++    0x42302112u, 0x20012112u, 0x11112112u, 0x23112112u, 0x43112112u, 0x34112112u, 0x25112112u, 0x31212112u,
++    0x03212112u, 0x14212112u, 0x22312112u, 0x23312112u, 0x10412112u, 0x11412112u, 0x33412112u, 0x13512112u,
++    0x21122112u, 0x12122112u, 0x23222112u, 0x12322112u, 0x11422112u, 0x31422112u, 0x31032112u, 0x20132112u,
++    0x51132112u, 0x12332112u, 0x21432112u, 0x14432112u, 0x11142112u, 0x41142112u, 0x13242112u, 0x34242112u,
++    0x11342112u, 0x12152112u, 0x13452112u, 0x22103112u, 0x42103112u, 0x11303112u, 0x02013112u, 0x14013112u,
++    0x20113112u, 0x41213112u, 0x22213112u, 0x10123112u, 0x11123112u, 0x12123112u, 0x22123112u, 0x32123112u,
++    0x15123112u, 0x14223112u, 0x20423112u, 0x22033112u, 0x23133112u, 0x22333112u, 0x14333112u, 0x51433112u,
++    0x21143112u, 0x12143112u, 0x31243112u, 0x12204112u, 0x11014112u, 0x12014112u, 0x32214112u, 0x14214112u,
++    0x11514112u, 0x10024112u, 0x31124112u, 0x23124112u, 0x31324112u, 0x11134112u, 0x12234112u, 0x42234112u,
++    0x11244112u, 0x14344112u, 0x21154112u, 0x11115112u, 0x22115112u, 0x34115112u, 0x25215112u, 0x13315112u,
++    0x11415112u, 0x21125112u, 0x11145112u, 0x12100212u, 0x00200212u, 0x11300212u, 0x41110212u, 0x14110212u,
++    0x21210212u, 0x01120212u, 0x11120212u, 0x22120212u, 0x23230212u, 0x11001212u, 0x32001212u, 0x21101212u,
++    0x03201212u, 0x14201212u, 0x24301212u, 0x10011212u, 0x13011212u, 0x23011212u, 0x24011212u, 0x20111212u,
++    0x01111212u, 0x53111212u, 0x00211212u, 0x02211212u, 0x42211212u, 0x33211212u, 0x10311212u, 0x13311212u,
++    0x43311212u, 0x21411212u, 0x11511212u, 0x41511212u, 0x33511212u, 0x42121212u, 0x51221212u, 0x12221212u,
++    0x14221212u, 0x11321212u, 0x12321212u, 0x11421212u, 0x21421212u, 0x21521212u, 0x15131212u, 0x01231212u,
++    0x11141212u, 0x12141212u, 0x21241212u, 0x13241212u, 0x22341212u, 0x11441212u, 0x54451212u, 0x21202212u,
++    0x12302212u, 0x11012212u, 0x12012212u, 0x41112212u, 0x33112212u, 0x11212212u, 0x12312212u, 0x21412212u,
++    0x13412212u, 0x22022212u, 0x21122212u, 0x03122212u, 0x33122212u, 0x13422212u, 0x41232212u, 0x22232212u,
++    0x11332212u, 0x11142212u, 0x21142212u, 0x31242212u, 0x41452212u, 0x02013212u, 0x11113212u, 0x10213212u,
++    0x02213212u, 0x14213212u, 0x13313212u, 0x11123212u, 0x24123212u, 0x31233212u, 0x20104212u, 0x41114212u,
++    0x22114212u, 0x10024212u, 0x21124212u, 0x21224212u, 0x12424212u, 0x11234212u, 0x13234212u, 0x11144212u,
++    0x35425212u, 0x41135212u, 0x55245212u, 0x15545212u, 0x00110312u, 0x21110312u, 0x23410312u, 0x02020312u,
++    0x21140312u, 0x02101312u, 0x02011312u, 0x43111312u, 0x34111312u, 0x01211312u, 0x21211312u, 0x13211312u,
++    0x20311312u, 0x01311312u, 0x24311312u, 0x11411312u, 0x24511312u, 0x20121312u, 0x21221312u, 0x01031312u,
++    0x10231312u, 0x21331312u, 0x31141312u, 0x42141312u, 0x13151312u, 0x22102312u, 0x42012312u, 0x31112312u,
++    0x12112312u, 0x22112312u, 0x04112312u, 0x30212312u, 0x44212312u, 0x32312312u, 0x11412312u, 0x21022312u,
++    0x12222312u, 0x12242312u, 0x21203312u, 0x11413312u, 0x21123312u, 0x11323312u, 0x10233312u, 0x41333312u,
++    0x11533312u, 0x11114312u, 0x13114312u, 0x43114312u, 0x01214312u, 0x12314312u, 0x32314312u, 0x31124312u,
++    0x11011412u, 0x41011412u, 0x00111412u, 0x21111412u, 0x31111412u, 0x13111412u, 0x14111412u, 0x34111412u,
++    0x20211412u, 0x11211412u, 0x31211412u, 0x11311412u, 0x21311412u, 0x33311412u, 0x41411412u, 0x31121412u,
++    0x21221412u, 0x13221412u, 0x11131412u, 0x32131412u, 0x13131412u, 0x14131412u, 0x35131412u, 0x11231412u,
++    0x12141412u, 0x22112412u, 0x11212412u, 0x12212412u, 0x12412412u, 0x11122412u, 0x12122412u, 0x11322412u,
++    0x52542412u, 0x35152412u, 0x11113412u, 0x31213412u, 0x12213412u, 0x24213412u, 0x11143412u, 0x11334412u,
++    0x15254412u, 0x13115412u, 0x31415412u, 0x23111512u, 0x13141512u, 0x43241512u, 0x51212512u, 0x15232512u,
++    0x34123512u, 0x41433512u, 0x42114512u, 0x14114512u, 0x34225512u, 0x12545512u, 0x11110022u, 0x12110022u,
++    0x21020022u, 0x11001022u, 0x12001022u, 0x01201022u, 0x21011022u, 0x04111022u, 0x24111022u, 0x01211022u,
++    0x21311022u, 0x12311022u, 0x01021022u, 0x00121022u, 0x10121022u, 0x31121022u, 0x13121022u, 0x22221022u,
++    0x23031022u, 0x11131022u, 0x41131022u, 0x10112022u, 0x11112022u, 0x32112022u, 0x11212022u, 0x32212022u,
++    0x12222022u, 0x12113022u, 0x23313022u, 0x11123022u, 0x12200122u, 0x01300122u, 0x11110122u, 0x22210122u,
++    0x14120122u, 0x11320122u, 0x11030122u, 0x01230122u, 0x21230122u, 0x22340122u, 0x20001122u, 0x32101122u,
++    0x42201122u, 0x41011122u, 0x21111122u, 0x51111122u, 0x02111122u, 0x03111122u, 0x34111122u, 0x22311122u,
++    0x24311122u, 0x12411122u, 0x13411122u, 0x12021122u, 0x12121122u, 0x22121122u, 0x13121122u, 0x31221122u,
++    0x51221122u, 0x42221122u, 0x23221122u, 0x35221122u, 0x21321122u, 0x11421122u, 0x11031122u, 0x51131122u,
++    0x12131122u, 0x13131122u, 0x24131122u, 0x11331122u, 0x12331122u, 0x21431122u, 0x41431122u, 0x10141122u,
++    0x21141122u, 0x13141122u, 0x43141122u, 0x11241122u, 0x51351122u, 0x10002122u, 0x21002122u, 0x21102122u,
++    0x13102122u, 0x10202122u, 0x12012122u, 0x01112122u, 0x02112122u, 0x52112122u, 0x15112122u, 0x13212122u,
++    0x24212122u, 0x21312122u, 0x02312122u, 0x21122122u, 0x14222122u, 0x22422122u, 0x11522122u, 0x21032122u,
++    0x41132122u, 0x34132122u, 0x01232122u, 0x22232122u, 0x31332122u, 0x12242122u, 0x11342122u, 0x30103122u,
++    0x11103122u, 0x12203122u, 0x23203122u, 0x21013122u, 0x20113122u, 0x12113122u, 0x11213122u, 0x21313122u,
++    0x31123122u, 0x11323122u, 0x54133122u, 0x11143122u, 0x12143122u, 0x11114122u, 0x21114122u, 0x31114122u,
++    0x21214122u, 0x13214122u, 0x12314122u, 0x41414122u, 0x13024122u, 0x22224122u, 0x14134122u, 0x12334122u,
++    0x54544122u, 0x34254122u, 0x43115122u, 0x22315122u, 0x11225122u, 0x12010222u, 0x00310222u, 0x13120222u,
++    0x44130222u, 0x21340222u, 0x11101222u, 0x11201222u, 0x31201222u, 0x11011222u, 0x22111222u, 0x33111222u,
++    0x04111222u, 0x24111222u, 0x30211222u, 0x12211222u, 0x30311222u, 0x11311222u, 0x32311222u, 0x10021222u,
++    0x14121222u, 0x21221222u, 0x31221222u, 0x13221222u, 0x43221222u, 0x11131222u, 0x31231222u, 0x12231222u,
++    0x02331222u, 0x11431222u, 0x41041222u, 0x22141222u, 0x11241222u, 0x02102222u, 0x01012222u, 0x31012222u,
++    0x13012222u, 0x00112222u, 0x23112222u, 0x24112222u, 0x13212222u, 0x21312222u, 0x11412222u, 0x21122222u,
++    0x12122222u, 0x11222222u, 0x21222222u, 0x13322222u, 0x11132222u, 0x14132222u, 0x32023222u, 0x41323222u,
++    0x33333222u, 0x12104222u, 0x12114222u, 0x44114222u, 0x11124222u, 0x21101322u, 0x31111322u, 0x12111322u,
++    0x32111322u, 0x03111322u, 0x10211322u, 0x31121322u, 0x12121322u, 0x23121322u, 0x01221322u, 0x31421322u,
++    0x11131322u, 0x11141322u, 0x22112322u, 0x22312322u, 0x11222322u, 0x21222322u, 0x13432322u, 0x11242322u,
++    0x13242322u, 0x11013322u, 0x31114322u, 0x21214322u, 0x13124322u, 0x42135322u, 0x12111422u, 0x32111422u,
++    0x13211422u, 0x15511422u, 0x11121422u, 0x12121422u, 0x21221422u, 0x42221422u, 0x10331422u, 0x21141422u,
++    0x31341422u, 0x30112422u, 0x12112422u, 0x11212422u, 0x11322422u, 0x22132422u, 0x32113422u, 0x11553422u,
++    0x11214422u, 0x12224422u, 0x55544422u, 0x53445422u, 0x21111522u, 0x14151522u, 0x45512522u, 0x51143522u,
++    0x11135522u, 0x13255522u, 0x41255522u, 0x10110032u, 0x13201032u, 0x20311032u, 0x12311032u, 0x33411032u,
++    0x13121032u, 0x21212032u, 0x12122032u, 0x01110132u, 0x12110132u, 0x20210132u, 0x12410132u, 0x10201132u,
++    0x11401132u, 0x22011132u, 0x13011132u, 0x31111132u, 0x13111132u, 0x53111132u, 0x31211132u, 0x21411132u,
++    0x11511132u, 0x42121132u, 0x45121132u, 0x10221132u, 0x21131132u, 0x12131132u, 0x23131132u, 0x12141132u,
++    0x31241132u, 0x11151132u, 0x11251132u, 0x22102132u, 0x20012132u, 0x31112132u, 0x13112132u, 0x14412132u,
++    0x00122132u, 0x31122132u, 0x11322132u, 0x12422132u, 0x11132132u, 0x52142132u, 0x21242132u, 0x21542132u,
++    0x13152132u, 0x13013132u, 0x11113132u, 0x14113132u, 0x45113132u, 0x11023132u, 0x11123132u, 0x43323132u,
++    0x14233132u, 0x34143132u, 0x55353132u, 0x23114132u, 0x11414132u, 0x41134132u, 0x41334132u, 0x13144132u,
++    0x11110232u, 0x21110232u, 0x21111232u, 0x13111232u, 0x12211232u, 0x24211232u, 0x10311232u, 0x22311232u,
++    0x44411232u, 0x11021232u, 0x14121232u, 0x10221232u, 0x01321232u, 0x11231232u, 0x11141232u, 0x24341232u,
++    0x01202232u, 0x42112232u, 0x31212232u, 0x02212232u, 0x14212232u, 0x41122232u, 0x21232232u, 0x31432232u,
++    0x21352232u, 0x02223232u, 0x21324232u, 0x13115232u, 0x53525232u, 0x21130332u, 0x11111332u, 0x12311332u,
++    0x21411332u, 0x22021332u, 0x42121332u, 0x24131332u, 0x13141332u, 0x11541332u, 0x11102332u, 0x12112332u,
++    0x14112332u, 0x01312332u, 0x24412332u, 0x12222332u, 0x22222332u, 0x43332332u, 0x21142332u, 0x11113332u,
++    0x31133332u, 0x24543332u, 0x11134332u, 0x21155332u, 0x11111432u, 0x21211432u, 0x43211432u, 0x22121432u,
++    0x52521432u, 0x13531432u, 0x13112432u, 0x11122432u, 0x11213432u, 0x41123432u, 0x43334432u, 0x24211532u,
++    0x24414532u, 0x22110142u, 0x01210142u, 0x12120142u, 0x11130142u, 0x14011142u, 0x01111142u, 0x21111142u,
++    0x51111142u, 0x33111142u, 0x14211142u, 0x11311142u, 0x21311142u, 0x51311142u, 0x13311142u, 0x15311142u,
++    0x11411142u, 0x31121142u, 0x11221142u, 0x12321142u, 0x21421142u, 0x41131142u, 0x12231142u, 0x22331142u,
++    0x21141142u, 0x41251142u, 0x11212142u, 0x12212142u, 0x31312142u, 0x23512142u, 0x11122142u, 0x21222142u,
++    0x22132142u, 0x11142142u, 0x12113142u, 0x24113142u, 0x14213142u, 0x11313142u, 0x21223142u, 0x31143142u,
++    0x15353142u, 0x11114142u, 0x11214142u, 0x33314142u, 0x14415142u, 0x51145142u, 0x12011242u, 0x21111242u,
++    0x12111242u, 0x32111242u, 0x21221242u, 0x31221242u, 0x43131242u, 0x15151242u, 0x11212242u, 0x11312242u,
++    0x21412242u, 0x11122242u, 0x12422242u, 0x22323242u, 0x22133242u, 0x11014242u, 0x15115242u, 0x54215242u,
++    0x12545242u, 0x14255242u, 0x10111342u, 0x33111342u, 0x11121342u, 0x12121342u, 0x31231342u, 0x11112342u,
++    0x21112342u, 0x41113342u, 0x12213342u, 0x11343342u, 0x14515342u, 0x21111442u, 0x33321442u, 0x11141442u,
++    0x21312442u, 0x52352442u, 0x21123442u, 0x55211542u, 0x33222542u, 0x52114542u, 0x21111152u, 0x21211152u,
++    0x55211152u, 0x11531152u, 0x51251152u, 0x11312152u, 0x34412152u, 0x41414152u, 0x45514152u, 0x21325152u,
++    0x41110252u, 0x11121252u, 0x32151252u, 0x13112252u, 0x41542252u, 0x14145252u, 0x11411352u, 0x13131352u,
++    0x15542352u, 0x13314352u, 0x31521452u, 0x53112452u, 0x35112452u, 0x11542452u, 0x32143452u, 0x12414452u,
++    0x41424452u, 0x14144452u, 0x24125452u, 0x45241552u, 0x24441552u, 0x24545552u, 0x11101003u, 0x11103003u,
++    0x21110103u, 0x23011103u, 0x01111103u, 0x12211103u, 0x42211103u, 0x23211103u, 0x01311103u, 0x02221103u,
++    0x21112103u, 0x13112103u, 0x11122103u, 0x41122103u, 0x21114103u, 0x10324103u, 0x10011203u, 0x32121203u,
++    0x31112203u, 0x42113203u, 0x11111403u, 0x21132403u, 0x31110013u, 0x11120013u, 0x00101013u, 0x13201013u,
++    0x21301013u, 0x11011013u, 0x21211013u, 0x31121013u, 0x00221013u, 0x21012013u, 0x21212013u, 0x22212013u,
++    0x01122013u, 0x22222013u, 0x21203013u, 0x21223013u, 0x01133013u, 0x12104013u, 0x11200113u, 0x23010113u,
++    0x13110113u, 0x41210113u, 0x01120113u, 0x12220113u, 0x20320113u, 0x12240113u, 0x02011113u, 0x32011113u,
++    0x10111113u, 0x30111113u, 0x11111113u, 0x51111113u, 0x14111113u, 0x34111113u, 0x15111113u, 0x44211113u,
++    0x54211113u, 0x11411113u, 0x21411113u, 0x12411113u, 0x14411113u, 0x21021113u, 0x41121113u, 0x32121113u,
++    0x13121113u, 0x14121113u, 0x41221113u, 0x11321113u, 0x22321113u, 0x23321113u, 0x12421113u, 0x01131113u,
++    0x31131113u, 0x53131113u, 0x24131113u, 0x22231113u, 0x13331113u, 0x21141113u, 0x22141113u, 0x11241113u,
++    0x51241113u, 0x21341113u, 0x31441113u, 0x34441113u, 0x31151113u, 0x12002113u, 0x33202113u, 0x11012113u,
++    0x00212113u, 0x01212113u, 0x31212113u, 0x13312113u, 0x11412113u, 0x21412113u, 0x24122113u, 0x31222113u,
++    0x32222113u, 0x14322113u, 0x11422113u, 0x13032113u, 0x11132113u, 0x14132113u, 0x22232113u, 0x21142113u,
++    0x12142113u, 0x32142113u, 0x22342113u, 0x11442113u, 0x21303113u, 0x12303113u, 0x13213113u, 0x35213113u,
++    0x42313113u, 0x24313113u, 0x22413113u, 0x32023113u, 0x02123113u, 0x43123113u, 0x12223113u, 0x33223113u,
++    0x22523113u, 0x11333113u, 0x01143113u, 0x21143113u, 0x11253113u, 0x00114113u, 0x13114113u, 0x23114113u,
++    0x21314113u, 0x12314113u, 0x53414113u, 0x14514113u, 0x11124113u, 0x22124113u, 0x13424113u, 0x31134113u,
++    0x11444113u, 0x11215113u, 0x34315113u, 0x21415113u, 0x51515113u, 0x22335113u, 0x31355113u, 0x31100213u,
++    0x02110213u, 0x00310213u, 0x12120213u, 0x11220213u, 0x12420213u, 0x42111213u, 0x13111213u, 0x34111213u,
++    0x44111213u, 0x15111213u, 0x01211213u, 0x11211213u, 0x22211213u, 0x11121213u, 0x31221213u, 0x34221213u,
++    0x41321213u, 0x12321213u, 0x21131213u, 0x31131213u, 0x12131213u, 0x10231213u, 0x22231213u, 0x43231213u,
++    0x33141213u, 0x14141213u, 0x21151213u, 0x01102213u, 0x02102213u, 0x20202213u, 0x44112213u, 0x00212213u,
++    0x12022213u, 0x11122213u, 0x12122213u, 0x21222213u, 0x23222213u, 0x10422213u, 0x11132213u, 0x41232213u,
++    0x21103213u, 0x11203213u, 0x10113213u, 0x41213213u, 0x21123213u, 0x41123213u, 0x32223213u, 0x21323213u,
++    0x12143213u, 0x41443213u, 0x13153213u, 0x12114213u, 0x11124213u, 0x31115213u, 0x11010313u, 0x11101313u,
++    0x11111313u, 0x32211313u, 0x51311313u, 0x31411313u, 0x11121313u, 0x13421313u, 0x12031313u, 0x22131313u,
++    0x14231313u, 0x01331313u, 0x11431313u, 0x11351313u, 0x32012313u, 0x10112313u, 0x12112313u, 0x22212313u,
++    0x13312313u, 0x31412313u, 0x23122313u, 0x14122313u, 0x01132313u, 0x23332313u, 0x11142313u, 0x31143313u,
++    0x21343313u, 0x23114313u, 0x14114313u, 0x11214313u, 0x21214313u, 0x13314313u, 0x12134313u, 0x11315313u,
++    0x13425313u, 0x11155313u, 0x31110413u, 0x22110413u, 0x11210413u, 0x12320413u, 0x12111413u, 0x42111413u,
++    0x13111413u, 0x15111413u, 0x12411413u, 0x10221413u, 0x21221413u, 0x43521413u, 0x41231413u, 0x11151413u,
++    0x15551413u, 0x41112413u, 0x31432413u, 0x13242413u, 0x31152413u, 0x22113413u, 0x13113413u, 0x31133413u,
++    0x52514413u, 0x54115413u, 0x31135413u, 0x11111513u, 0x12211513u, 0x11121513u, 0x21421513u, 0x13312513u,
++    0x11123513u, 0x12514513u, 0x11120023u, 0x23320023u, 0x11111023u, 0x13111023u, 0x11311023u, 0x12121023u,
++    0x12213023u, 0x11010123u, 0x20110123u, 0x01210123u, 0x13101123u, 0x10201123u, 0x31011123u, 0x14111123u,
++    0x11211123u, 0x12211123u, 0x33211123u, 0x41311123u, 0x23311123u, 0x20411123u, 0x31411123u, 0x12411123u,
++    0x01121123u, 0x22121123u, 0x32121123u, 0x32221123u, 0x13221123u, 0x21321123u, 0x31131123u, 0x12231123u,
++    0x15331123u, 0x13431123u, 0x11531123u, 0x14141123u, 0x11241123u, 0x23351123u, 0x41112123u, 0x32112123u,
++    0x10122123u, 0x31122123u, 0x21222123u, 0x12322123u, 0x33322123u, 0x12422123u, 0x11132123u, 0x32132123u,
++    0x23132123u, 0x11232123u, 0x11142123u, 0x11013123u, 0x11213123u, 0x15313123u, 0x21413123u, 0x21133123u,
++    0x43133123u, 0x13233123u, 0x31143123u, 0x13543123u, 0x21114123u, 0x30214123u, 0x13414123u, 0x11134123u,
++    0x15234123u, 0x31534123u, 0x51244123u, 0x21210223u, 0x40120223u, 0x31011223u, 0x21111223u, 0x41211223u,
++    0x22311223u, 0x22411223u, 0x21221223u, 0x31221223u, 0x12221223u, 0x03321223u, 0x31231223u, 0x13231223u,
++    0x31431223u, 0x01102223u, 0x11302223u, 0x14312223u, 0x11132223u, 0x21132223u, 0x31213223u, 0x21023223u,
++    0x21333223u, 0x01214223u, 0x21124223u, 0x32124223u, 0x11135223u, 0x22120323u, 0x12111323u, 0x32121323u,
++    0x21321323u, 0x12231323u, 0x11241323u, 0x32241323u, 0x52341323u, 0x41112323u, 0x11312323u, 0x11122323u,
++    0x45222323u, 0x22114323u, 0x41414323u, 0x41144323u, 0x11111423u, 0x43111423u, 0x11211423u, 0x23211423u,
++    0x11511423u, 0x11321423u, 0x14321423u, 0x11112423u, 0x23112423u, 0x42122423u, 0x44122423u, 0x12123423u,
++    0x11131523u, 0x11113523u, 0x35144523u, 0x12120033u, 0x32121033u, 0x12132033u, 0x02100133u, 0x22110133u,
++    0x11101133u, 0x20111133u, 0x21211133u, 0x23211133u, 0x10121133u, 0x11321133u, 0x14421133u, 0x01031133u,
++    0x11131133u, 0x21131133u, 0x13231133u, 0x22141133u, 0x34151133u, 0x12202133u, 0x51112133u, 0x22212133u,
++    0x11312133u, 0x31312133u, 0x31512133u, 0x12122133u, 0x11322133u, 0x14132133u, 0x32113133u, 0x33113133u,
++    0x12313133u, 0x22343133u, 0x21114133u, 0x31114133u, 0x12114133u, 0x13214133u, 0x23124133u, 0x11215133u,
++    0x31135133u, 0x13235133u, 0x11101233u, 0x23011233u, 0x21211233u, 0x13211233u, 0x20121233u, 0x31141233u,
++    0x12112233u, 0x22112233u, 0x11222233u, 0x12213233u, 0x01133233u, 0x10114233u, 0x11114233u, 0x14214233u,
++    0x11224233u, 0x14111333u, 0x41211333u, 0x33431333u, 0x13251333u, 0x11112333u, 0x34112333u, 0x12113333u,
++    0x11413333u, 0x41123333u, 0x11133333u, 0x12153333u, 0x13144333u, 0x13444333u, 0x32115333u, 0x31311433u,
++    0x11221433u, 0x14131433u, 0x12341433u, 0x12314433u, 0x11111533u, 0x22511533u, 0x31121533u, 0x14234533u,
++    0x12211043u, 0x21102043u, 0x11113043u, 0x11111143u, 0x41111143u, 0x42211143u, 0x11311143u, 0x41311143u,
++    0x33311143u, 0x13411143u, 0x12121143u, 0x24121143u, 0x20221143u, 0x31131143u, 0x32431143u, 0x11341143u,
++    0x21002143u, 0x41112143u, 0x12112143u, 0x23212143u, 0x11512143u, 0x12322143u, 0x13132143u, 0x13432143u,
++    0x22142143u, 0x14113143u, 0x20123143u, 0x12123143u, 0x11433143u, 0x41111243u, 0x34111243u, 0x12211243u,
++    0x11411243u, 0x13121243u, 0x12131243u, 0x21202243u, 0x11112243u, 0x43312243u, 0x15512243u, 0x32122243u,
++    0x45552243u, 0x31213243u, 0x30111343u, 0x21131343u, 0x11331343u, 0x11151343u, 0x14122343u, 0x23114343u,
++    0x44255343u, 0x22111443u, 0x55521443u, 0x41151443u, 0x21515443u, 0x21141543u, 0x12111153u, 0x11121153u,
++    0x12141153u, 0x31112153u, 0x51132153u, 0x11113153u, 0x43113153u, 0x42224153u, 0x11344153u, 0x32111253u,
++    0x51311253u, 0x54511253u, 0x11142253u, 0x13114253u, 0x34124253u, 0x13141353u, 0x42554353u, 0x21215353u,
++    0x12311453u, 0x11112453u, 0x11411553u, 0x52221553u, 0x11111004u, 0x11121004u, 0x12101104u, 0x22201104u,
++    0x11211104u, 0x10102104u, 0x10110204u, 0x11121204u, 0x12341204u, 0x21212204u, 0x11132204u, 0x11113204u,
++    0x11112404u, 0x11411014u, 0x12021014u, 0x11212014u, 0x11122014u, 0x21113014u, 0x31110114u, 0x12110114u,
++    0x11210114u, 0x11130114u, 0x11330114u, 0x21101114u, 0x11301114u, 0x12301114u, 0x21011114u, 0x21111114u,
++    0x51111114u, 0x12111114u, 0x13111114u, 0x33111114u, 0x21311114u, 0x41311114u, 0x33311114u, 0x14311114u,
++    0x31411114u, 0x35511114u, 0x21021114u, 0x12121114u, 0x13121114u, 0x14121114u, 0x31221114u, 0x12221114u,
++    0x22221114u, 0x31131114u, 0x21231114u, 0x14231114u, 0x41331114u, 0x41141114u, 0x13141114u, 0x11241114u,
++    0x32241114u, 0x13351114u, 0x45451114u, 0x12102114u, 0x14102114u, 0x11112114u, 0x23112114u, 0x12212114u,
++    0x32212114u, 0x21312114u, 0x12412114u, 0x11512114u, 0x21122114u, 0x13122114u, 0x43122114u, 0x11222114u,
++    0x11322114u, 0x41132114u, 0x23132114u, 0x12232114u, 0x11142114u, 0x15142114u, 0x11152114u, 0x41113114u,
++    0x21213114u, 0x31313114u, 0x13313114u, 0x11223114u, 0x22133114u, 0x31233114u, 0x13433114u, 0x14143114u,
++    0x11243114u, 0x21114114u, 0x51114114u, 0x12114114u, 0x33114114u, 0x31214114u, 0x01414114u, 0x01024114u,
++    0x15124114u, 0x21134114u, 0x13134114u, 0x41354114u, 0x11115114u, 0x11145114u, 0x13210214u, 0x11011214u,
++    0x20111214u, 0x41111214u, 0x12111214u, 0x22111214u, 0x31211214u, 0x21311214u, 0x12311214u, 0x52411214u,
++    0x32121214u, 0x14121214u, 0x14421214u, 0x31131214u, 0x13131214u, 0x21331214u, 0x21041214u, 0x12441214u,
++    0x52451214u, 0x21102214u, 0x31112214u, 0x12112214u, 0x32112214u, 0x11212214u, 0x13212214u, 0x12312214u,
++    0x33312214u, 0x01412214u, 0x01122214u, 0x55122214u, 0x12232214u, 0x11332214u, 0x32332214u, 0x51142214u,
++    0x22142214u, 0x54152214u, 0x23213214u, 0x11313214u, 0x13123214u, 0x21423214u, 0x32133214u, 0x34333214u,
++    0x42533214u, 0x14553214u, 0x31114214u, 0x34235214u, 0x11110314u, 0x12210314u, 0x24101314u, 0x31111314u,
++    0x53111314u, 0x11311314u, 0x41311314u, 0x34311314u, 0x11411314u, 0x13411314u, 0x31511314u, 0x41121314u,
++    0x22121314u, 0x21421314u, 0x11131314u, 0x13141314u, 0x15141314u, 0x31241314u, 0x24341314u, 0x01112314u,
++    0x32412314u, 0x15412314u, 0x21122314u, 0x11152314u, 0x31552314u, 0x11113314u, 0x35113314u, 0x11413314u,
++    0x11114314u, 0x22514314u, 0x11111414u, 0x21111414u, 0x12111414u, 0x34111414u, 0x14211414u, 0x11311414u,
++    0x21311414u, 0x11121414u, 0x12121414u, 0x15121414u, 0x31131414u, 0x32222414u, 0x11432414u, 0x11213414u,
++    0x22213414u, 0x11313414u, 0x14123414u, 0x11144414u, 0x55344414u, 0x11111514u, 0x14121514u, 0x42321514u,
++    0x43252514u, 0x25514514u, 0x22224514u, 0x11524514u, 0x32315514u, 0x12211024u, 0x11121024u, 0x12223024u,
++    0x11310124u, 0x01011124u, 0x21011124u, 0x10111124u, 0x41111124u, 0x42111124u, 0x43111124u, 0x14211124u,
++    0x01311124u, 0x34311124u, 0x31121124u, 0x24121124u, 0x01221124u, 0x21221124u, 0x41221124u, 0x13221124u,
++    0x44221124u, 0x13131124u, 0x23531124u, 0x42141124u, 0x12341124u, 0x11112124u, 0x21112124u, 0x32112124u,
++    0x13112124u, 0x12122124u, 0x23122124u, 0x43552124u, 0x14113124u, 0x11213124u, 0x23313124u, 0x11114124u,
++    0x43114124u, 0x22214124u, 0x13115124u, 0x52145124u, 0x54555124u, 0x13310224u, 0x11001224u, 0x01111224u,
++    0x22111224u, 0x13111224u, 0x34111224u, 0x11211224u, 0x11311224u, 0x11121224u, 0x11321224u, 0x11421224u,
++    0x11131224u, 0x22231224u, 0x12141224u, 0x10212224u, 0x13312224u, 0x11013224u, 0x12113224u, 0x31313224u,
++    0x11123224u, 0x33153224u, 0x51325224u, 0x12101324u, 0x21131324u, 0x02102324u, 0x21202324u, 0x15212324u,
++    0x13322324u, 0x11113324u, 0x41113324u, 0x12313324u, 0x11234324u, 0x31111424u, 0x13511424u, 0x11231424u,
++    0x21451524u, 0x44113524u, 0x41134524u, 0x13112034u, 0x11212034u, 0x12010134u, 0x31101134u, 0x01311134u,
++    0x22311134u, 0x13311134u, 0x41121134u, 0x23131134u, 0x14231134u, 0x11151134u, 0x20112134u, 0x12112134u,
++    0x21312134u, 0x21122134u, 0x35122134u, 0x12222134u, 0x51422134u, 0x12203134u, 0x31113134u, 0x41213134u,
++    0x11323134u, 0x11243134u, 0x11134134u, 0x25154134u, 0x12010234u, 0x32111234u, 0x43311234u, 0x21231234u,
++    0x25141234u, 0x13412234u, 0x13315234u, 0x21111334u, 0x12211334u, 0x11121334u, 0x12121334u, 0x31321334u,
++    0x14131334u, 0x11431334u, 0x11141334u, 0x43141334u, 0x12541334u, 0x11112334u, 0x11312334u, 0x21122334u,
++    0x13124334u, 0x13111434u, 0x23141434u, 0x31115434u, 0x11142534u, 0x41454534u, 0x11111144u, 0x22111144u,
++    0x15111144u, 0x11211144u, 0x14211144u, 0x31221144u, 0x11131144u, 0x54151144u, 0x31442144u, 0x52552144u,
++    0x24552144u, 0x11113144u, 0x33113144u, 0x11313144u, 0x41133144u, 0x35333144u, 0x11143144u, 0x31414144u,
++    0x52414144u, 0x14514144u, 0x11255144u, 0x13331244u, 0x22312244u, 0x12233244u, 0x41143244u, 0x35544244u,
++    0x44415244u, 0x11131344u, 0x31113344u, 0x11111444u, 0x21211444u, 0x13211444u, 0x35431444u, 0x21233444u,
++    0x52245444u, 0x54121544u, 0x41422544u, 0x25224544u, 0x42215544u, 0x21111154u, 0x25121154u, 0x35241154u,
++    0x13412154u, 0x13152154u, 0x32413154u, 0x51214154u, 0x11115154u, 0x31221254u, 0x51524254u, 0x22435254u,
++    0x41155254u, 0x11111354u, 0x43141354u, 0x11114354u, 0x14411454u, 0x21131454u, 0x15252454u, 0x55143454u,
++    0x12335454u, 0x14121554u, 0x13213554u, 0x21111115u, 0x41111115u, 0x12111115u, 0x14211115u, 0x11311115u,
++    0x13411115u, 0x11421115u, 0x11131115u, 0x23131115u, 0x35231115u, 0x11241115u, 0x52241115u, 0x22441115u,
++    0x22112115u, 0x11212115u, 0x31312115u, 0x11412115u, 0x11122115u, 0x41113115u, 0x14113115u, 0x12133115u,
++    0x11334115u, 0x42435115u, 0x32145115u, 0x11111215u, 0x21311215u, 0x21121215u, 0x12121215u, 0x31331215u,
++    0x41151215u, 0x21451215u, 0x21123215u, 0x11314215u, 0x34224215u, 0x15524215u, 0x42111315u, 0x24111315u,
++    0x11221315u, 0x11131315u, 0x11112315u, 0x55522215u, 0x12343315u, 0x52234315u, 0x32541415u, 0x31112415u,
++    0x52422415u, 0x12133415u, 0x34445415u, 0x14331515u, 0x32213515u, 0x14111125u, 0x11211125u, 0x22311125u,
++    0x43311125u, 0x13511125u, 0x24151125u, 0x12222125u, 0x14452125u, 0x11113125u, 0x31133125u, 0x11243125u,
++    0x41125125u, 0x11211225u, 0x15311225u, 0x22213225u, 0x21115225u, 0x14245225u, 0x11111325u, 0x15431325u,
++    0x55241325u, 0x11341325u, 0x22142325u, 0x24513325u, 0x24315325u, 0x52211425u, 0x22321425u, 0x25142425u,
++    0x12115425u, 0x45211525u, 0x44224525u, 0x22244525u, 0x21111135u, 0x41111135u, 0x13111135u, 0x11211135u,
++    0x11121135u, 0x43421135u, 0x11331135u, 0x31141135u, 0x32512135u, 0x14123135u, 0x54133135u, 0x11314135u,
++    0x23434135u, 0x31411235u, 0x21454235u, 0x15115235u, 0x12425235u, 0x11114335u, 0x41314335u, 0x32144335u,
++    0x42352435u, 0x23525435u, 0x44441535u, 0x12412535u, 0x41522535u, 0x31111145u, 0x53111145u, 0x13131145u,
++    0x11112145u, 0x11252145u, 0x45113145u, 0x44145145u, 0x35212345u, 0x11523345u, 0x41141445u, 0x14542445u,
++    0x41212545u, 0x12411155u, 0x21131155u, 0x13212155u, 0x31124155u, 0x15224155u, 0x31521255u, 0x12441255u,
++    0x42222255u, 0x12211455u, 0x32252455u, 0x14124455u, 0x24255455u, 0x35312555u, 0x34413555u, 0x54541455u,
++    0x55352524u, 0x52545151u, 0x45354235u, 0x25444555u, 0x15551555u, 0x15554415u, 0x41554555u, 0x55325215u,
++    0x21545515u, 0x51453552u, 0x42541455u, 0x55215345u, 0x54515135u, 0x11155514u, 0x55551512u, 0x51355351u,
++    0x41415533u, 0x35554525u, 0x41451521u, 0x51511555u, 0x51522155u, 0x13552523u, 0x13544155u, 0x31515515u,
++};
+--- a/humming/include/humming/epilogue/gmem_writer.cuh
++++ b/humming/include/humming/epilogue/gmem_writer.cuh
+@@ -85,8 +85,192 @@
+     output_shape_m = ctx.params.shape_m * (kIsIndexedGemm ? ctx.params.top_k : 1);
+   }
+ 
++
++  static CUDA_INLINE float situ_e4m3_u8_to_f32(uint32_t b) {
++    if (b == 0u) return 0.0f;
++    uint32_t exp = (b >> 3) & 0xFu;
++    uint32_t man = b & 7u;
++    if (exp == 0u) return static_cast<float>(man) * (1.0f / 512.0f);
++    return __uint_as_float(((exp + 120u) << 23) | (man << 20));
++  }
++
++  static CUDA_INLINE float situ_tanh_approx(float x) {
++    float y;
++    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
++    return y;
++  }
++
++  static CUDA_INLINE uint8_t situ_f32_to_e4m3(float x) {
++    uint32_t out;
++    asm volatile(
++        "{\n\t"
++        ".reg .b16 h;\n\t"
++        "cvt.rn.satfinite.e4m3x2.f32 h, %1, %1;\n\t"
++        "cvt.u32.u16 %0, h;\n\t"
++        "}"
++        : "=r"(out) : "f"(x));
++    return static_cast<uint8_t>(out & 0xFFu);
++  }
++
++  static CUDA_INLINE uint32_t situ_f32x2_to_e2m1x2_u32(float a, float b) {
++    uint32_t out;
++    asm volatile(
++        "{\n\t"
++        ".reg .b8 byte0;\n\t"
++        "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n\t"
++        "cvt.u32.u8 %0, byte0;\n\t"
++        "}"
++        : "=r"(out) : "f"(a), "f"(b));
++    return out;
++  }
++
++  static CUDA_INLINE float situ_decode_e2m1_reg(uint32_t nib) {
++    uint32_t mag = nib & 7u;
++    uint32_t sign = (nib & 8u) << 28;
++    uint32_t bits = (mag <= 1u) ? (mag * 0x3F000000u) : (((126u + (mag >> 1)) << 23) | ((mag & 1u) << 22));
++    return __uint_as_float(sign | bits);
++  }
++
++  static CUDA_INLINE void situ_eval_8(const int4 &gi, const int4 &ui, float out[8]) {
++    const uint32_t *gw = reinterpret_cast<const uint32_t *>(&gi);
++    const uint32_t *uw = reinterpret_cast<const uint32_t *>(&ui);
++    PRAGMA_UNROLL
++    for (int i = 0; i < 4; ++i) {
++      float g0 = __uint_as_float((gw[i] & 0xFFFFu) << 16);
++      float g1 = __uint_as_float(gw[i] & 0xFFFF0000u);
++      float u0 = __uint_as_float((uw[i] & 0xFFFFu) << 16);
++      float u1 = __uint_as_float(uw[i] & 0xFFFF0000u);
++      // Exact identity: SiTU(g, u) = 50 * tanh(0.25*g) * (1 + tanh(0.5*g)) * tanh(0.04*u)
++      // ZERO expf, ZERO div, ZERO register spills — pure SM100 1-op tanh.approx.f32!
++      out[2 * i]     = (50.0f * situ_tanh_approx(g0 * 0.25f)) * (1.0f + situ_tanh_approx(g0 * 0.5f)) * situ_tanh_approx(u0 * 0.04f);
++      out[2 * i + 1] = (50.0f * situ_tanh_approx(g1 * 0.25f)) * (1.0f + situ_tanh_approx(g1 * 0.5f)) * situ_tanh_approx(u1 * 0.04f);
++    }
++  }
++
++  static CUDA_INLINE void situ_fwht16(float v[16]) {
++    PRAGMA_UNROLL
++    for (int i = 0; i < 16; i += 2) { float a = v[i], b = v[i + 1]; v[i] = a + b; v[i + 1] = a - b; }
++    PRAGMA_UNROLL
++    for (int i = 0; i < 16; i += 4) {
++      PRAGMA_UNROLL
++      for (int j = 0; j < 2; ++j) { float a = v[i + j], b = v[i + j + 2]; v[i + j] = a + b; v[i + j + 2] = a - b; }
++    }
++    PRAGMA_UNROLL
++    for (int i = 0; i < 16; i += 8) {
++      PRAGMA_UNROLL
++      for (int j = 0; j < 4; ++j) { float a = v[i + j], b = v[i + j + 4]; v[i + j] = a + b; v[i + j + 4] = a - b; }
++    }
++    PRAGMA_UNROLL
++    for (int j = 0; j < 8; ++j) {
++      float a = v[j], b = v[j + 8];
++      v[j] = (a + b) * 0.25f;
++      v[j + 8] = (a - b) * 0.25f;
++    }
++  }
++
++  static CUDA_INLINE void situ_quant_cand(const float v[16], float grp_amax, float scale_mul,
++                                          uint8_t &gs_u8, uint2 &qv, float &err_out) {
++    constexpr float kCTok = 0.15625f;
++    gs_u8 = situ_f32_to_e4m3(grp_amax * scale_mul);
++    float eff = situ_e4m3_u8_to_f32(gs_u8) * kCTok;
++    float rcp = (eff > 0.0f) ? __frcp_rn(eff) : 0.0f;
++    uint32_t lo = 0u, hi = 0u;
++    float err = 0.0f;
++    PRAGMA_UNROLL
++    for (int j = 0; j < 4; ++j) {
++      uint32_t b0 = situ_f32x2_to_e2m1x2_u32(v[2 * j] * rcp, v[2 * j + 1] * rcp);
++      lo |= (b0 << (j * 8));
++      float d0 = situ_decode_e2m1_reg(b0 & 0xFu) * eff - v[2 * j];
++      float d1 = situ_decode_e2m1_reg((b0 >> 4) & 0xFu) * eff - v[2 * j + 1];
++      err = fmaf(d0, d0, fmaf(d1, d1, err));
++      uint32_t b1 = situ_f32x2_to_e2m1x2_u32(v[8 + 2 * j] * rcp, v[8 + 2 * j + 1] * rcp);
++      hi |= (b1 << (j * 8));
++      float d2 = situ_decode_e2m1_reg(b1 & 0xFu) * eff - v[8 + 2 * j];
++      float d3 = situ_decode_e2m1_reg((b1 >> 4) & 0xFu) * eff - v[8 + 2 * j + 1];
++      err = fmaf(d2, d2, fmaf(d3, d3, err));
++    }
++    qv = make_uint2(lo, hi);
++    err_out = err;
++  }
++
++  CUDA_INLINE void write_situ_nvfp4(uint32_t first_row = 0) {
++    static_assert(BlockShape::N % 128 == 0, "write_situ_nvfp4 requires BlockShape::N % 128 == 0");
++    constexpr uint32_t kRows = kOutputRows;
++    constexpr uint32_t kPairs = BlockShape::N / 128;
++    constexpr uint32_t kTotalGroups = kRows * kPairs * 4;
++    constexpr uint32_t kIters = CEIL_DIV(kTotalGroups, kNumMathThreads);
++    constexpr uint32_t kHalfN = (ProblemShape::N - PadShape::N) / 2;
++    constexpr float kRcpTok = 6.4f;
++
++    uint32_t smem_base = offsetof(SharedStorage, reduce) / 128 % 8;
++    uint32_t tid = ctx.math_thread_id();
++    uint32_t lane = tid & 31u;
++    uint32_t lane_base = lane & ~3u;
++    uint8_t *out_fp4_base = reinterpret_cast<uint8_t *>(const_cast<void *>(ctx.params.c));
++    int32_t *out_sf_base = reinterpret_cast<int32_t *>(ctx.params.c_scale);
++
++    #pragma unroll 1
++    for (uint32_t it = 0; it < kIters; ++it) {
++      uint32_t idx = tid + kNumMathThreads * it;
++      uint32_t g = idx & 3u;
++      uint32_t pair = (idx >> 2) % kPairs;
++      uint32_t local_row = idx / (4u * kPairs);
++      bool valid = (idx < kTotalGroups) && (local_row < block_output_shape_m);
++
++      uint2 qv = make_uint2(0u, 0u);
++      uint32_t gs_u32 = 0u;
++      if (valid) {
++        uint32_t smem_row_g = (2u * pair) * kRows + local_row;
++        uint32_t smem_row_u = (2u * pair + 1u) * kRows + local_row;
++        uint32_t sw_g0 = (2u * g) ^ ((smem_row_g + smem_base) & 7u);
++        uint32_t sw_g1 = (2u * g + 1u) ^ ((smem_row_g + smem_base) & 7u);
++        uint32_t sw_u0 = (2u * g) ^ ((smem_row_u + smem_base) & 7u);
++        uint32_t sw_u1 = (2u * g + 1u) ^ ((smem_row_u + smem_base) & 7u);
++
++        float v[16];
++        situ_eval_8(ctx.smem.reduce[smem_row_g * 8u + sw_g0], ctx.smem.reduce[smem_row_u * 8u + sw_u0], v);
++        situ_eval_8(ctx.smem.reduce[smem_row_g * 8u + sw_g1], ctx.smem.reduce[smem_row_u * 8u + sw_u1], v + 8);
++
++        situ_fwht16(v);
++
++        float grp_amax = 0.0f;
++        PRAGMA_UNROLL
++        for (int j = 0; j < 16; ++j) grp_amax = fmaxf(grp_amax, fabsf(v[j]));
++
++        uint8_t gs6_u8, gs4_u8;
++        uint2 q6, q4;
++        float err6, err4;
++        situ_quant_cand(v, grp_amax, kRcpTok * (1.0f / 6.0f), gs6_u8, q6, err6);
++        situ_quant_cand(v, grp_amax, kRcpTok * 0.25f, gs4_u8, q4, err4);
++
++        bool use4 = (err4 < err6);
++        gs_u32 = static_cast<uint32_t>(use4 ? gs4_u8 : gs6_u8);
++        qv = use4 ? q4 : q6;
++      }
++
++      uint32_t s0 = __shfl_sync(0xFFFFFFFFu, gs_u32, lane_base + 0u);
++      uint32_t s1 = __shfl_sync(0xFFFFFFFFu, gs_u32, lane_base + 1u);
++      uint32_t s2 = __shfl_sync(0xFFFFFFFFu, gs_u32, lane_base + 2u);
++      uint32_t s3 = __shfl_sync(0xFFFFFFFFu, gs_u32, lane_base + 3u);
++      int32_t sword = static_cast<int32_t>(s0 | (s1 << 8) | (s2 << 16) | (s3 << 24));
++
++      if (valid) {
++        size_t g_row = static_cast<size_t>(row_offset + first_row + local_row);
++        uint32_t out_n = (col_offset >> 1) + pair * 64u + g * 16u;
++        *reinterpret_cast<uint2 *>(out_fp4_base + g_row * (kHalfN >> 1) + (out_n >> 1)) = qv;
++        if (g == 0u) {
++          out_sf_base[g_row * (kHalfN >> 6) + (out_n >> 6)] = sword;
++        }
++      }
++    }
++  }
++
+   CUDA_INLINE
+   void write(uint32_t slice_id, uint32_t slice_count, uint32_t first_row) {
++    if constexpr (Ctx::kUseSituNvfp4Epilogue) {
++      write_situ_nvfp4(first_row);
++      return;
++    }
+     if constexpr (kUseWarpgroupEpilogue) {
+       if (ctx.k_warp_id() != 0) return;
+       if constexpr (kUseTmaC) {
+--- a/humming/include/humming/kernel/humming_umma.cuh
++++ b/humming/include/humming/kernel/humming_umma.cuh
+@@ -46,7 +46,15 @@
+     int32_t *locks,
+     uint32_t shape_m,
+     uint32_t top_k,
+-    bool use_int64_expert_layout) {
++    bool use_int64_expert_layout
++#if defined(HUMMING_USE_MIXED_B3_B2) && HUMMING_USE_MIXED_B3_B2
++    , const __grid_constant__ typename KernelTensorParamType<TuningConfig::kUseTmaB>::Type B_cold,
++    uint32_t hot_experts
++#endif
++#if defined(HUMMING_USE_SITU_NVFP4_EPILOGUE) && HUMMING_USE_SITU_NVFP4_EPILOGUE
++    , void *C_scale
++#endif
++    ) {
+ 
+   using Ctx = UmmaPipelineContext<
+       MmaOpClass, ProblemShape, BlockShape, WarpShape, PadShape,
+@@ -63,12 +71,13 @@
+   constexpr uint32_t kNumOperandBuffers = MMA::kNumOperandBuffers;
+   constexpr uint32_t kOutputGroups = MMA::kOutputGroups;
+   constexpr uint32_t kDequantGroups = TuningConfig::kUmmaNumDequantWarpgroups;
+-  constexpr uint32_t kNumDequantThreads = Ctx::kUseUmmaSs ? 0 : 128 * kDequantGroups;
++  constexpr uint32_t kNumDequantThreads = (Ctx::kUseUmmaSs && !Ctx::kUseVq25Weight) ? 0 : 128 * kDequantGroups;
+   static_assert(kDequantGroups == 1 || kDequantGroups == 2);
+   static_assert(TuningConfig::kNumThreads == 256 + kNumDequantThreads);
+   constexpr bool kCooperative = Ctx::kUmmaCtaGroupSize == 2;
+   constexpr bool kHasChannelZeroPoint = Ctx::kHasZeroPoint && Ctx::kIsChannelWeightScale;
+   constexpr bool kEarlyAsyncScales = Ctx::kUseUmmaAsyncActivationLoads && Ctx::kCanPrepareScalesBeforeWeights &&
++                                     !Ctx::kUseVq25Weight &&
+                                      (Ctx::kUmmaCtaGroupSize == 1 || Ctx::kUseUmmaCooperativeTma);
+   constexpr bool kOverlapIndexedEpilogue = Ctx::kIsIndexedGemm && MMA::kCanOverlapAccumulators;
+   constexpr bool kSeparateOutputStorage = Ctx::kSmemReuseMode == SmemReuseMode::NONE;
+@@ -82,7 +91,18 @@
+       shape_m, top_k, use_int64_expert_layout,
+       param_to_ptr(A), param_to_ptr(B), param_to_ptr(AS), param_to_ptr(AS2), param_to_ptr(BS),
+       param_to_ptr(BZP), param_to_ptr(Bias), param_to_ptr(C), param_to_ptr(BS2),
+-      sorted_ids_ptr, expert_ids_ptr, num_tokens_padded_ptr, expert_layout_ptr, tensor_map_buffer, locks};
++      sorted_ids_ptr, expert_ids_ptr, num_tokens_padded_ptr, expert_layout_ptr, tensor_map_buffer, locks
++#if defined(HUMMING_USE_MIXED_B3_B2) && HUMMING_USE_MIXED_B3_B2
++      , param_to_ptr(B_cold), hot_experts
++#else
++      , nullptr, 0u
++#endif
++#if defined(HUMMING_USE_SITU_NVFP4_EPILOGUE) && HUMMING_USE_SITU_NVFP4_EPILOGUE
++      , C_scale
++#else
++      , nullptr
++#endif
++  };
+   Ctx ctx(smem, params);
+   Scheduler<Ctx> scheduler(ctx);
+ 
+@@ -110,6 +130,18 @@
+     __mbarrier_init(&smem.umma_accumulator_free, Ctx::kUmmaCtaGroupSize);
+   }
+   mbarrier_init_sync<kCooperative>();
++#if defined(HUMMING_USE_VQ25_WEIGHT) && HUMMING_USE_VQ25_WEIGHT
++  for (uint32_t i = threadIdx.x; i < 4096; i += Ctx::kNumThreads) {
++    smem.vq25_lut[i] = kVq25Lut[i];
++  }
++  if (threadIdx.x < 256) {
++    uint32_t s = threadIdx.x;
++    smem.vq25_sign_lut[s] =
++        ((s & 0x01u) << 3) | ((s & 0x02u) << 6) | ((s & 0x04u) << 9) | ((s & 0x08u) << 12) |
++        ((s & 0x10u) << 15) | ((s & 0x20u) << 18) | ((s & 0x40u) << 21) | ((s & 0x80u) << 24);
++  }
++  __syncthreads();
++#endif
+ 
+   auto release_accumulator = [&]() {
+     tcgen05_fence_before_thread_sync();
+@@ -292,6 +324,55 @@
+     while (next_tile()) {
+       s2r.seek(scheduler.m_offset);
+       if (ctx.is_dequant_thread()) {
++#if defined(HUMMING_USE_VQ25_WEIGHT) && HUMMING_USE_VQ25_WEIGHT
++        const uint32_t dq_tid = threadIdx.x - 256;
++        constexpr uint32_t kNumSuperRows = SharedStorage::kWeightStageN / 2;
++        constexpr uint32_t kNumKTiles = BlockShape::K / 128;
++        constexpr uint32_t kSuperRowWords = kNumKTiles * 20;
++        PRAGMA_UNROLL_COUNT(TuningConfig::kConsumerStageUnroll)
++        for (uint32_t iter = 0; iter < scheduler.slice_iters; iter++) {
++          if constexpr (Ctx::kUseUmmaSplitLoads || Ctx::kUseUmmaAsyncActivationLoads) {
++            mbarrier_wait(&smem.umma_weight_ready[pipeline_stage], pipeline_phase);
++          } else {
++            mbarrier_wait(&smem.load_mbar[pipeline_stage], pipeline_phase);
++          }
++          const uint32_t *src_base = reinterpret_cast<const uint32_t *>(smem.stages[pipeline_stage].b_vq25);
++          int4 *dst_base = smem.stages[pipeline_stage].b;
++          PRAGMA_UNROLL
++          for (uint32_t sr = dq_tid; sr < kNumSuperRows; sr += kNumDequantThreads) {
++            const uint32_t *sp_sr = src_base + sr * kSuperRowWords;
++            PRAGMA_UNROLL
++            for (uint32_t kt = 0; kt < kNumKTiles; kt++) {
++              const uint32_t *sp = sp_sr + kt * 20;
++              PRAGMA_UNROLL
++              for (uint32_t half = 0; half < 2; half++) {
++                const uint32_t r = sr * 2 + half;
++                const uint32_t *rp = sp + half * 10;
++                const uint32_t hi0 = rp[8];
++                const uint32_t hi1 = rp[9];
++                const uint32_t r_sw = r & 7u;
++                int4 *dst_row = dst_base + (kt * SharedStorage::kWeightStageN + r) * 8;
++                PRAGMA_UNROLL
++                for (uint32_t c = 0; c < 8; c++) {
++                  const uint32_t lo32 = rp[c];
++                  const uint32_t hi_word = (c < 4) ? hi0 : hi1;
++                  const uint32_t hi_byte = (hi_word >> ((c & 3u) * 8u)) & 0xFFu;
++                  const uint32_t s8_0 = lo32 & 0xFFu;
++                  const uint32_t idx_0 = ((lo32 >> 8) & 0xFFu) | ((hi_byte & 0x0Fu) << 8);
++                  const uint32_t s8_1 = (lo32 >> 16) & 0xFFu;
++                  const uint32_t idx_1 = (lo32 >> 24) | ((hi_byte & 0xF0u) << 4);
++                  const uint32_t w0 = smem.vq25_lut[idx_0] ^ smem.vq25_sign_lut[s8_0];
++                  const uint32_t w1 = smem.vq25_lut[idx_1] ^ smem.vq25_sign_lut[s8_1];
++                  dst_row[c ^ r_sw] = make_int4(w0, w1, 0, 0);
++                }
++              }
++            }
++          }
++          tma_fence_async_shared();
++          arrive_operand_ready(pipeline_stage);
++          advance_stage();
++        }
++#else
+         constexpr bool kSplitN = kOutputGroups >= kDequantGroups;
+         constexpr uint32_t kGroupStride = kSplitN ? kDequantGroups : 1;
+         constexpr uint32_t kGroupsPerWarpgroup = kOutputGroups / kGroupStride;
+@@ -299,79 +380,93 @@
+         static_assert(kSplitN || Ctx::kWarpIters % kDequantGroups == 0);
+         uint32_t first_group = kSplitN && kDequantGroups > 1 ? ctx.dequant_group_id() : 0;
+         uint32_t first_fragment = kSplitN ? 0 : ctx.dequant_group_id() * kFragmentsPerGroup;
+-        auto convert_weight_stage = [&](uint32_t stage, uint32_t buffer, uint32_t iter, auto wait_for_operand) {
+-          mma.set_operand_buffer(buffer);
+-          PRAGMA_UNROLL
+-          for (uint32_t group_index = 0; group_index < kGroupsPerWarpgroup; group_index++) {
+-            uint32_t group = first_group + group_index * kGroupStride;
+-            ctx.math_group = group;
+-            constexpr uint32_t kPreparedFragments = MIN(kFragmentsPerGroup, 4);
+-            constexpr uint32_t kFragmentWords = sizeof(mma.regs_b[0]) / sizeof(uint32_t);
++        auto run_dequant_k_loop = [&](auto is_cold_tag) {
++          constexpr bool kIsCold = decltype(is_cold_tag)::value;
++          auto convert_weight_stage = [&](uint32_t stage, uint32_t buffer, uint32_t iter, auto wait_for_operand) {
++            mma.set_operand_buffer(buffer);
+             PRAGMA_UNROLL
+-            for (uint32_t fragment_index = 0; fragment_index < kFragmentsPerGroup; fragment_index += kPreparedFragments) {
+-              uint32_t fragment = first_fragment + fragment_index;
+-              // Prepare a wider store while UMMA still owns the TMEM buffer.
+-              uint32_t prepared[kPreparedFragments][kFragmentWords];
++            for (uint32_t group_index = 0; group_index < kGroupsPerWarpgroup; group_index++) {
++              uint32_t group = first_group + group_index * kGroupStride;
++              ctx.math_group = group;
++              constexpr uint32_t kPreparedFragments = MIN(kFragmentsPerGroup, 4);
++              constexpr uint32_t kFragmentWords = sizeof(mma.regs_b[0]) / sizeof(uint32_t);
+               PRAGMA_UNROLL
+-              for (uint32_t part = 0; part < kPreparedFragments; part++) {
+-                uint32_t register_buffer = (fragment + part) % 2;
+-                s2r.template load_stage_iter<true>(stage, fragment + part);
+-                mma.transform_b(register_buffer, fragment + part);
+-                const uint32_t *values = reinterpret_cast<const uint32_t *>(mma.regs_b[register_buffer]);
++              for (uint32_t fragment_index = 0; fragment_index < kFragmentsPerGroup; fragment_index += kPreparedFragments) {
++                uint32_t fragment = first_fragment + fragment_index;
++                // Prepare a wider store while UMMA still owns the TMEM buffer.
++                uint32_t prepared[kPreparedFragments][kFragmentWords];
+                 PRAGMA_UNROLL
+-                for (uint32_t word = 0; word < kFragmentWords; word++) {
+-                  prepared[part][word] = values[word];
++                for (uint32_t part = 0; part < kPreparedFragments; part++) {
++                  uint32_t register_buffer = (fragment + part) % 2;
++                  s2r.template load_stage_iter<true, kIsCold>(stage, fragment + part);
++                  mma.template transform_b<kIsCold>(register_buffer, fragment + part);
++                  const uint32_t *values = reinterpret_cast<const uint32_t *>(mma.regs_b[register_buffer]);
++                  PRAGMA_UNROLL
++                  for (uint32_t word = 0; word < kFragmentWords; word++) {
++                    prepared[part][word] = values[word];
++                  }
+                 }
+-              }
+-              if (group_index == 0 && fragment_index == 0) wait_for_operand();
+-              if (fragment_index == 0) mma.store_weight_scales(stage, scheduler.k_block_id + iter, scheduler.n_block_id);
+-              mma.store_b(prepared, fragment);
+-              if constexpr (kEarlyWeightReuse) {
+-                if (group_index + 1 == kGroupsPerWarpgroup && fragment_index + kPreparedFragments >= kFragmentsPerGroup) {
+-                  // Include scale reads and native operand stores before
+-                  // allowing the producer to overwrite raw weights.
+-                  __mbarrier_arrive(&smem.umma_weight_free[stage]);
++                if (group_index == 0 && fragment_index == 0) wait_for_operand();
++                if (fragment_index == 0) mma.store_weight_scales(stage, scheduler.k_block_id + iter, scheduler.n_block_id);
++                mma.store_b(prepared, fragment);
++                if constexpr (kEarlyWeightReuse) {
++                  if (group_index + 1 == kGroupsPerWarpgroup && fragment_index + kPreparedFragments >= kFragmentsPerGroup) {
++                    // Include scale reads and native operand stores before
++                    // allowing the producer to overwrite raw weights.
++                    __mbarrier_arrive(&smem.umma_weight_free[stage]);
++                  }
+                 }
+               }
+             }
+-          }
+-        };
+-
+-        PRAGMA_UNROLL_COUNT(TuningConfig::kConsumerStageUnroll)
+-        for (uint32_t iter = 0; iter < scheduler.slice_iters; iter++) {
+-          uint32_t buffer = operand_step % kNumOperandBuffers;
+-          auto wait_for_operand = [&]() {
+-            uint32_t free_phase = ((operand_step / kNumOperandBuffers) % 2) ^ 1;
+-            mbarrier_wait(&smem.umma_operand_free[buffer], free_phase);
+-            tcgen05_fence_after_thread_sync();
+           };
+-          if constexpr (Ctx::kUseUmmaSplitLoads) {
+-            mbarrier_wait(&smem.umma_weight_ready[pipeline_stage], pipeline_phase);
+-          } else if constexpr (kHasChannelZeroPoint) {
+-            if (iter == 0) consumer.template wait_stage<true>(pipeline_stage);
+-            else consumer.wait_stage(pipeline_stage);
+-          } else mbarrier_wait(&smem.load_mbar[pipeline_stage], pipeline_phase);
+-          if constexpr (Ctx::kUseUmmaSplitLoads && Ctx::kIsGroupInputScale && !Ctx::kUseBlockScaledMma)
+-            mbarrier_wait(&smem.load_mbar[pipeline_stage], pipeline_phase);
+ 
+-          // With three loading warps, the combined load barrier already covers A.
+-          if constexpr (kNumReadinessThreads == 0 && !Ctx::kUseTmaA) tma_fence_async_shared();
+-          convert_weight_stage(pipeline_stage, buffer, iter, wait_for_operand);
+-          if constexpr (Ctx::kUseBlockScaledMma) {
+-            if constexpr (Ctx::kUseUmmaSplitLoads)
++          PRAGMA_UNROLL_COUNT(TuningConfig::kConsumerStageUnroll)
++          for (uint32_t iter = 0; iter < scheduler.slice_iters; iter++) {
++            uint32_t buffer = operand_step % kNumOperandBuffers;
++            auto wait_for_operand = [&]() {
++              uint32_t free_phase = ((operand_step / kNumOperandBuffers) % 2) ^ 1;
++              mbarrier_wait(&smem.umma_operand_free[buffer], free_phase);
++              tcgen05_fence_after_thread_sync();
++            };
++            if constexpr (Ctx::kUseUmmaSplitLoads) {
++              mbarrier_wait(&smem.umma_weight_ready[pipeline_stage], pipeline_phase);
++            } else if constexpr (kHasChannelZeroPoint) {
++              if (iter == 0) consumer.template wait_stage<true>(pipeline_stage);
++              else consumer.wait_stage(pipeline_stage);
++            } else mbarrier_wait(&smem.load_mbar[pipeline_stage], pipeline_phase);
++            if constexpr (Ctx::kUseUmmaSplitLoads && Ctx::kIsGroupInputScale && !Ctx::kUseBlockScaledMma)
+               mbarrier_wait(&smem.load_mbar[pipeline_stage], pipeline_phase);
+-            PRAGMA_UNROLL
+-            for (uint32_t group_index = 0; group_index < kGroupsPerWarpgroup; group_index++) {
+-              ctx.math_group = first_group + group_index * kGroupStride;
+-              mma.store_input_scales(pipeline_stage, buffer, scheduler.k_block_id + iter, scheduler.m_offset);
++
++            // With three loading warps, the combined load barrier already covers A.
++            if constexpr (kNumReadinessThreads == 0 && !Ctx::kUseTmaA) tma_fence_async_shared();
++            convert_weight_stage(pipeline_stage, buffer, iter, wait_for_operand);
++            if constexpr (Ctx::kUseBlockScaledMma) {
++              if constexpr (Ctx::kUseUmmaSplitLoads)
++                mbarrier_wait(&smem.load_mbar[pipeline_stage], pipeline_phase);
++              PRAGMA_UNROLL
++              for (uint32_t group_index = 0; group_index < kGroupsPerWarpgroup; group_index++) {
++                ctx.math_group = first_group + group_index * kGroupStride;
++                mma.store_input_scales(pipeline_stage, buffer, scheduler.k_block_id + iter, scheduler.m_offset);
++              }
+             }
++            tcgen05_wait_st();
++            tcgen05_fence_before_thread_sync();
++            arrive_operand_ready(pipeline_stage);
++            operand_step++;
++            advance_stage();
+           }
+-          tcgen05_wait_st();
+-          tcgen05_fence_before_thread_sync();
+-          arrive_operand_ready(pipeline_stage);
+-          operand_step++;
+-          advance_stage();
++        };
++
++        if constexpr (Ctx::kUseMixedB3B2) {
++          if (scheduler.expert_id >= ctx.params.hot_experts) {
++            run_dequant_k_loop(CompileTimeConstant<1>{});
++          } else {
++            run_dequant_k_loop(CompileTimeConstant<0>{});
++          }
++        } else {
++          run_dequant_k_loop(CompileTimeConstant<0>{});
+         }
++#endif
+       } else {
+         mma.set_accumulator_tile(tile_index);
+         epilogue.load_secondary_input_scale(scheduler.m_block_id, scheduler.current_shape_m, scheduler.m_offset);
+--- a/humming/include/humming/memory/g2s_loader/loader_b.cuh
++++ b/humming/include/humming/memory/g2s_loader/loader_b.cuh
+@@ -35,23 +35,35 @@
+ public:
+   Ctx &ctx;
+   const CUtensorMap *tensor_map_ptr;
++  const CUtensorMap *tensor_map_cold_ptr = nullptr;
+   const int4 *gmem_ptr_raw;
+   const int4 *gmem_ptr;
+ 
+   uint32_t row_offset;
+   uint32_t col_offset;
+   uint32_t cluster_rank = blockIdx.x % kMultiCastSizeB;
++  bool is_cold = false;
+ 
+   CUDA_INLINE
+   G2SMemoryLoaderB(Ctx &ctx) : ctx(ctx) {
+     const void *ptr = ctx.params.b;
+     if constexpr (kUseTma) {
+       tensor_map_ptr = reinterpret_cast<const CUtensorMap *>(ptr);
++      if constexpr (Ctx::kUseMixedB3B2) {
++        tensor_map_cold_ptr = reinterpret_cast<const CUtensorMap *>(ctx.params.b_cold);
++      }
+     } else {
+       gmem_ptr_raw = reinterpret_cast<const int4 *>(ptr);
+     }
+   }
+ 
++  CUDA_INLINE uint32_t current_stage_bytes() const {
++    if constexpr (Ctx::kUseMixedB3B2) {
++      return is_cold ? (SharedStorage::kStageLoadBytesB * 2 / 3) : SharedStorage::kStageLoadBytesB;
++    }
++    return SharedStorage::kStageLoadBytesB;
++  }
++
+   template <bool kShouldAdvance = true>
+   CUDA_INLINE void load(int4 *smem_ptr, void *mbar_ptr) {
+     if constexpr (Ctx::kUseFlatWeight && !kUseTma) load_flat(smem_ptr);
+@@ -77,7 +89,19 @@
+   CUDA_INLINE
+   void load_tma(int4 *smem_ptr, void *mbar_ptr) {
+     if (ctx.load_thread_id() == 0) {
+-      if constexpr (Ctx::kUseFlatWeight) {
++      if constexpr (Ctx::kUseVq25Weight) {
++        constexpr uint32_t kSuperRowsPerTile = SharedStorage::kWeightStageN / 2;
++        constexpr uint32_t kKTiles = BlockShape::K / 128;
++        constexpr uint32_t kSuperRowInt4s = kKTiles * 5;
++        PRAGMA_UNROLL
++        for (uint32_t sr = 0; sr < kSuperRowsPerTile; sr += 128) {
++          uint32_t offset = sr * kSuperRowInt4s;
++          if (cluster_rank == 0)
++            tma_load_2d<kMultiCastSizeB, kEvictWeightsFirst, Ctx::kUseUmmaCooperativeTma ? 2 : 1>(
++                tensor_map_ptr, smem_ptr + offset, mbar_ptr,
++                (row_offset / 128) * 20, col_offset / 2 + sr);
++        }
++      } else if constexpr (Ctx::kUseFlatWeight) {
+         uint32_t expert_k = col_offset / ProblemShape::N * ProblemShape::K + row_offset;
+         if (cluster_rank == 0)
+           tma_load_5d<kMultiCastSizeB, kEvictWeightsFirst>(tensor_map_ptr, smem_ptr, mbar_ptr,
+@@ -94,10 +118,13 @@
+                 tensor_map_ptr, smem_ptr + offset, mbar_ptr, (start_k + k) / kCoordinateBits, col_offset + n);
+           }
+         }
+-      } else if constexpr (kMultiCastSizeB == 1) {
+-        tma_load_3d<1, kEvictWeightsFirst, Ctx::kUseUmmaCooperativeTma ? 2 : 1>(tensor_map_ptr, smem_ptr, mbar_ptr, 0, col_offset, row_offset);
+-      } else if (cluster_rank == 0) {
+-        tma_load_3d<kMultiCastSizeB>(tensor_map_ptr, smem_ptr, mbar_ptr, 0, col_offset, row_offset);
++      } else {
++        const CUtensorMap *tmap = (Ctx::kUseMixedB3B2 && is_cold) ? tensor_map_cold_ptr : tensor_map_ptr;
++        if constexpr (kMultiCastSizeB == 1) {
++          tma_load_3d<1, kEvictWeightsFirst, Ctx::kUseUmmaCooperativeTma ? 2 : 1>(tmap, smem_ptr, mbar_ptr, 0, col_offset, row_offset);
++        } else if (cluster_rank == 0) {
++          tma_load_3d<kMultiCastSizeB>(tmap, smem_ptr, mbar_ptr, 0, col_offset, row_offset);
++        }
+       }
+     }
+   }
+@@ -106,7 +133,8 @@
+   void prefetch_tma() {
+     if constexpr (kUseTma && kMultiCastSizeB == 1) {
+       if (ctx.load_thread_id() == 0) {
+-        if constexpr (!Ctx::kUseRawWeight && !Ctx::kUseFlatWeight) tma_prefetch_3d(tensor_map_ptr, 0, col_offset, row_offset);
++        const CUtensorMap *tmap = (Ctx::kUseMixedB3B2 && is_cold) ? tensor_map_cold_ptr : tensor_map_ptr;
++        if constexpr (!Ctx::kUseRawWeight && !Ctx::kUseFlatWeight) tma_prefetch_3d(tmap, 0, col_offset, row_offset);
+       }
+     }
+   }
+@@ -188,6 +216,15 @@
+ 
+   CUDA_INLINE
+   void seek(uint32_t expert_id, uint32_t n_block_id, uint32_t k_block_id) {
++    if constexpr (Ctx::kUseMixedB3B2) {
++      is_cold = (expert_id >= ctx.params.hot_experts);
++      uint32_t local_expert = is_cold ? (expert_id - ctx.params.hot_experts) : expert_id;
++      uint32_t bits = is_cold ? 2u : 3u;
++      row_offset = k_block_id * (BlockShape::K / kPackSizeK);
++      if constexpr (kUseTma) row_offset += local_expert * (ProblemShape::K / kPackSizeK);
++      col_offset = n_block_id * (BlockShape::N * bits / 32);
++      return;
++    }
+     if constexpr (Ctx::kUseRawWeight || Ctx::kUseFlatWeight) {
+       row_offset = k_block_id * BlockShape::K;
+       col_offset = expert_id * ProblemShape::N + n_block_id * BlockShape::N;
+--- a/humming/include/humming/memory/g2s_pipeline.cuh
++++ b/humming/include/humming/memory/g2s_pipeline.cuh
+@@ -176,6 +176,7 @@
+         if constexpr (kUseTmaAS) prefetch_tensor_map(ctx.params.as);
+         if constexpr (kUseTmaAS2) prefetch_tensor_map(ctx.params.as2);
+         if constexpr (kUseTmaB) prefetch_tensor_map(ctx.params.b);
++        if constexpr (kUseTmaB && Ctx::kUseMixedB3B2) prefetch_tensor_map(ctx.params.b_cold);
+         if constexpr (kUseTmaBS) prefetch_tensor_map(ctx.params.bs);
+         if constexpr (kUseTmaBS2) prefetch_tensor_map(ctx.params.bs2);
+         if constexpr (kUseTmaBZP) prefetch_tensor_map(ctx.params.bzp);
+@@ -253,7 +254,11 @@
+     if constexpr (kUseMBarrier) mbar_ptr = &smem.load_mbar[mbar_index];
+     if (pred) {
+       loader_a.template load<kShouldAdvance>(smem.stages[stage_id].a, mbar_ptr, stage_id);
++#if defined(HUMMING_USE_VQ25_WEIGHT) && HUMMING_USE_VQ25_WEIGHT
++      loader_b.template load<kShouldAdvance>(smem.stages[stage_id].b_vq25, mbar_ptr);
++#else
+       loader_b.template load<kShouldAdvance>(smem.stages[stage_id].b, mbar_ptr);
++#endif
+       if constexpr (kIsGroupInputScale) {
+         loader_as.template load<kShouldAdvance>(smem.stages[stage_id].as, mbar_ptr);
+       };
+@@ -273,7 +278,11 @@
+     } else {
+       commit_cp_async_load<kHasStageCpAsyncMBarrier>(mbar_index, pred);
+     }
+-    if (pred) expect_tma_load<kHasTmaMBarrier>(mbar_ptr, load_bytes.x);
++    uint32_t tma_bytes = load_bytes.x;
++    if constexpr (kUseTmaB && Ctx::kUseMixedB3B2) {
++      tma_bytes = load_bytes.x - SharedStorage::kStageLoadBytesB + loader_b.current_stage_bytes();
++    }
++    if (pred) expect_tma_load<kHasTmaMBarrier>(mbar_ptr, tma_bytes);
+     if constexpr (kUseContinuousRing) {
+       if (++ring_stage == kNumStages) {
+         ring_stage = 0;
+@@ -287,8 +296,12 @@
+     auto &stage = ctx.smem.stages[stage_id];
+     constexpr bool kJoinActivation = Ctx::kUseUmmaCooperativeTma && !Ctx::kUseUmmaAsyncActivationLoads;
+     auto *weight_mbar = kJoinActivation ? &ctx.smem.load_mbar[stage_id] : &ctx.smem.umma_weight_ready[stage_id];
++#if defined(HUMMING_USE_VQ25_WEIGHT) && HUMMING_USE_VQ25_WEIGHT
++    loader_b.template load<kShouldAdvance>(stage.b_vq25, weight_mbar);
++#else
+     loader_b.template load<kShouldAdvance>(stage.b, weight_mbar);
+-    uint32_t bytes = SharedStorage::kStageLoadBytesB;
++#endif
++    uint32_t bytes = loader_b.current_stage_bytes();
+     if constexpr (kIsGroupWeightScale || kIsBlockWeightScale) {
+       loader_bs.template load<kShouldAdvance, Ctx::kUseUmmaCooperativeTma ? 2 : 1>(stage.bs, weight_mbar);
+       bytes += SharedStorage::kStageBytesBS;
+--- a/humming/include/humming/memory/s2r_loader/loader_b.cuh
++++ b/humming/include/humming/memory/s2r_loader/loader_b.cuh
+@@ -111,6 +111,7 @@
+     }
+   }
+ 
++  template <bool kIsCold = false>
+   CUDA_INLINE
+   void load(const int4 *smem_ptr, uint32_t *regs_ptr, uint32_t iter_id) {
+     if constexpr (Ctx::kUseLdmatrixDequant) return load_dequant(smem_ptr, regs_ptr, iter_id);
+@@ -127,6 +128,18 @@
+       idx = TRUE_N_WARPS * 32 * warp_weight_blocks * Ctx::kWarpIters * ctx.k_warp_id() + idx;
+     }
+ 
++    if constexpr (Ctx::kUseMixedB3B2 && kIsCold) {
++      constexpr uint32_t kSmemStride2 = BlockShape::N * Ctx::kPartMmaShapeK * 2 / 32 / 4;
++      const uint2 *smem_u2 = reinterpret_cast<const uint2 *>(smem_ptr + kSmemStride2 * iter_id);
++      PRAGMA_UNROLL
++      for (uint32_t i = 0; i < warp_weight_blocks; i++) {
++        uint2 v = smem_u2[idx + 32 * i];
++        regs_ptr[i * 2] = v.x;
++        regs_ptr[i * 2 + 1] = v.y;
++      }
++      return;
++    }
++
+     uint32_t smem_start_idx = idx * kLoadIters;
+     smem_ptr = smem_ptr + kSmemStride * iter_id;
+     const LoadType *smem_ptr_load = reinterpret_cast<const LoadType *>(smem_ptr);
+--- a/humming/include/humming/memory/s2r_pipeline.cuh
++++ b/humming/include/humming/memory/s2r_pipeline.cuh
+@@ -73,12 +73,13 @@
+     if constexpr (kHasInputScale2) loader_as2.seek(m_offset);
+   }
+ 
+-  template <bool kIsFirst = false>
++  template <bool kIsFirst = false, bool kIsCold = false>
+   CUDA_INLINE void load_stage_iter(uint32_t stage_id, uint32_t iter_id) {
+-    load_stage_iter_data(stage_id, iter_id);
++    load_stage_iter_data<kIsCold>(stage_id, iter_id);
+     load_stage_iter_scales<kIsFirst>(stage_id, iter_id);
+   }
+ 
++  template <bool kIsCold = false>
+   CUDA_INLINE void load_stage_iter_data(uint32_t stage_id, uint32_t iter_id) {
+     stage_id = get_fragment_stage(stage_id, iter_id);
+     iter_id = iter_id % Ctx::kWarpIters;
+@@ -86,7 +87,7 @@
+     auto &smem = ctx.smem;
+ 
+     if constexpr (!Ctx::kUseWgmmaSs)
+-      loader_b.load(smem.stages[stage_id].b, mma.regs_qb_as_ptr(buffer_id), iter_id);
++      loader_b.template load<kIsCold>(smem.stages[stage_id].b, mma.regs_qb_as_ptr(buffer_id), iter_id);
+     if constexpr (!kUseWgmma && !Ctx::kUseUmma)
+       loader_a.load(smem.stages[stage_id].a, mma.regs_a_as_ptr(buffer_id), iter_id, stage_id);
+   }
+--- a/humming/include/humming/mma/wmma.cuh
++++ b/humming/include/humming/mma/wmma.cuh
+@@ -45,6 +45,7 @@
+     };
+   };
+ 
++  template <bool kIsCold = false>
+   CUDA_INLINE
+   void transform_b(uint32_t buffer_id, uint32_t iter_id) {
+     if constexpr (Ctx::kUseLdmatrixDequant || (!kNativeMixed && std::is_same<ElementB, ElementQB>::value)) {
+@@ -70,6 +71,8 @@
+         uint32_t *zp_vals_ptr = reinterpret_cast<uint32_t *>(&zp_vals);
+         if constexpr (kUseNativeDequant) {
+           dequant_native<ElementQB, ElementB>(regs_qb[buffer_id], regs_b_ptr, i);
++        } else if constexpr (Ctx::kUseMixedB3B2 && kIsCold) {
++          dequant<Float2E0M1, ElementB, kHasZeroPoint, kIsFpZeroPoint, kNumWarpShapeNSplits>(regs_qb[buffer_id], regs_b_ptr, i, zp_vals_ptr);
+         } else {
+           dequant<ElementQB, ElementB, kHasZeroPoint, kIsFpZeroPoint, kNumWarpShapeNSplits>(regs_qb[buffer_id], regs_b_ptr, i, zp_vals_ptr);
+         }
+--- a/humming/include/humming/utils/context.cuh
++++ b/humming/include/humming/utils/context.cuh
+@@ -22,6 +22,9 @@
+   const uint32_t *expert_layout_ptr;
+   CUtensorMap *tensor_map_buffer;
+   int32_t *locks;
++  const void *b_cold = nullptr;
++  uint32_t hot_experts = 0;
++  void *c_scale = nullptr;
+ };
+ 
+ template <
+@@ -180,6 +183,7 @@
+   static constexpr bool kCanPrepareScalesBeforeWeights =
+       !Base::kUseBlockScaledMma || !Base::kIsGroupWeightScale || Base::SharedStorage::kUseUmmaDirectWeightScale;
+   static constexpr bool kUseUmmaCooperativeTma = (kUseUmmaSeparateInputScale || kUseUmmaAsyncActivationLoads) &&
++                                                 !Base::kUseVq25Weight &&
+                                                  Base::kUmmaCtaGroupSize == 2 && kCanPrepareScalesBeforeWeights && !Base::kHasZeroPoint &&
+                                                  Base::kMultiCastSizeA == 1 && Base::kMultiCastSizeB == 1;
+   static constexpr uint32_t kLoadThreadOffset = 0;
+--- a/humming/include/humming/utils/storage.cuh
++++ b/humming/include/humming/utils/storage.cuh
+@@ -205,6 +205,8 @@
+                                                        : 0;
+   static constexpr uint32_t kWeightStageN = TuningConfig::kUseUmmaSs ? MAX(BlockShape::N, 128) : BlockShape::N;
+   static constexpr uint32_t kStageSizeB = kWeightStageK * kWeightStageN * kWeightSmemBits / 128;
++  static constexpr bool kUseVq25Weight = LayerConfig::kUseVq25Weight;
++  static constexpr uint32_t kStageSizeBVq25 = kUseVq25Weight ? (kWeightStageN / 2) * (BlockShape::K / 128) * 5 : 0;
+   static constexpr uint32_t kNumGroupsAStorage = CEIL_DIV(kNumGroupsA, 4) * 4;
+   static constexpr uint32_t kBlockScaledStageSizeAS = CEIL_DIV(kNumGroupsAStorage * kScaleBlockM, sizeof(int4));
+   static constexpr uint32_t kGroupStageSizeAS = kNumGroupsA * kScaleBlockM / 4;
+@@ -224,7 +226,9 @@
+   static constexpr uint32_t kStageBytesA = kStageSizeA * sizeof(int4);
+   static constexpr uint32_t kStageBytesB = kStageSizeB * sizeof(int4);
+   // TMA expansion reports the packed source bytes, not the padded SMEM bytes.
+-  static constexpr uint32_t kStageLoadBytesB = kWeightStageK * kWeightStageN * ElementQB::kBits / 8;
++  static constexpr uint32_t kStageLoadBytesB = kUseVq25Weight
++                                                   ? kStageSizeBVq25 * sizeof(int4)
++                                                   : kWeightStageK * kWeightStageN * ElementQB::kBits / 8;
+   static constexpr uint32_t kStageBytesAS = kStageSizeAS * sizeof(int4);
+   // A row-major TMA box holds exactly the tile's rows, without the grouped padding rows.
+   static constexpr uint32_t kStageTmaBytesAS = kUseUmmaRowMajorSmemInputScale ? kStageBytesAS / kScaleBlockM * BlockShape::M : kStageBytesAS;
+@@ -240,6 +244,9 @@
+   struct StageStorage {
+     alignas(1024) int4 a[kStageSizeA];
+     alignas(LayerConfig::kUseRawWeight || LayerConfig::kUseFlatWeight ? 1024 : 128) int4 b[kStageSizeB];
++#if defined(HUMMING_USE_VQ25_WEIGHT) && HUMMING_USE_VQ25_WEIGHT
++    alignas(128) int4 b_vq25[kStageSizeBVq25];
++#endif
+     IF_HAS_STAGE_INPUT_SCALE(alignas(128) int4 as[kStageSizeAS];)
+     IF_HAS_STAGE_WEIGHT_SCALE(alignas(128) int4 bs[kStageSizeBS];)
+     IF_HAS_STAGE_ZERO_POINT(alignas(128) int4 bzp[kStageSizeBZP];)
+@@ -288,6 +295,10 @@
+   IF_USE_UMMA(uint64_t umma_operand_ready[kNumStages];)
+   IF_USE_UMMA(uint64_t umma_operand_free[MAX(kNumStages, 4)];)
+   IF_USE_UMMA(uint64_t umma_weight_ready[kNumStages];)
++#if defined(HUMMING_USE_VQ25_WEIGHT) && HUMMING_USE_VQ25_WEIGHT
++  alignas(128) uint32_t vq25_lut[4096];
++  alignas(128) uint32_t vq25_sign_lut[256];
++#endif
+   IF_USE_UMMA(union {
+     uint64_t umma_weight_free[kNumStages];
+     uint64_t umma_input_scale_ready[kNumStages];
+--- a/humming/kernel/humming.py
++++ b/humming/kernel/humming.py
+@@ -47,6 +47,9 @@
+ #define HUMMING_BLOCK_SHAPE_N {{block_shape[1]}}
+ #define HUMMING_BLOCK_SHAPE_K {{block_shape[2]}}
+ 
++{% if use_vq25_weight %}
++#include <humming/datatype/vq25_lut.cuh>
++{% endif %}
+ {% if use_umma_pipeline %}
+ #include <humming/kernel/humming_umma.cuh>
+ {% elif use_warp_spec %}
+@@ -140,7 +143,7 @@
+             self.use_warp_spec = True
+         TuningConfig.__post_init__(self)
+         if self.use_umma_pipeline:
+-            self.num_threads = 256 if self.use_umma_ss else 256 + 128 * self.umma_num_dequant_warpgroups
++            self.num_threads = 256 if (self.use_umma_ss and not self.use_vq25_weight) else 256 + 128 * self.umma_num_dequant_warpgroups
+             self.num_math_threads = 128
+             activation_bytes = self.block_shape[0] * self.block_shape[2] * self.a_dtype.num_bits // 8
+             # Wider cp.async tiles benefit from a third loading warp. Keep the
+@@ -559,7 +562,7 @@
+                             )
+             if self.a_dtype.num_bits == 4:
+                 assert not self.is_block_weight_scale
+-                assert self.b_dtype.is_integer_type or self.b_dtype in (dtypes.float4e2m1, dtypes.float4e0m3)
++                assert self.b_dtype.is_integer_type or self.b_dtype in (dtypes.float4e2m1, dtypes.float4e0m3, dtypes.float3e0m2, dtypes.float2e0m1)
+                 assert self.use_block_scaled_mma
+                 for group_size, scale_dtype in (
+                     (self.input_scale_group_size, self.as_dtype),
+@@ -625,6 +628,8 @@
+         if self.is_indexed_gemm:
+             self.use_tma_as = False
+             self.use_tma_as2 = False
++        if self.use_situ_nvfp4_epilogue:
++            self.use_tma_c = False
+         if self.is_grouped_gemm and self.block_shape[0] + 4 > 256:
+             # UMMA group scales address the padded M-major rows as 64-bit pairs,
+             # and row-major boxes hold no padding rows.
+--- a/humming/ops/gemm.py
++++ b/humming/ops/gemm.py
+@@ -63,6 +63,9 @@
+     locks: torch.Tensor | None = None,
+     top_k: int = 1,
+     valid_shape_m: int = 0,
++    weight_cold: torch.Tensor | None = None,
++    hot_experts: int = 0,
++    output_scale: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     """Run GEMM with FP8 input group scales packed four per int32.
+ 
+@@ -97,4 +100,7 @@
+         locks=locks,
+         top_k=top_k,
+         valid_shape_m=valid_shape_m,
++        weight_cold=weight_cold,
++        hot_experts=hot_experts,
++        output_scale=output_scale,
+     )
+--- a/humming/ops/launcher.py
++++ b/humming/ops/launcher.py
+@@ -37,6 +37,9 @@
+     locks: torch.Tensor | None = None,
+     top_k: int = 1,
+     valid_shape_m: int = 0,
++    weight_cold: torch.Tensor | None = None,
++    hot_experts: int = 0,
++    output_scale: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     assert weight_scale is not None, "weight_scale is required (a lone scale also rides this slot)"
+     if isinstance(configs, list):
+@@ -64,7 +67,42 @@
+         top_k,
+         valid_shape_m,
+     )
+-    if outputs.nelement() == 0:
++    if output_scale is not None:
++        assert outputs.nelement() > 0, 'output_scale requires preallocated outputs'
++        torch.ops.humming.launch_kernel_situ.out(
++            configs, inputs, weight, weight_cold, weight_scale, weight_scale_2,
++            input_scale, input_scale_2, outputs, output_scale, expert_layout,
++            locks, top_k, valid_shape_m, hot_experts,
++        )
++        return outputs
++    if weight_cold is not None:
++        mixed_args = (
++            configs,
++            inputs,
++            weight,
++            weight_cold,
++            weight_scale,
++            weight_scale_2,
++            input_scale,
++            input_scale_2,
++            zero_point,
++            bias,
++            outputs if outputs.nelement() > 0 else None,
++            sorted_ids,
++            expert_ids,
++            num_tokens_padded,
++            expert_layout,
++            locks,
++            top_k,
++            valid_shape_m,
++            hot_experts,
++        )
++        if outputs.nelement() == 0:
++            returned_outputs = torch.ops.humming.launch_kernel_mixed.default(*mixed_args)
++        else:
++            torch.ops.humming.launch_kernel_mixed.out(*mixed_args)
++            returned_outputs = outputs.new_empty((0,))
++    elif outputs.nelement() == 0:
+         returned_outputs = torch.ops.humming.launch_kernel.default(*launch_args)
+     else:
+         torch.ops.humming.launch_kernel.out(*launch_args)
+--- a/humming/utils/smem.py
++++ b/humming/utils/smem.py
+@@ -59,6 +59,8 @@
+     weight_alignment = 1024 if layer_config.use_raw_weight or layer_config.use_flat_weight else 128
+     weight_stage_n = max(block_n, 128) if use_umma_ss else block_n
+     fields.append((weight_stage_n * weight_stage_k * weight_smem_bits // 8, weight_alignment))
++    if getattr(layer_config, 'use_vq25_weight', False):
++        fields.append(((weight_stage_n // 2) * (block_k // 128) * 80, 128))
+ 
+     if is_group_input_scale:
+         num_groups_a = ceil_div(block_k, layer_config.input_scale_group_size)

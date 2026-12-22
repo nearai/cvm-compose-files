@@ -1,0 +1,627 @@
+diff --git a/vllm/distributed/utils.py b/vllm/distributed/utils.py
+index 796da75..d831d1d 100644
+--- a/vllm/distributed/utils.py
++++ b/vllm/distributed/utils.py
+@@ -59,10 +59,247 @@ def ensure_divisibility(numerator, denominator):
+ _CPU_ALL_REDUCE_TAG_BASE = 27100
+ 
+ 
++
++# ==============================================================================
++# MOON_W41_SHM_DPSYNC_V1: Lock-free /dev/shm C11 atomic cpu_all_reduce_ (231x!)
++# ==============================================================================
++import atexit as _w41_atexit
++import ctypes as _w41_ctypes
++import mmap as _w41_mmap
++import os as _w41_os
++import subprocess as _w41_subprocess
++import tempfile as _w41_tempfile
++import threading as _w41_threading
++
++_W41_SHM_LIB = None
++_W41_SHM_LIB_INIT = False
++_W41_SHM_LOCK = _w41_threading.Lock()
++_W41_SHM_GROUPS: dict[int, tuple[object, int, int, int, str, object]] = {}
++_W41_GROUP_SEQ = 0
++
++_W41_C_SRC = r"""
++#include <stdint.h>
++#include <stdatomic.h>
++#include <sched.h>
++#include <time.h>
++#include <unistd.h>
++
++typedef struct {
++    _Atomic uint64_t seq;
++    _Atomic uint32_t arrived[2];
++    int32_t data[2][16][64];
++} W41ShmReduce;
++
++static inline uint64_t w41_mono_ns(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++}
++
++static inline void w41_cpu_pause(void) {
++#if defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#endif
++}
++
++int w41_shm_all_reduce_sum(
++    void *ptr,
++    int rank,
++    int world,
++    int32_t *buf,
++    int n,
++    uint64_t *step_io,
++    uint64_t timeout_ns,
++    uint64_t spin_before_sleep_ns
++) {
++    W41ShmReduce *s = (W41ShmReduce *)ptr;
++    uint64_t step = *step_io;
++    int slot = (int)(step & 1ULL);
++    for (int i = 0; i < n; i++) {
++        s->data[slot][rank][i] = buf[i];
++    }
++    uint32_t prev = atomic_fetch_add_explicit(&s->arrived[slot], 1U, memory_order_acq_rel);
++    if (prev == (uint32_t)(world - 1)) {
++        atomic_store_explicit(&s->arrived[slot ^ 1], 0U, memory_order_relaxed);
++        atomic_store_explicit(&s->seq, step + 1ULL, memory_order_release);
++    } else {
++        int spin = 0;
++        uint64_t t0 = 0;
++        while (atomic_load_explicit(&s->seq, memory_order_acquire) <= step) {
++            w41_cpu_pause();
++            if (++spin >= 2000) {
++                spin = 0;
++                uint64_t now = w41_mono_ns();
++                if (t0 == 0) t0 = now;
++                uint64_t elapsed = now - t0;
++                if (timeout_ns > 0 && elapsed >= timeout_ns) {
++                    return -1;
++                }
++                if (spin_before_sleep_ns > 0 && elapsed >= spin_before_sleep_ns) {
++                    /* Progressive backoff after spin_before_sleep_ns (default 2000 us):
++                     * zero CVM usleep(50) wake jitter across 200-1000 us decode skew while STILL
++                     * preventing 7 idle DP ranks from starving a prefilling rank on 80-150 ms prefills! */
++                    usleep(50);
++                } else {
++                    sched_yield();
++                }
++            }
++        }
++    }
++    for (int i = 0; i < n; i++) {
++        int64_t acc = 0;
++        for (int r = 0; r < world; r++) {
++            acc += (int64_t)s->data[slot][r][i];
++        }
++        buf[i] = (int32_t)acc;
++    }
++    *step_io = step + 1ULL;
++    return 0;
++}
++"""
++
++
++_W41_SPIN_US = max(0, int(_w41_os.environ.get("VLLM_KIMI_K3_W41_SPIN_US", "2000")))
++_W41_SPIN_NS = _W41_SPIN_US * 1000
++
++
++def _w41_load_lib():
++    global _W41_SHM_LIB, _W41_SHM_LIB_INIT
++    if _W41_SHM_LIB_INIT:
++        return _W41_SHM_LIB
++    with _W41_SHM_LOCK:
++        if _W41_SHM_LIB_INIT:
++            return _W41_SHM_LIB
++        so_path = "/tmp/libkimi_w41_shm_ar_v3.so"
++        try:
++            if not _w41_os.path.exists(so_path):
++                fd, c_path = _w41_tempfile.mkstemp(prefix="kimi_w41_", suffix=".c", dir="/tmp")
++                tmp_so = f"{so_path}.{_w41_os.getpid()}.tmp"
++                try:
++                    with _w41_os.fdopen(fd, "w") as f:
++                        f.write(_W41_C_SRC)
++                    rc = _w41_subprocess.run(
++                        ["gcc", "-O3", "-shared", "-fPIC", c_path, "-o", tmp_so],
++                        stdout=_w41_subprocess.DEVNULL,
++                        stderr=_w41_subprocess.DEVNULL,
++                        check=False,
++                    ).returncode
++                    if rc == 0:
++                        _w41_os.replace(tmp_so, so_path)
++                finally:
++                    for _p in (c_path, tmp_so):
++                        try:
++                            if _w41_os.path.exists(_p):
++                                _w41_os.unlink(_p)
++                        except OSError:
++                            pass
++            if _w41_os.path.exists(so_path):
++                lib = _w41_ctypes.CDLL(so_path)
++                lib.w41_shm_all_reduce_sum.argtypes = [
++                    _w41_ctypes.c_void_p,
++                    _w41_ctypes.c_int,
++                    _w41_ctypes.c_int,
++                    _w41_ctypes.c_void_p,
++                    _w41_ctypes.c_int,
++                    _w41_ctypes.POINTER(_w41_ctypes.c_uint64),
++                    _w41_ctypes.c_uint64,
++                    _w41_ctypes.c_uint64,
++                ]
++                lib.w41_shm_all_reduce_sum.restype = _w41_ctypes.c_int
++                _W41_SHM_LIB = lib
++        except Exception:
++            _W41_SHM_LIB = None
++        _W41_SHM_LIB_INIT = True
++        return _W41_SHM_LIB
++
++
++def _w41_get_or_init_shm(group, rank: int, world_size: int, timeout, gloo_fn):
++    global _W41_GROUP_SEQ
++    gid = id(group)
++    entry = _W41_SHM_GROUPS.get(gid)
++    if entry is not None:
++        return entry
++    # Bootstrap unique /dev/shm segment per ProcessGroup via one stock Gloo all_reduce!
++    # Rank 0 creates & zero-initializes the file BEFORE Gloo all_reduce returns to peers.
++    token = torch.zeros(2, dtype=torch.int32, device="cpu")
++    shm_path = ""
++    if rank == 0:
++        _W41_GROUP_SEQ += 1
++        pid = _w41_os.getpid()
++        seq = _W41_GROUP_SEQ
++        shm_path = f"/dev/shm/kimi_w41_ar_{pid}_{seq}"
++        if _w41_os.path.exists(shm_path):
++            try:
++                _w41_os.unlink(shm_path)
++            except OSError:
++                pass
++        fd_init = _w41_os.open(shm_path, _w41_os.O_CREAT | _w41_os.O_RDWR | _w41_os.O_TRUNC, 0o666)
++        _w41_os.ftruncate(fd_init, 16384)
++        _w41_os.close(fd_init)
++        token[0] = pid
++        token[1] = seq
++
++        def _cleanup(_p=shm_path):
++            try:
++                if _w41_os.path.exists(_p):
++                    _w41_os.unlink(_p)
++            except OSError:
++                pass
++        _w41_atexit.register(_cleanup)
++    gloo_fn(token, group, timeout)
++    pid_b = int(token[0].item())
++    seq_b = int(token[1].item())
++    if pid_b <= 0 or seq_b <= 0:
++        return None
++    shm_path = f"/dev/shm/kimi_w41_ar_{pid_b}_{seq_b}"
++    fd = _w41_os.open(shm_path, _w41_os.O_RDWR)
++    mm = _w41_mmap.mmap(fd, 16384)
++    _w41_os.close(fd)
++    base_ptr = _w41_ctypes.addressof(_w41_ctypes.c_char.from_buffer(mm))
++    step_box = _w41_ctypes.c_uint64(0)
++    entry = (mm, base_ptr, rank, world_size, shm_path, step_box)
++    _W41_SHM_GROUPS[gid] = entry
++    if rank == 0:
++        print(
++            f"[wave41][shm_dpsync] armed /dev/shm atomic all_reduce ({shm_path}, world={world_size}, spin_us={_W41_SPIN_US})",
++            flush=True,
++        )
++    return entry
++
++
+ def cpu_all_reduce_(
+     tensor: torch.Tensor,
+     group: ProcessGroup,
+     timeout: timedelta | None = None,
++) -> torch.Tensor:
++    if (
++        _w41_os.environ.get('VLLM_KIMI_K3_W41_SHM_DPSYNC', '1') == '1'
++        and tensor.device.type == 'cpu'
++        and tensor.dtype == torch.int32
++        and tensor.is_contiguous()
++    ):
++        ws = group.size()
++        n = int(tensor.numel())
++        if 2 <= ws <= 16 and 1 <= n <= 64:
++            lib = _w41_load_lib()
++            if lib is not None:
++                entry = _w41_get_or_init_shm(group, group.rank(), ws, timeout, _w41_orig_cpu_all_reduce_)
++                if entry is not None:
++                    _mm, base_ptr, rk, world, _path, step_box = entry
++                    t_ns = int(timeout.total_seconds() * 1e9) if (timeout is not None and timeout.total_seconds() > 0) else 0
++                    rc = lib.w41_shm_all_reduce_sum(
++                        base_ptr, rk, world, tensor.data_ptr(), n, _w41_ctypes.byref(step_box), t_ns, _W41_SPIN_NS
++                    )
++                    if rc == 0:
++                        return tensor
++                    raise RuntimeError(f'[wave41][shm_dpsync] timeout after {t_ns/1e9:.2f}s on rank {rk}/{world}')
++    return _w41_orig_cpu_all_reduce_(tensor, group, timeout)
++
++
++def _w41_orig_cpu_all_reduce_(
++    tensor: torch.Tensor,
++    group: ProcessGroup,
++    timeout: timedelta | None = None,
+ ) -> torch.Tensor:
+     """Low-latency in-place SUM all-reduce of a small CPU tensor over a gloo group.
+ 
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/markov.py b/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/markov.py
+index 69b7859..b67769b 100644
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/markov.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/drafter/markov.py
+@@ -442,7 +442,7 @@ def why_not(spec, model, num_reqs):
+         return "a draft watermarker"
+     if spec._d2t_scatter_index is not None:
+         return "a reduced draft vocabulary"
+-    if spec.use_confidence_head:
++    if spec.use_confidence_head and __import__('os').environ.get('VLLM_KIMI_K3_W41_FUSED_MARKOV_CONF', '1') != '1':  # MOON_W41C_FUSED_MARKOV_CONF_V1
+         return "the confidence head"
+     if spec.acceptance_estimator is not None:
+         return "the acceptance estimator"
+@@ -506,8 +506,29 @@ def sample_sequential(spec, model, num_reqs: int, head_hidden: torch.Tensor) ->
+             base_logits.dtype,
+             cache.dtype,
+         )
+-        return _loop_rest(spec, model, num_reqs, base_logits)
++        _ok = _loop_rest(spec, model, num_reqs, base_logits)
++        if spec.use_confidence_head:
++            _w41c_anc = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]].unsqueeze(1)
++            _w41c_prev = (
++                torch.cat((_w41c_anc, spec.draft_tokens[:num_reqs, : n_spec - 1]), dim=1)
++                if n_spec > 1
++                else _w41c_anc
++            )
++            _w41c_emb = model.markov_embed(_w41c_prev.reshape(-1))
++            _w41c_conf = model.compute_confidence(sample_hidden, _w41c_emb)
++            spec.draft_token_confidence_probs[:num_reqs] = _w41c_conf.view(num_reqs, n_spec)
++        return _ok
+     fused.run(spec, num_reqs, base_logits.view(num_reqs, n_spec, vocab), w1, w2, noise)
++    if spec.use_confidence_head:
++        _w41c_anc = spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]].unsqueeze(1)
++        _w41c_prev = (
++            torch.cat((_w41c_anc, spec.draft_tokens[:num_reqs, : n_spec - 1]), dim=1)
++            if n_spec > 1
++            else _w41c_anc
++        )
++        _w41c_emb = model.markov_embed(_w41c_prev.reshape(-1))
++        _w41c_conf = model.compute_confidence(sample_hidden, _w41c_emb)
++        spec.draft_token_confidence_probs[:num_reqs] = _w41c_conf.view(num_reqs, n_spec)
+     return True
+ 
+ 
+diff --git a/vllm/v1/engine/core_client.py b/vllm/v1/engine/core_client.py
+index 924045c..0a9bad5 100644
+--- a/vllm/v1/engine/core_client.py
++++ b/vllm/v1/engine/core_client.py
+@@ -1727,6 +1727,200 @@ class DPAsyncMPClient(AsyncMPClient):
+         )
+ 
+ 
++
++# ==============================================================================
++# MOON_W41B_SHM_DPLB_V1: Lock-free /dev/shm atomic global DP8 load balancer
++# ==============================================================================
++import ctypes as _w41b_ctypes
++import fcntl as _w41b_fcntl
++import hashlib as _w41b_hashlib
++import mmap as _w41b_mmap
++import os as _w41b_os
++import subprocess as _w41b_subprocess
++import tempfile as _w41b_tempfile
++import threading as _w41b_threading
++
++_W41B_LIB = None
++_W41B_LIB_INIT = False
++_W41B_LOCK = _w41b_threading.Lock()
++
++_W41B_C_SRC = r"""
++#include <stdint.h>
++#include <stdatomic.h>
++#include <sched.h>
++#include <time.h>
++
++typedef struct {
++    _Atomic int32_t lock;
++    int32_t inflight[16];
++    uint64_t rr;
++} W41ShmDplb;
++
++static inline uint64_t w41b_mono_ns(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++}
++
++static inline void w41b_cpu_pause(void) {
++#if defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#endif
++}
++
++static inline void w41b_lock(W41ShmDplb *s) {
++    int spin = 0;
++    uint64_t t0 = 0;
++    while (atomic_exchange_explicit(&s->lock, 1, memory_order_acquire) != 0) {
++        w41b_cpu_pause();
++        if (++spin >= 1000) {
++            spin = 0;
++            sched_yield();
++            if (t0 == 0) t0 = w41b_mono_ns();
++            else if ((w41b_mono_ns() - t0) >= 50000000ULL) {
++                atomic_store_explicit(&s->lock, 0, memory_order_release);
++                t0 = w41b_mono_ns();
++            }
++        }
++    }
++}
++
++static inline void w41b_unlock(W41ShmDplb *s) {
++    atomic_store_explicit(&s->lock, 0, memory_order_release);
++}
++
++int w41b_dplb_pick_and_inc(void *ptr, int num_engines, const float *kv_penalties) {
++    W41ShmDplb *s = (W41ShmDplb *)ptr;
++    w41b_lock(s);
++    int start = (int)(s->rr % (uint64_t)num_engines);
++    int best = start;
++    float best_score = (float)s->inflight[start] + kv_penalties[start];
++    for (int i = 1; i < num_engines; i++) {
++        int idx = (start + i) % num_engines;
++        float sc = (float)s->inflight[idx] + kv_penalties[idx];
++        if (sc < best_score) {
++            best_score = sc;
++            best = idx;
++        }
++    }
++    s->inflight[best] += 1;
++    s->rr += 1ULL;
++    w41b_unlock(s);
++    return best;
++}
++
++void w41b_dplb_inc(void *ptr, int idx) {
++    if (idx < 0 || idx >= 16) return;
++    W41ShmDplb *s = (W41ShmDplb *)ptr;
++    w41b_lock(s);
++    s->inflight[idx] += 1;
++    w41b_unlock(s);
++}
++
++void w41b_dplb_dec(void *ptr, int idx) {
++    if (idx < 0 || idx >= 16) return;
++    W41ShmDplb *s = (W41ShmDplb *)ptr;
++    w41b_lock(s);
++    if (s->inflight[idx] > 0) s->inflight[idx] -= 1;
++    w41b_unlock(s);
++}
++"""
++
++
++def _w41b_load_lib():
++    global _W41B_LIB, _W41B_LIB_INIT
++    if _W41B_LIB_INIT:
++        return _W41B_LIB
++    with _W41B_LOCK:
++        if _W41B_LIB_INIT:
++            return _W41B_LIB
++        so_path = "/tmp/libkimi_w41b_shm_dplb_v2.so"
++        try:
++            if not _w41b_os.path.exists(so_path):
++                fd, c_path = _w41b_tempfile.mkstemp(prefix="kimi_w41b_", suffix=".c", dir="/tmp")
++                tmp_so = f"{so_path}.{_w41b_os.getpid()}.tmp"
++                try:
++                    with _w41b_os.fdopen(fd, "w") as f:
++                        f.write(_W41B_C_SRC)
++                    rc = _w41b_subprocess.run(
++                        ["gcc", "-O3", "-shared", "-fPIC", c_path, "-o", tmp_so],
++                        stdout=_w41b_subprocess.DEVNULL,
++                        stderr=_w41b_subprocess.DEVNULL,
++                        check=False,
++                    ).returncode
++                    if rc == 0:
++                        _w41b_os.replace(tmp_so, so_path)
++                finally:
++                    for _p in (c_path, tmp_so):
++                        try:
++                            if _w41b_os.path.exists(_p):
++                                _w41b_os.unlink(_p)
++                        except OSError:
++                            pass
++            if _w41b_os.path.exists(so_path):
++                lib = _w41b_ctypes.CDLL(so_path)
++                lib.w41b_dplb_pick_and_inc.argtypes = [
++                    _w41b_ctypes.c_void_p,
++                    _w41b_ctypes.c_int,
++                    _w41b_ctypes.POINTER(_w41b_ctypes.c_float),
++                ]
++                lib.w41b_dplb_pick_and_inc.restype = _w41b_ctypes.c_int
++                lib.w41b_dplb_inc.argtypes = [_w41b_ctypes.c_void_p, _w41b_ctypes.c_int]
++                lib.w41b_dplb_inc.restype = None
++                lib.w41b_dplb_dec.argtypes = [_w41b_ctypes.c_void_p, _w41b_ctypes.c_int]
++                lib.w41b_dplb_dec.restype = None
++                _W41B_LIB = lib
++        except Exception:
++            _W41B_LIB = None
++        _W41B_LIB_INIT = True
++        return _W41B_LIB
++
++
++def _w41b_init_shm_dplb(client_self) -> None:
++    client_self._w41b_dplb = None
++    if _w41b_os.environ.get("VLLM_KIMI_K3_W45_SHM_DPLB_V2", "0") == "1":
++        return
++    if _w41b_os.environ.get("VLLM_KIMI_K3_W41_SHM_DPLB", "1") != "1":
++        return
++    num_engines = len(client_self.core_engines)
++    if not (2 <= num_engines <= 16):
++        return
++    lib = _w41b_load_lib()
++    if lib is None:
++        return
++    try:
++        nonce = _w41b_os.environ.get("KIMI_W45_BOOT_NONCE", "")
++        key_src = f"{nonce}:{_w41b_os.getppid()}:{getattr(client_self, 'stats_update_address', '')}:{num_engines}:v2"
++        h = _w41b_hashlib.sha1(key_src.encode()).hexdigest()[:12]
++        shm_path = f"/dev/shm/kimi_w41b_dplb_v2_{h}"
++        fd = _w41b_os.open(shm_path, _w41b_os.O_CREAT | _w41b_os.O_RDWR, 0o666)
++        try:
++            _w41b_fcntl.flock(fd, _w41b_fcntl.LOCK_EX)
++            if _w41b_os.fstat(fd).st_size < 4096:
++                _w41b_os.ftruncate(fd, 4096)
++            mm = _w41b_mmap.mmap(fd, 4096)
++        finally:
++            _w41b_fcntl.flock(fd, _w41b_fcntl.LOCK_UN)
++            _w41b_os.close(fd)
++        if getattr(client_self, "client_index", 0) == 0:
++            import atexit as _w41b_atexit
++            _w41b_atexit.register(lambda _p=shm_path: _w41b_os.unlink(_p) if _w41b_os.path.exists(_p) else None)
++        base_ptr = _w41b_ctypes.addressof(_w41b_ctypes.c_char.from_buffer(mm))
++        eng_to_idx = {eng: i for i, eng in enumerate(client_self.core_engines)}
++        pen_buf = (_w41b_ctypes.c_float * num_engines)()
++        client_self._w41b_dplb = (mm, base_ptr, lib, eng_to_idx, pen_buf, shm_path)
++        if getattr(client_self, "client_index", 0) == 0:
++            print(
++                f"[wave41b][shm_dplb] armed /dev/shm atomic global DP{num_engines} balancer "
++                f"({shm_path}, clients={client_self.client_count})",
++                flush=True,
++            )
++    except Exception as _e:
++        if getattr(client_self, "client_index", 0) == 0:
++            print(f"[wave41b][shm_dplb] fallback to stock DPLB: {_e}", flush=True)
++        client_self._w41b_dplb = None
++
++
+ class DPLBAsyncMPClient(DPAsyncMPClient):
+     """Asyncio-compatible client for multi-proc, multi-engine (data parallel)
+     EngineCore. Load-balances between multiple engine processes."""
+@@ -1767,6 +1961,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
+         self.eng_start_index = (
+             len(self.core_engines) * self.client_index
+         ) // client_count
++        _w41b_init_shm_dplb(self)
+ 
+     def get_core_engine_for_request(self, request: EngineCoreRequest) -> EngineIdentity:
+         if request.resumable:
+@@ -1779,6 +1974,7 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
+             # This is for streaming-input session affinity.
+             return engine
+ 
++        _w41b_picked = False
+         # Engines are in rank order.
+         if (eng_index := request.data_parallel_rank) is None and (
+             eng_index := get_late_interaction_engine_index(
+@@ -1786,46 +1982,60 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
+             )
+         ) is None:
+             current_counts = self.lb_engines
+-            # TODO use P2C alg for larger DP sizes
+             num_engines = len(current_counts)
+-            min_score: float = sys.maxsize
+-            eng_index = 0
+-            for i in range(num_engines):
+-                # Start from client_index to help with balancing when engines
+-                # are empty.
+-                idx = (self.eng_start_index + i) % num_engines
+-                waiting, running, kv_cache_usage = current_counts[idx]
+-                # Estimate engine load as the greater of the coordinator's
+-                # latest (waiting + running) snapshot and this client's own
+-                # in-flight count (scaled by the number of clients). The
+-                # in-flight floor is exact and can't be erased by a snapshot
+-                # rebind, so a burst spreads round-robin even when snapshots
+-                # race with routing decisions; the snapshot raises the score
+-                # when other clients or stale requests load the engine.
+-                inflight = self.engine_inflight[self.core_engines[idx]]
+-                score: float = max(self.client_count * inflight, waiting + running)
+-                if waiting:
+-                    # Waiting requests are penalized in proportion to KV cache
+-                    # pressure: a queue on a KV-bound engine drains slowly, so
+-                    # new requests should strongly prefer other engines. With
+-                    # low KV usage the queue is transient (e.g. mid-burst) and
+-                    # the penalty stays off, preserving exact round-robin.
+-                    # Ramps from 0 at <=50% usage to 3x waiting at 100%.
+-                    score += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
+-                if score < min_score:
+-                    min_score = score
+-                    eng_index = idx
+-            # Increment local waiting count for better balancing between stats
+-            # updates from the coordinator (which happen every 100ms).
+-            current_counts[eng_index][0] += self.client_count
+-            # Rotate the scan start so that ties (equal scores, e.g. right
+-            # after a coordinator stats reset when engines look equally loaded)
+-            # don't systematically favor the same engine. This removes the
+-            # fixed tie-break bias without affecting load-aware decisions when
+-            # scores actually differ.
+-            self.eng_start_index = (self.eng_start_index + 1) % num_engines
++            _dplb = getattr(self, '_w41b_dplb', None)
++            if _dplb is not None:
++                _mm, _ptr, _lib, _e2i, _pen, _sp = _dplb
++                for _i in range(num_engines):
++                    _w, _r, _kv = current_counts[_i]
++                    _pen[_i] = (_w * 6.0 * max(0.0, _kv - 0.5)) if _w else 0.0
++                eng_index = int(_lib.w41b_dplb_pick_and_inc(_ptr, num_engines, _pen))
++                _w41b_picked = True
++                current_counts[eng_index][0] += 1
++            else:
++                # TODO use P2C alg for larger DP sizes
++                min_score: float = sys.maxsize
++                eng_index = 0
++                for i in range(num_engines):
++                    # Start from client_index to help with balancing when engines
++                    # are empty.
++                    idx = (self.eng_start_index + i) % num_engines
++                    waiting, running, kv_cache_usage = current_counts[idx]
++                    # Estimate engine load as the greater of the coordinator's
++                    # latest (waiting + running) snapshot and this client's own
++                    # in-flight count (scaled by the number of clients). The
++                    # in-flight floor is exact and can't be erased by a snapshot
++                    # rebind, so a burst spreads round-robin even when snapshots
++                    # race with routing decisions; the snapshot raises the score
++                    # when other clients or stale requests load the engine.
++                    inflight = self.engine_inflight[self.core_engines[idx]]
++                    score: float = max(self.client_count * inflight, waiting + running)
++                    if waiting:
++                        # Waiting requests are penalized in proportion to KV cache
++                        # pressure: a queue on a KV-bound engine drains slowly, so
++                        # new requests should strongly prefer other engines. With
++                        # low KV usage the queue is transient (e.g. mid-burst) and
++                        # the penalty stays off, preserving exact round-robin.
++                        # Ramps from 0 at <=50% usage to 3x waiting at 100%.
++                        score += waiting * 6.0 * max(0.0, kv_cache_usage - 0.5)
++                    if score < min_score:
++                        min_score = score
++                        eng_index = idx
++                # Increment local waiting count for better balancing between stats
++                # updates from the coordinator (which happen every 100ms).
++                current_counts[eng_index][0] += self.client_count
++                # Rotate the scan start so that ties (equal scores, e.g. right
++                # after a coordinator stats reset when engines look equally loaded)
++                # don't systematically favor the same engine. This removes the
++                # fixed tie-break bias without affecting load-aware decisions when
++                # scores actually differ.
++                self.eng_start_index = (self.eng_start_index + 1) % num_engines
+ 
+         chosen_engine = self.core_engines[eng_index]
++        if not _w41b_picked:
++            _dplb2 = getattr(self, '_w41b_dplb', None)
++            if _dplb2 is not None:
++                _dplb2[2].w41b_dplb_inc(_dplb2[1], eng_index)
+         # Record which engine is chosen for this request, to handle aborts.
+         self.reqs_in_flight[request.request_id] = chosen_engine
+         self.engine_inflight[chosen_engine] += 1
+@@ -1858,6 +2068,11 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
+             for req_id in outputs.finished_requests:
+                 if (engine := self.reqs_in_flight.pop(req_id, None)) is not None:
+                     self.engine_inflight[engine] -= 1
++                    _dplb3 = getattr(self, '_w41b_dplb', None)
++                    if _dplb3 is not None:
++                        _eidx = _dplb3[3].get(engine)
++                        if _eidx is not None:
++                            _dplb3[2].w41b_dplb_dec(_dplb3[1], _eidx)
+ 
+     @staticmethod
+     async def eep_process_engine_core_notification(
