@@ -13,6 +13,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 namespace lattice_e8_mla {
@@ -369,7 +370,9 @@ __global__ void lattice_e8_mla_encode_kernel(const __nv_bfloat16* __restrict__ k
 
   yr = smem_red[tok_in_cta][0][0] + smem_red[tok_in_cta][1][0];
   rr = smem_red[tok_in_cta][0][1] + smem_red[tok_in_cta][1][1];
-  const float g = unbiased_gain ? (yr > 0.f ? n2 / fmaxf(yr, 1e-30f) : 0.f) : (yr / rr);
+  const float g_raw =
+      unbiased_gain ? (yr > 0.f ? n2 / fmaxf(yr, 1e-30f) : 0.f) : (yr / fmaxf(rr, 1e-30f));
+  const float g = fminf(fmaxf(g_raw, -65504.f), 65504.f);
   const uint16_t g_bits = __half_as_ushort(__float2half_rn(g));
 
   const int64_t blk = slot_id / block_size;
@@ -460,7 +463,7 @@ lattice_e8_mla_attn_stage1_kernel(const __nv_bfloat16* __restrict__ q,
                           int64_t stride_mt, int64_t stride_mh, int64_t stride_ms,
                           int64_t stride_ot, int64_t stride_oh,
                           float sm_scale_log2, int num_heads, int num_splits,
-                          float4 ib4) {
+                          int max_k, float4 ib4) {
   using F = MlaFmt<L, R>;
   using SmemLayout = Stage1Smem<L, R, NST>;
   extern __shared__ unsigned char smem_buf[];
@@ -472,7 +475,8 @@ lattice_e8_mla_attn_stage1_kernel(const __nv_bfloat16* __restrict__ q,
   const int wd = warp & 1;   // 0..1 (256 dims/warp = 512 dims total)
   const int g = lane >> 2, t_th = lane & 3;
 
-  const int cnt = valid_counts[t];
+  const int raw_cnt = valid_counts[t];
+  const int cnt = raw_cnt < 0 ? 0 : (raw_cnt > max_k ? max_k : raw_cnt);
   const int split_len = aligned_split_len(cnt, num_splits);
   const int start = sid * split_len;
   const int end = min(start + split_len, cnt);
@@ -963,6 +967,35 @@ void launch_encode(const torch::Tensor& kv_c, const c10::optional<torch::Tensor>
 }
 
 template <int L, int R, bool SINGLE>
+void configure_stage1_smem_one() {
+  constexpr size_t smem_bytes = sizeof(Stage1Smem<L, R, 2>);
+  if constexpr (smem_bytes > 48 * 1024) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        lattice_e8_mla_attn_stage1_kernel<L, R, 2, SINGLE>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(smem_bytes)));
+  }
+}
+
+void configure_all_stage1_smem(int dev) {
+  static std::mutex mu;
+  static uint64_t dev_mask = 0;
+  if (dev >= 0 && dev < 64 && (dev_mask & (1ull << dev))) return;
+  std::lock_guard<std::mutex> lock(mu);
+  if (dev >= 0 && dev < 64 && (dev_mask & (1ull << dev))) return;
+  const c10::cuda::CUDAGuard guard(dev);
+  configure_stage1_smem_one<4, 0, true>();
+  configure_stage1_smem_one<4, 0, false>();
+  configure_stage1_smem_one<3, 0, true>();
+  configure_stage1_smem_one<3, 0, false>();
+  configure_stage1_smem_one<4, 64, true>();
+  configure_stage1_smem_one<4, 64, false>();
+  configure_stage1_smem_one<3, 64, true>();
+  configure_stage1_smem_one<3, 64, false>();
+  if (dev >= 0 && dev < 64) dev_mask |= (1ull << dev);
+}
+
+template <int L, int R, bool SINGLE>
 void launch_attn_stage1(const torch::Tensor& q, const c10::optional<torch::Tensor>& q_pe,
                         const torch::Tensor& cache, const torch::Tensor& topk_indices,
                         const torch::Tensor& valid_counts, torch::Tensor& mid,
@@ -971,6 +1004,7 @@ void launch_attn_stage1(const torch::Tensor& q, const c10::optional<torch::Tenso
   using F = MlaFmt<L, R>;
   const int T = q.size(0), H = q.size(1);
   if (T <= 0) return;
+  const int K = static_cast<int>(topk_indices.size(1));
   TORCH_CHECK(q.scalar_type() == at::kBFloat16 && q.size(2) == D && q.stride(2) == 1 &&
               q.stride(1) % 8 == 0 && q.stride(0) % 8 == 0 &&
               reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0);
@@ -992,15 +1026,7 @@ void launch_attn_stage1(const torch::Tensor& q, const c10::optional<torch::Tenso
   auto stream = c10::cuda::getCurrentCUDAStream();
   constexpr size_t smem_bytes = sizeof(Stage1Smem<L, R, 2>);
   auto kernel = lattice_e8_mla_attn_stage1_kernel<L, R, 2, SINGLE>;
-  if constexpr (smem_bytes > 48 * 1024) {
-    static uint64_t attr_dev_mask = 0;
-    const int dev = q.device().index();
-    if (dev < 0 || dev >= 64 || !(attr_dev_mask & (1ull << dev))) {
-      C10_CUDA_CHECK(cudaFuncSetAttribute(
-          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes)));
-      if (dev >= 0 && dev < 64) attr_dev_mask |= (1ull << dev);
-    }
-  }
+  configure_all_stage1_smem(q.device().index());
   if constexpr (SINGLE) {
     TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.size(0) == T &&
                 out.size(1) == H && out.size(2) == D && out.stride(2) == 1);
@@ -1010,7 +1036,7 @@ void launch_attn_stage1(const torch::Tensor& q, const c10::optional<torch::Tenso
         valid_counts.data_ptr<int>(), nullptr, nullptr,
         reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
         q.stride(0), q.stride(1), stride_pt, stride_ph, topk_indices.stride(0),
-        0, 0, 0, out.stride(0), out.stride(1), sl2, H, num_splits, ib4);
+        0, 0, 0, out.stride(0), out.stride(1), sl2, H, num_splits, K, ib4);
   } else {
     TORCH_CHECK(mid.scalar_type() == at::kFloat && lse.scalar_type() == at::kFloat);
     kernel<<<grid, NWARPS * 32, smem_bytes, stream>>>(
@@ -1018,7 +1044,7 @@ void launch_attn_stage1(const torch::Tensor& q, const c10::optional<torch::Tenso
         cache.data_ptr<uint8_t>(), topk_indices.data_ptr<int>(),
         valid_counts.data_ptr<int>(), mid.data_ptr<float>(), lse.data_ptr<float>(),
         nullptr, q.stride(0), q.stride(1), stride_pt, stride_ph, topk_indices.stride(0),
-        mid.stride(0), mid.stride(1), mid.stride(2), 0, 0, sl2, H, num_splits, ib4);
+        mid.stride(0), mid.stride(1), mid.stride(2), 0, 0, sl2, H, num_splits, K, ib4);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1135,7 +1161,12 @@ void lattice_e8_mla_dequant(torch::Tensor cache, torch::Tensor rows, torch::Tens
   TORCH_CHECK(false, "unsupported Lattice-E8-MLA config for CUDA dequant");
 }
 
+void lattice_e8_mla_init_kernels(int64_t device_index) {
+  lattice_e8_mla::configure_all_stage1_smem(static_cast<int>(device_index));
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("lattice_e8_mla_init_kernels", &lattice_e8_mla_init_kernels);
   m.def("lattice_e8_mla_encode", &lattice_e8_mla_encode);
   m.def("lattice_e8_mla_sparse_attention", &lattice_e8_mla_sparse_attention);
   m.def("lattice_e8_mla_dequant", &lattice_e8_mla_dequant);

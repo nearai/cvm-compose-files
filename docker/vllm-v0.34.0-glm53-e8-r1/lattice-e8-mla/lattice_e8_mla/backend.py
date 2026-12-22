@@ -173,6 +173,8 @@ class LatticeE8MLASparseImpl(SparseMLACommonImpl[Any]):
         self.masked_mha_available = False
         self.supports_quant_query_input = False
         self._rot: torch.Tensor | None = None
+        if kernels.cuda_ops.is_available() and kernels.os.environ.get("VLLM_LATTICE_E8_MLA_CUDA", "1") != "0":
+            kernels.cuda_ops.ensure_initialized()
         logger.info_once(
             "Lattice-E8-MLA: %s, %d B/token (%.2f bits/latent value, %.2fx vs bf16, cuda_available=%s, cuda_enabled=%s)",
             kv_cache_dtype,

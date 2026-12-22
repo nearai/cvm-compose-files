@@ -189,9 +189,10 @@ def _encode_kernel(
     rr = tl.sum(tl.sum(r * r, axis=1), axis=0)
     if UNBIASED:
         # <g r, y> = |y|^2: no shrinkage of scores or outputs (see format.py).
-        g = tl.where(yr > 0, n2 / tl.maximum(yr, 1e-30), 0.0).to(tl.float16)
+        g_raw = tl.where(yr > 0, n2 / tl.maximum(yr, 1e-30), 0.0)
     else:
-        g = (yr / rr).to(tl.float16)
+        g_raw = yr / tl.maximum(rr, 1e-30)
+    g = tl.minimum(tl.maximum(g_raw, -65504.0), 65504.0).to(tl.float16)
 
     uc = (best_c + (L // 2)).to(tl.int32)
     is7 = col[None, :] == 7
@@ -270,6 +271,10 @@ def encode(
             reasons.append("kv_c non-contiguous")
         if kv_c.data_ptr() % 16 != 0:
             reasons.append("kv_c unaligned")
+        if kv_cache.data_ptr() % 4 != 0:
+            reasons.append("kv_cache unaligned")
+        if kv_cache.stride(0) % 4 != 0:
+            reasons.append(f"kv_cache.stride(0)={kv_cache.stride(0)}")
         if not reasons:
             pe_cuda = None if k_pe is None else k_pe[:N].reshape(N, fmt.rope_dim).contiguous()
             cuda_ops.encode(
@@ -290,7 +295,7 @@ def encode(
         y,
         pe,
         kv_cache,
-        _bf16_view(kv_cache),
+        _bf16_view(kv_cache) if R else torch.empty(0, dtype=torch.bfloat16, device=kv_cache.device),
         slot_mapping,
         y.stride(0),
         pe.stride(0),
@@ -427,6 +432,7 @@ def _sparse_attn_kernel(
     stride_os,
     num_heads,
     num_splits,
+    max_k,
     qk_scale,  # softmax scale * log2(e)
     ROW: tl.constexpr,
     D: tl.constexpr,
@@ -448,7 +454,7 @@ def _sparse_attn_kernel(
     t = tl.program_id(0)
     hb = tl.program_id(1)
     sid = tl.program_id(2)
-    cnt = tl.load(Cnt_ptr + t)
+    cnt = tl.minimum(tl.maximum(tl.load(Cnt_ptr + t), 0), max_k)
     split_len = tl.cdiv(tl.cdiv(cnt, num_splits), BN) * BN
     start = sid * split_len
     end = tl.minimum(start + split_len, cnt)
@@ -674,12 +680,12 @@ def sparse_attention(
         num_warps=num_warps,
         num_stages=num_stages,
     )
-    c16 = _bf16_view(kv_cache)
+    c16 = _bf16_view(kv_cache) if R else torch.empty(0, dtype=torch.bfloat16, device=kv_cache.device)
     if S == 1:
         _sparse_attn_kernel[(T, HB, 1)](
             q, q_pe, kv_cache, c16, topk_indices, valid_counts, out, out,
             q.stride(0), q.stride(1), q_pe.stride(0), q_pe.stride(1), topk_indices.stride(0),
-            out.stride(0), out.stride(1), 0, H, 1, scale * LOG2E, SINGLE=True, **common,
+            out.stride(0), out.stride(1), 0, H, 1, K, scale * LOG2E, SINGLE=True, **common,
         )
         if return_lse:
             raise NotImplementedError("return_lse requires num_splits > 1")
@@ -689,7 +695,7 @@ def sparse_attention(
     _sparse_attn_kernel[(T, HB, S)](
         q, q_pe, kv_cache, c16, topk_indices, valid_counts, mid, lse,
         q.stride(0), q.stride(1), q_pe.stride(0), q_pe.stride(1), topk_indices.stride(0),
-        mid.stride(0), mid.stride(1), mid.stride(2), H, S, scale * LOG2E, SINGLE=False, **common,
+        mid.stride(0), mid.stride(1), mid.stride(2), H, S, K, scale * LOG2E, SINGLE=False, **common,
     )
     lse_out = torch.empty((T, H), dtype=torch.float32, device=q.device)
     _merge_kernel[(T, H)](

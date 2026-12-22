@@ -323,3 +323,137 @@ def test_nope_last_row_boundary_all_alignments(cache_dtype: str, nrows: int):
         out_cuda = kernels.sparse_attention(q, None, kv_cache, topk, valid_counts, scale, fmt, num_splits=2)
     torch.cuda.synchronize()
     assert torch.allclose(out_cuda.float(), out_triton.float(), atol=2.5e-2, rtol=2e-2)
+
+
+def test_encode_unaligned_kv_cache_falls_back_to_triton(caplog):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+
+    fmt = MLAFormat.from_cache_dtype("lattice_e8_mla3", 512, 0)
+    device = torch.device("cuda:0")
+    A = kernels.rotation(512, device, dtype=torch.float32)
+
+    kernels._TRITON_FALLBACK_WARNED.clear()
+    buf = torch.zeros((4 * fmt.row_bytes + 16,), dtype=torch.uint8, device=device)
+    kv_cache_unaligned = buf[1 : 1 + 4 * fmt.row_bytes].view(4, 1, fmt.row_bytes)
+    assert kv_cache_unaligned.data_ptr() % 4 != 0
+
+    torch.manual_seed(7)
+    kv_c = torch.randn((4, 512), dtype=torch.bfloat16, device=device)
+    slots = torch.arange(4, dtype=torch.int32, device=device)
+
+    with _cuda_env(True), \
+         mock.patch.object(kernels.cuda_ops, "supports", return_value=True), \
+         caplog.at_level(logging.WARNING, logger=kernels._logger.name):
+        kernels.encode(kv_c, None, kv_cache_unaligned, slots, fmt, A)
+        kernels.encode(kv_c, None, kv_cache_unaligned, slots, fmt, A)
+
+    records = [r for r in caplog.records if "encode falling back to Triton" in r.message]
+    assert len(records) == 1
+    assert "kv_cache unaligned" in records[0].message
+
+    with _cuda_env(False):
+        dq = kernels.dequant_rows(kv_cache_unaligned, slots, fmt)
+    ref_rot = _ref_quantize_e8(kv_c.float() @ A, fmt)
+    assert torch.nn.functional.cosine_similarity(dq.double(), ref_rot, dim=-1).min().item() > 0.999
+
+
+@pytest.mark.parametrize("use_cuda", [False, True])
+def test_encode_clamps_fp16_gain_finite(use_cuda: bool):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    if use_cuda and not cuda_ops.is_available():
+        pytest.skip("CUDA sm_90a extension not available on this GPU")
+
+    torch.manual_seed(11)
+    fmt = MLAFormat.from_cache_dtype("lattice_e8_mla3", 512, 0)
+    device = torch.device("cuda:0")
+    kv_c = (torch.randn((4, 512), dtype=torch.float32, device=device) * 20000.0).bfloat16()
+    kv_cache = torch.zeros((4, 1, fmt.row_bytes), dtype=torch.uint8, device=device)
+    slots = torch.arange(4, dtype=torch.int32, device=device)
+    A = kernels.rotation(512, device, dtype=torch.float32)
+
+    with _cuda_env(use_cuda):
+        kernels.encode(kv_c, None, kv_cache, slots, fmt, A)
+        dq = kernels.dequant_rows(kv_cache, slots, fmt)
+
+    gains = kv_cache[:, 0, fmt.gain_off : fmt.gain_off + 2].view(torch.float16).squeeze(-1)
+    assert torch.isfinite(gains).all()
+    assert (gains.abs() <= 65504.0).all()
+    assert torch.isfinite(dq).all()
+
+
+@pytest.mark.parametrize("use_cuda", [False, True])
+def test_valid_counts_clamped_to_topk_width(use_cuda: bool):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    if use_cuda and not cuda_ops.is_available():
+        pytest.skip("CUDA sm_90a extension not available on this GPU")
+
+    torch.manual_seed(29)
+    fmt = MLAFormat.from_cache_dtype("lattice_e8_mla3", 512, 0)
+    device = torch.device("cuda:0")
+    nrows, T, H, K = 40, 3, 64, 32
+    kv_c = torch.randn((nrows, 512), dtype=torch.bfloat16, device=device)
+    kv_cache = torch.zeros((nrows, 1, fmt.row_bytes), dtype=torch.uint8, device=device)
+    slots = torch.arange(nrows, dtype=torch.int32, device=device)
+    A = kernels.rotation(512, device, dtype=torch.float32)
+    q = (torch.randn((1, H, 512), dtype=torch.bfloat16, device=device).float() @ A).bfloat16().expand(T, H, 512).contiguous()
+    row_idx = torch.arange(K, dtype=torch.int32, device=device)
+    topk = row_idx.unsqueeze(0).expand(T, K).contiguous()
+    valid_counts = torch.tensor([K + 256, -7, K], dtype=torch.int32, device=device)
+    scale = 1.0 / (512 ** 0.5)
+
+    with _cuda_env(use_cuda):
+        kernels.encode(kv_c, None, kv_cache, slots, fmt, A)
+        out = kernels.sparse_attention(q, None, kv_cache, topk, valid_counts, scale, fmt, num_splits=2)
+
+    assert torch.isfinite(out).all()
+    assert (out[1] == 0).all()
+    assert torch.allclose(out[0], out[2], atol=1e-3, rtol=1e-3)
+
+
+def test_cuda_graph_capture_both_single_and_split():
+    if not torch.cuda.is_available() or not cuda_ops.is_available():
+        pytest.skip("CUDA sm_90a required")
+
+    torch.manual_seed(77)
+    fmt = MLAFormat.from_cache_dtype("lattice_e8_mla3", 512, 64)
+    device = torch.device("cuda:0")
+    nrows, T, H, K = 32, 4, 64, 32
+    kv_c = torch.randn((nrows, 512), dtype=torch.bfloat16, device=device)
+    k_pe = torch.randn((nrows, 64), dtype=torch.bfloat16, device=device)
+    kv_cache = torch.zeros((nrows, 1, fmt.row_bytes), dtype=torch.uint8, device=device)
+    slots = torch.arange(nrows, dtype=torch.int32, device=device)
+    A = kernels.rotation(512, device, dtype=torch.float32)
+
+    with _cuda_env(True):
+        kernels.encode(kv_c, k_pe, kv_cache, slots, fmt, A)
+
+    q = (torch.randn((1, H, 512), dtype=torch.bfloat16, device=device).float() @ A).bfloat16().expand(T, H, 512).contiguous()
+    q_pe = torch.randn((T, H, 64), dtype=torch.bfloat16, device=device)
+    topk = torch.arange(K, dtype=torch.int32, device=device).unsqueeze(0).expand(T, K).contiguous()
+    vc = torch.full((T,), K, dtype=torch.int32, device=device)
+    scale = 1.0 / ((512 + 64) ** 0.5)
+
+    cuda_ops.ensure_initialized(device)
+    out1 = torch.empty((T, H, 512), dtype=torch.bfloat16, device=device)
+    out2 = torch.empty((T, H, 512), dtype=torch.bfloat16, device=device)
+    torch.cuda.synchronize()
+
+    g1 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g1):
+        cuda_ops.sparse_attention(q, q_pe, kv_cache, topk, vc, scale, fmt, num_splits=1, out=out1)
+    g2 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g2):
+        cuda_ops.sparse_attention(q, q_pe, kv_cache, topk, vc, scale, fmt, num_splits=2, out=out2)
+
+    g1.replay()
+    g2.replay()
+    torch.cuda.synchronize()
+
+    eager1 = cuda_ops.sparse_attention(q, q_pe, kv_cache, topk, vc, scale, fmt, num_splits=1)
+    eager2 = cuda_ops.sparse_attention(q, q_pe, kv_cache, topk, vc, scale, fmt, num_splits=2)
+    assert torch.isfinite(out1).all() and torch.isfinite(out2).all()
+    assert torch.allclose(out1, eager1, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(out2, eager2, atol=1e-3, rtol=1e-3)

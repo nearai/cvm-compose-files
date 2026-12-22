@@ -29,6 +29,18 @@ def _num_sms(dev_index: int) -> int:
     return torch.cuda.get_device_properties(dev_index).multi_processor_count
 
 
+def ensure_initialized(device: torch.device | int | None = None) -> None:
+    if not is_available():
+        return
+    if device is None:
+        dev_index = torch.cuda.current_device()
+    elif isinstance(device, torch.device):
+        dev_index = torch.cuda.current_device() if device.index is None else int(device.index)
+    else:
+        dev_index = int(device)
+    _ext.lattice_e8_mla_init_kernels(dev_index)
+
+
 def supports(tensor: torch.Tensor, fmt: MLAFormat) -> bool:
     return (
         is_available()
