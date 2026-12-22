@@ -128,6 +128,7 @@ workflow's existing signatures stay valid for the images it published.
 | `publish-vllm-v0.1.0-kimi-k31-r3.yaml` | `.github/workflows/publish-vllm-v0.1.0-kimi-k31-r3.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.1.0-kimi-k31-r4.yaml` | `.github/workflows/publish-vllm-v0.1.0-kimi-k31-r4.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.1.0-kimi-k31-r5.yaml` | `.github/workflows/publish-vllm-v0.1.0-kimi-k31-r5.yaml@refs/heads/main` | `nearaidev/vllm` | active |
+| `publish-vllm-v0.1.0-kimi-k31-r6.yaml` | `.github/workflows/publish-vllm-v0.1.0-kimi-k31-r6.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.34.0-pd-router-r12.yaml` | `.github/workflows/publish-vllm-v0.34.0-pd-router-r12.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-vllm-v0.34.0-dsv41-b200-r3.yaml` | `.github/workflows/publish-vllm-v0.34.0-dsv41-b200-r3.yaml@refs/heads/main` | `nearaidev/vllm` | active |
 | `publish-sglang-v0.5.23-secure-r2.yaml` | `.github/workflows/publish-sglang-v0.5.23-secure-r2.yaml@refs/heads/main` | `nearaidev/sglang` | active |
@@ -196,6 +197,7 @@ can no longer be followed.
 | `50b1d0987ebaa796a25cd64a4c016486d8ced29368ff750deb982a761d5e1bf8` | `v0.1.0-kimi-k31-r3` | `vllm-v0.1.0-kimi-k31-r3` | `1c7fe99449cbf438082793fae970e77543b8f637` | upstream vLLM |
 | `36ae3079a66ac6fdce2c4a5636c1c4fbf855d731f0f47c9c059737320b7a0435` | `v0.1.0-kimi-k31-r4` | `vllm-v0.1.0-kimi-k31-r4` | `c56af3d60b41770dd2bcba1e5c4981a9668af731` | upstream vLLM |
 | `5c7d2d62408e22feddbf58b8beb75f48009d56431f87c485da686950882efe13` | `v0.1.0-kimi-k31-r5` | `vllm-v0.1.0-kimi-k31-r5` | `ba05ae1ab6569ff90e7dcb427a26164fe6d5671a` | upstream vLLM |
+| `c9e19381540cac92fad8569430fb7769fc401a7c385c8d0ee836e82eecdca3e6` | `v0.1.0-kimi-k31-r6` | `vllm-v0.1.0-kimi-k31-r6` | `96234f281fe591f042793e96b6a75bbf9f6189cc` | upstream vLLM |
 | `5eaa0d4637080c10958b6cd8a371ae2ebb749b7a1e19c85bcb1abb89ee2540e4` | - | `vllm-dsv41-lora` | `c87715224cc5712f5f302ac0e486f533c99ce5c5` | upstream vLLM |
 | `9c6ddd4319c4ab00e351d8650459e68b8830e36ffcc029d67fa5e19d0ac3ed17` | `glm53-hicache-w4afp8-v6` | `sglang-glm53-hicache-w4afp8` | `678a6b5ee3e4e7b83340f810c76530958eecc499` | `3eccc307…` |
 | `fa730e6e62b2ae8058114ce540487ade33ab93bc42b1179ae78edc92bd563fc5` | - | `sglang-glm53-hicache-w4afp8` | `29a7db96822caedff38c571dfef8942110702a23` | `3eccc307…` |
