@@ -30,6 +30,25 @@ CI derives the name from the rendered file (`ci/checks/names.py`); paths in `ci/
   fetches the same repo at the same `--revision`. Env names `UPPER_SNAKE`.
 - Comment wording follows [docs.md](docs.md).
 
+## Port-block stacks
+A stack whose external ports are a block starting at `HOST_PORT_BASE` (HTTP at +0, TLS at +44, or the explicit
+`HOST_HTTP_PORT` and `HOST_TLS_PORT`) is listed under `port_block_files` in `ci/data/services.allow.json`:
+`{"file": "prod/<name>.yaml", "gpus": <N>}`, with `gpus` the number of GPUs the stack's machine has (1 to 8).
+Optional `shared_gpu_ids` names GPU ids that several engines share; `"registrar": false` declares a stack that
+registers no endpoint. A file that mentions `HOST_PORT_BASE` and is
+not listed fails `portblock.declared`. For a listed file `ci/checks/portblock.py` requires:
+- `portblock.gpu-ids`: every id in `device_ids`, `NVIDIA_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES` is a literal
+  below `gpus` (`CUDA_VISIBLE_DEVICES` counts the GPUs the service can see); `count` is at most `gpus`; engines
+  and any other service that reserves a GPU (a dcgm exporter excepted) together use every GPU; dcgm exporters
+  together monitor every GPU.
+- `portblock.gpu-engines`: every engine reserves a GPU; no GPU is claimed by two such services unless listed in
+  `shared_gpu_ids`; they do not claim more GPUs than `gpus`.
+- `portblock.registrar`: a registrar that registers an endpoint reads `HOST_PORT_BASE`, passes the port variables
+  through from deploy time, has no literal external or routing port (an advertised port is `HOST_PORT_BASE` plus
+  an offset, which may differ per model), sends `routing_port` in every `register/endpoint` call, and probes the
+  local proxy, not the advertised address. A stack declared with `"registrar": false` registers no endpoint.
+- `portblock.vllm-cc`: every vLLM engine sets `VLLM_CONFIDENTIAL_COMPUTE=1`.
+
 ## Lifecycle
 - Status is `live`, `candidate` or `standby`, only in the README table, never in a compose file.
 - `live` runs in production. A `candidate` is being rolled out now. It has the same service keys as
