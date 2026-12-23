@@ -22,8 +22,13 @@ x-vllm-proxy-common: &vllm-proxy-common
   user: root
   privileged: true
   <<: *nvidia
+  networks:
+    - default
+    - engine-kimi-dep8
   depends_on:
     certbot-init:
+      condition: service_completed_successfully
+    engine-egress-probe:
       condition: service_completed_successfully
   volumes:
     - /var/run/dstack.sock:/var/run/dstack.sock
@@ -291,6 +296,8 @@ services:
     <<: *nvidia
     image: docker.io/nearaidev/vllm@sha256:c9e19381540cac92fad8569430fb7769fc401a7c385c8d0ee836e82eecdca3e6
     container_name: model-vllm-kimi-k3.1-pro-dep8
+    networks:
+      - engine-kimi-dep8
     depends_on:
       model-downloader:
         condition: service_completed_successfully
@@ -554,11 +561,56 @@ services:
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.config_variant: "r6-dep8-lora1-1m-mm-int8kda-l2"
 
+  engine-egress-probe:
+    image: curlimages/curl@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17
+    container_name: engine-egress-probe
+    restart: "no"
+    networks:
+      - engine-kimi-dep8
+    extra_hosts:
+      - "compose-manager:host-gateway"
+    entrypoint:
+      - sh
+      - -c
+      - |
+        fail=0
+        reached() { echo "engine-egress-probe reached $$1"; fail=1; }
+        if ip -4 route | grep -q '^default'; then echo "engine-egress-probe found a default route"; fail=1; fi
+        subnets=$$(ip -4 route | awk '$$1 ~ "/" {print $$1}')
+        if [ -z "$$subnets" ]; then echo "engine-egress-probe found no network to test"; fail=1; fi
+        hosts=compose-manager
+        for subnet in $$subnets; do
+          base=$${subnet%/*}
+          hosts="$$hosts $${base%.*}.$$(( $${base##*.} + 1 ))"
+        done
+        hits=$$(mktemp)
+        for host in $$hosts; do
+          ( for port in 22 80 8000 8001 8080 8444; do
+              if nc -z -w 2 "$$host" "$$port" 2>/dev/null; then echo "$$host:$$port" >> "$$hits"; fi
+            done ) &
+        done
+        wait
+        while read -r hit; do reached "$$hit"; done < "$$hits"
+        for target in "1.1.1.1 443" "1.1.1.1 53" "169.254.169.254 80"; do
+          if nc -z -w 3 $$target 2>/dev/null; then reached "$$target"; fi
+        done
+        if curl -s -o /dev/null -m 5 https://huggingface.co; then reached https://huggingface.co; fi
+        if nslookup huggingface.co >/dev/null 2>&1; then echo "engine-egress-probe resolved an outside name"; fail=1; fi
+        count=$$(echo "$$subnets" | wc -w)
+        if [ "$$fail" = 0 ]; then echo "engine-egress-probe PASS: no route out of $$count networks"; else echo "engine-egress-probe FAIL"; fi
+        exit "$$fail"
+    logging: *logging-conf
+    labels:
+      com.datadoghq.ad.logs: '[{"source":"engine-egress-probe","service":"engine-egress-probe","tags":["model:moonshotai/kimi-k3.1-pro","deployment:kimi-k3.1-pro-vllm-dep8","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}"]}]'
+
   otelcol-contrib:
     image: otel/opentelemetry-collector-contrib@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea
     container_name: otelcol-contrib
     command: ["--config=/etc/otelcol-contrib/config.yaml"]
     user: "0:0"
+    networks:
+      - default
+      - engine-kimi-dep8
     mem_limit: "768m"
     environment:
       - MONITORING_INGEST_TOKEN=${MONITORING_INGEST_TOKEN:-}
@@ -1351,6 +1403,11 @@ configs:
           proxy_pass $$proxy_kimi_abliterated;
         }
       }
+
+networks:
+  engine-kimi-dep8:
+    name: engine_kimi_dep8
+    internal: true
 
 volumes:
   huggingface_cache:
