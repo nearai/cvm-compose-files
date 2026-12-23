@@ -103,12 +103,15 @@ services:
     container_name: model-proxy-registrar
     entrypoint: ["sh", "/register.sh"]
     restart: unless-stopped
+    # Room to unregister, wait out the proxies' 30 s sync and unregister again.
+    stop_grace_period: 90s
+    # Green only while the last pass that left both ports registered is recent. The start period covers model loading.
     healthcheck:
-      test: ["CMD-SHELL", "[ $$(( $$(date +%s) - $$(cat /tmp/registrar_alive 2>/dev/null || echo 0) )) -lt 180 ]"]
-      interval: 30s
+      test: ["CMD-SHELL", "[ $$(( $$(date +%s) - $$(cat /tmp/registrar_registered 2>/dev/null || echo 0) )) -lt 180 ]"]
+      interval: 10s
       timeout: 10s
-      retries: 3
-      start_period: 1800s
+      retries: 2
+      start_period: 3600s
     environment:
       - HOST_IP=${HOST_IP}
       - TLS_PORT_DSV41=${TLS_PORT_DSV41:-8001}
@@ -121,6 +124,8 @@ services:
         mode: 0755
     logging: *logging-conf
     labels:
+      # Hash of registrar_script: compose restarts a service for a changed label, not for a changed config.
+      config-hash: '3840e2a83c5d'
       com.datadoghq.ad.logs: '[{"source":"model-proxy-registrar","service":"model-proxy-registrar","tags":["model:multi","deployment:deepseek-v4.1-flash-1017-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"]}]'
 
   proxy-dsv41:
@@ -2419,6 +2424,7 @@ configs:
   registrar_script:
     content: |
       #!/bin/sh
+      # One engine set serves two models, each on its own port, so one registrar takes both in and out of rotation together.
       PROXY_URL="https://completions.near.ai"
       TOKEN="$${MODEL_PROXY_TOKEN}"
       INFERENCE_TOKEN="$${PROXY_TOKEN}"
@@ -2428,20 +2434,23 @@ configs:
         exit 1
       fi
 
-      MAX_RETRIES=3
-
       PORTS="8000 8002"
+      # Time of the last pass that left every port registered, 0 when there is none; the health check reads it.
+      STAMP=/tmp/registrar_registered
+      STATUS_FILE=/tmp/registrar_status
+      MAX_RETRIES=3
+      CHILD=
+      # /tmp survives a container restart.
+      echo 0 > "$$STAMP"
 
       for port in $$PORTS; do
-        eval "REG_$$port=false"
-        eval "FAIL_COUNT_$$port=0"
+        eval "REG_$$port=false; DROP_$$port=false; FAILS_$$port=0"
       done
 
       routing_port_for() {
         case $$1 in
           8000) echo "$${TLS_PORT_DSV41}" ;;
           8002) echo "$${TLS_PORT_DSV41_ABLITERATED}" ;;
-          *) return 1 ;;
         esac
       }
 
@@ -2449,7 +2458,6 @@ configs:
         case $$1 in
           8000) echo "deepseek-ai/DeepSeek-V4.1-Flash-1017" ;;
           8002) echo "deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated" ;;
-          *) return 1 ;;
         esac
       }
 
@@ -2457,123 +2465,199 @@ configs:
         case $$1 in
           8000) echo "deepseek-v4-1-flash.completions.near.ai" ;;
           8002) echo "deepseek-v4-1-flash-abliterated.completions.near.ai" ;;
-          *) return 1 ;;
         esac
       }
 
+      # Long commands run in the background so that a stop signal interrupts the wait at once.
+      run() {
+        "$$@" &
+        CHILD=$$!
+        wait "$$CHILD"
+        run_status=$$?
+        CHILD=
+        return "$$run_status"
+      }
+
       register_endpoint() {
-        curl -sS --max-time 10 -X POST "$$PROXY_URL/register/endpoint" \
+        run curl -fsS --max-time 10 -X POST "$$PROXY_URL/register/endpoint" \
           -H "Authorization: Bearer $$TOKEN" \
           -H "Content-Type: application/json" \
-          -d "{\"endpoint\":\"$$1\",\"routing_port\":$$2}" || true
+          -d "{\"endpoint\":\"$$1\",\"routing_port\":$$2}"
       }
 
       unregister_endpoint() {
-        curl -sS --max-time 10 -X POST "$$PROXY_URL/unregister/endpoint" \
+        echo "Unregistering endpoint $$1"
+        run curl -fsS --max-time 5 -X POST "$$PROXY_URL/unregister/endpoint" \
           -H "Authorization: Bearer $$TOKEN" \
           -H "Content-Type: application/json" \
-          -d "{\"endpoint\":\"$$1\"}" || true
+          -d "{\"endpoint\":\"$$1\"}"
       }
 
       register_model() {
-        curl -sS --max-time 10 -X POST "$$PROXY_URL/register/model" \
+        run curl -fsS --max-time 10 -X POST "$$PROXY_URL/register/model" \
           -H "Authorization: Bearer $$TOKEN" \
           -H "Content-Type: application/json" \
-          -d "{\"model\":\"$$1\",\"domain\":\"$$2\"}" || true
+          -d "{\"model\":\"$$1\",\"domain\":\"$$2\"}"
       }
 
-      cleanup() {
-        echo "SIGTERM received, unregistering managed endpoints"
-        for port in $$PORTS; do
-          unregister_endpoint "$${HOST_IP}:$$port"
+      # Retries until every port is unregistered or the given epoch second.
+      unregister_all_until() {
+        left="$$PORTS"
+        while true; do
+          failed=
+          for port in $$left; do
+            unregister_endpoint "$${HOST_IP}:$$port" || failed="$$failed $$port"
+          done
+          left="$$failed"
+          [ -z "$$left" ] && return 0
+          echo "Unregister failed for ports$$left"
+          [ "$$(date +%s)" -ge "$$1" ] && return 1
+          sleep 2
         done
+      }
+
+      # The second unregister follows one 30 s sync interval of the proxies.
+      cleanup() {
+        trap '' TERM INT
+        [ -n "$$CHILD" ] && kill "$$CHILD" 2>/dev/null
+        echo 0 > "$$STAMP"
+        stopped_at=$$(date +%s)
+        echo "Stop requested, unregistering every port"
+        unregister_all_until $$((stopped_at + 20))
+        sleep 35
+        unregister_all_until $$((stopped_at + 75))
         exit 0
       }
       trap cleanup TERM INT
 
+      # /healthz asks the proxy, and through it the router, whether the engines are up. It takes no place in the queue, so
+      # it tells a busy engine set from a dead one.
+      busy_or_down() {
+        if run curl -fsS --connect-timeout 5 --max-time 10 -o /dev/null "http://$${HOST_IP}:$$1/healthz"; then
+          echo "$$2; /healthz is good, treating port $$1 as alive but saturated"
+          return 2
+        fi
+        echo "$$2; /healthz of port $$1 is not good"
+        return 1
+      }
+
+      # 0: answers, 1: failing, 2: alive but saturated.
       check_chat() {
-        model=$$2
-        status=$$(curl -sS --connect-timeout 10 --max-time 45 -o /dev/null -w "%{http_code}" \
-          -X POST "http://$$1/v1/chat/completions" \
+        run curl -sS --connect-timeout 10 --max-time 45 -o /dev/null -w "%{http_code}" \
+          -X POST "http://$${HOST_IP}:$$1/v1/chat/completions" \
           -H "Authorization: Bearer $$INFERENCE_TOKEN" \
           -H "Content-Type: application/json" \
-          -d "{\"model\":\"$$model\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1}")
+          -d "{\"model\":\"$$(model_for "$$1")\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1}" > "$$STATUS_FILE"
         curl_status=$$?
-
+        status=$$(cat "$$STATUS_FILE")
         if [ "$$curl_status" -ne 0 ]; then
           case "$$curl_status" in
-            52|56)
-              echo "Health probe hit connection-level backpressure (curl $$curl_status); treating as alive but saturated"
-              return 0
+            28|52|56)
+              busy_or_down "$$1" "Health probe hit backpressure (curl $$curl_status)"
+              return
               ;;
           esac
-          echo "Health probe curl failed with status $$curl_status"
+          echo "Health probe of port $$1 failed with curl status $$curl_status"
           return 1
         fi
-
         case "$$status" in
           2*) return 0 ;;
           503)
-            echo "Backend returned 503; treating as alive but saturated"
-            return 0
+            busy_or_down "$$1" "Backend returned 503"
+            return
             ;;
           *)
-            echo "Backend returned HTTP $$status"
+            echo "Backend of port $$1 returned HTTP $$status"
             return 1
             ;;
         esac
       }
 
       check_tls_route() {
-        tls_port=$$1
-        domain=$$2
-        tls_status=$$(curl -skS --connect-timeout 10 --max-time 20 -o /dev/null -w "%{http_code}" \
+        domain=$$(domain_for "$$1")
+        tls_port=$$(routing_port_for "$$1")
+        run curl -skS --connect-timeout 10 --max-time 20 -o /dev/null -w "%{http_code}" \
           --resolve "$$domain:$$tls_port:$${HOST_IP}" \
           -H "Authorization: Bearer $$INFERENCE_TOKEN" \
-          "https://$$domain:$$tls_port/v1/models")
-        case "$$tls_status" in
+          "https://$$domain:$$tls_port/v1/models" > "$$STATUS_FILE"
+        case "$$(cat "$$STATUS_FILE")" in
           2*) return 0 ;;
           *)
-            echo "TLS routing-port check failed (https :$$tls_port -> HTTP $$tls_status)"
+            echo "TLS routing-port check failed for :$$tls_port"
             return 1
             ;;
         esac
       }
 
-      check_port() {
-        port=$$1
-        check_chat "$${HOST_IP}:$$port" "$$(model_for $$port)" \
-          && check_tls_route "$$(routing_port_for $$port)" "$$(domain_for $$port)"
+      # Registers the port and its model. The endpoint counts as registered once model-proxy has it.
+      mark_registered() {
+        if ! register_endpoint "$${HOST_IP}:$$1" "$$(routing_port_for "$$1")"; then
+          echo "Endpoint registration of port $$1 failed; retrying on the next loop"
+          return 1
+        fi
+        eval "was=\$$REG_$$1; REG_$$1=true"
+        if ! register_model "$$(model_for "$$1")" "$$(domain_for "$$1")"; then
+          echo "Model registration of port $$1 failed; retrying on the next loop"
+          return 1
+        fi
+        if [ "$$was" = false ]; then
+          echo "Registered $${HOST_IP}:$$1"
+        fi
       }
 
+      # One look at a port. Succeeds when the port is registered after it.
+      tend() {
+        check_chat "$$1"
+        answer=$$?
+        if [ "$$answer" -ne 1 ] && ! check_tls_route "$$1"; then
+          answer=1
+        fi
+        eval "registered=\$$REG_$$1; fails=\$$FAILS_$$1"
+        case "$$answer" in
+          0)
+            eval "FAILS_$$1=0; DROP_$$1=false"
+            mark_registered "$$1"
+            return
+            ;;
+          2)
+            # Saturation keeps a registration and never starts one.
+            eval "FAILS_$$1=0"
+            [ "$$registered" = true ] || return 1
+            echo "Keeping port $$1 registered while its backend is saturated"
+            mark_registered "$$1"
+            return
+            ;;
+        esac
+        fails=$$((fails + 1))
+        eval "FAILS_$$1=$$fails"
+        echo "Health check of port $$1 failed ($$fails in a row)"
+        if [ "$$registered" = true ] && [ "$$fails" -ge "$$MAX_RETRIES" ]; then
+          echo "Retry limit reached for port $$1"
+          eval "REG_$$1=false; DROP_$$1=true"
+        fi
+        return 1
+      }
+
+      echo "Probing ports $$PORTS until they answer"
       while true; do
+        all=true
         for port in $$PORTS; do
-          date +%s > /tmp/registrar_alive
-          endpoint="$${HOST_IP}:$$port"
-          eval "was_reg=\$$REG_$$port"
-          eval "fails=\$$FAIL_COUNT_$$port"
-          if check_port $$port; then
-            eval "FAIL_COUNT_$$port=0"
-            register_endpoint "$$endpoint" "$$(routing_port_for $$port)"
-            if [ "$$was_reg" = false ]; then
-              echo "Registered $$endpoint"
-            fi
-            eval "REG_$$port=true"
-          else
-            fails=$$((fails + 1))
-            eval "FAIL_COUNT_$$port=$$fails"
-            echo "Health check failed for $$endpoint (fail count: $$fails)"
-            if [ "$$was_reg" = true ] && [ "$$fails" -ge "$$MAX_RETRIES" ]; then
-              unregister_endpoint "$$endpoint"
-              eval "REG_$$port=false"
+          tend "$$port" || all=false
+          eval "drop=\$$DROP_$$port"
+          if [ "$$drop" = true ]; then
+            if unregister_endpoint "$${HOST_IP}:$$port"; then
+              eval "DROP_$$port=false"
+            else
+              echo "Unregister of port $$port failed; retrying on the next loop"
             fi
           fi
         done
-
-        register_model "deepseek-ai/DeepSeek-V4.1-Flash-1017" "deepseek-v4-1-flash.completions.near.ai"
-        register_model "deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated" "deepseek-v4-1-flash-abliterated.completions.near.ai"
-        date +%s > /tmp/registrar_alive
-        sleep 60
+        if [ "$$all" = true ]; then
+          date +%s > "$$STAMP"
+          run sleep 60
+        else
+          run sleep 30
+        fi
       done
 
   nginx_conf:
