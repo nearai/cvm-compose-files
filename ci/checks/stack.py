@@ -393,26 +393,28 @@ def registrar_probe_blocks(script):
 
 
 def check_registrar(path, model, services, out):
-    registrar = services.get("model-proxy-registrar")
-    script = config_text(model, "registrar_script") or ""
-    if registrar is None or not script:
-        return
+    for name in sorted(n for n in services if n.startswith("model-proxy-registrar")):
+        check_registrar_auth(path, model, name, services[name], out)
+
+
+def check_registrar_auth(path, model, name, registrar, out):
+    script = "\n".join(t for t in (config_text(model, s) for s in config_sources(registrar)) if t)
     blocks = registrar_probe_blocks(script)
     if not blocks:
         return
     if env_of(registrar).get("PROXY_TOKEN") != PROXY_TOKEN_ENV:
         out.append(Finding(path, 0, "stack.registrar-auth",
-                           f"{path}: services.model-proxy-registrar.environment must pass PROXY_TOKEN through",
-                           key="registrar-env"))
+                           f"{path}: services.{name}.environment must pass PROXY_TOKEN through",
+                           key=f"{name}:env"))
     if INFERENCE_TOKEN not in script:
         out.append(Finding(path, 0, "stack.registrar-auth",
-                           f"{path}: configs.registrar_script.content does not take INFERENCE_TOKEN from PROXY_TOKEN",
-                           key="registrar-token"))
+                           f"{path}: services.{name}: the script does not take INFERENCE_TOKEN from PROXY_TOKEN",
+                           key=f"{name}:token"))
     for i, block in enumerate(blocks):
         if AUTH_HEADER not in block:
             out.append(Finding(path, 0, "stack.registrar-auth",
-                               f"{path}: registrar inference probe {i + 1} has no bearer Authorization header",
-                               key=f"probe-{i}"))
+                               f"{path}: services.{name}: inference probe {i + 1} has no bearer Authorization header",
+                               key=f"{name}:probe-{i}"))
 
 
 # ---------------------------------------------------------------- OTel
@@ -806,6 +808,7 @@ GOOD = {
                                        '"service":"otelcol-contrib","tags":["deployment:d","env:prod",'
                                        '"host:h","ip:ci-ip"]}]'}},
         "model-proxy-registrar": {"image": "curlimages/curl@sha256:" + "0" * 64, "networks": ["default"],
+                                  "configs": [{"source": "registrar_script"}],
                                   "environment": ["PROXY_TOKEN=${PROXY_TOKEN}"]},
     },
 }
