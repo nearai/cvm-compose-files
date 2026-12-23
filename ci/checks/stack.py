@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 
+from nginx import NGINX_COMMENT, PROXY_PASS
 from privacy import SENTINEL
 from common import (
     SERVICES, Finding, YamlError, engine_kind, flag_values, parse_yaml, service_tokens, variable_upstreams,
@@ -82,6 +83,9 @@ TRUE_WORDS, FALSE_WORDS = ("true", "1", "yes"), ("false", "0", "no")
 ROUTER_FLAGS = {"--prefill", "--decode"}
 ROUTER_PROGRAM = re.compile(r"(^|[/.\s])(vllm[-_]router|sglang[-_]router|launch_router)\b")
 HELPER_PROGRAMS = ("sh", "bash", "python", "python3", "hf", "huggingface-cli")
+NGINX_IMAGE = re.compile(r"^(docker\.io/)?(library/)?nginx[@:]")
+UPSTREAM_SERVER = re.compile(r"\bupstream\s+[\w.-]+\s*\{([^}]*)\}")
+UPSTREAM_HOST = re.compile(r"\bserver\s+(?:\w+://)?([A-Za-z0-9_.-]+)(?::\d+)?")
 ENGINE_SERVER = re.compile(r"\b(vllm serve|sglang serve|sglang\.launch_server|vllm\.entrypoints)\b")
 POOLING_FLAGS = ("--is-embedding",)
 POOLING_VALUES = {"--runner": ("pooling",), "--task": ("embed", "embedding", "score", "classify", "reward")}
@@ -889,7 +893,7 @@ def check_engines(path, services, out):
     return info
 
 
-def check_proxy_serving(path, services, info, out):
+def check_proxy_serving(path, services, info, out, model=None):
     """Usage reaches cloud-api under a name an engine serves, and every LoRA name has a proxy."""
     proxied, has_proxy = set(), False
     for name, svc in services.items():
@@ -919,7 +923,7 @@ def check_proxy_serving(path, services, info, out):
         proxied.add(model_name)
         names = set()
         for b in _proxy_backends_of(svc, services):
-            names |= _engine_names(b, services, info)
+            names |= _engine_names(b, services, info, model)
         if names and model_name not in names:
             out.append(Finding(path, 0, "stack.proxy-model",
                                f"{path}: services.{name} MODEL_NAME is not a served or LoRA name of its engines",
@@ -932,9 +936,13 @@ def check_proxy_serving(path, services, info, out):
                                    key=f"{name}:{lora}"))
 
 
-def _engine_names(b, services, info, seen=()):
-    """Served and LoRA names behind a backend: an engine's own, or those of the engines a router sends to."""
+def _engine_names(b, services, info, model=None, seen=()):
+    """Served and LoRA names behind a backend: an engine's own, or those of the engines a router or nginx
+    sends to."""
     bsvc = services[b]
+    if NGINX_IMAGE.match(image_of(bsvc)):
+        return {n for t in _nginx_targets(bsvc, services, model) if t != b and t not in seen
+                for n in _engine_names(t, services, info, model, seen + (b,))}
     if not engine_image(bsvc):
         return set()
     if b in info:
@@ -945,8 +953,26 @@ def _engine_names(b, services, info, seen=()):
     names = set()
     for t in _router_targets(bsvc, services):
         if t != b and t not in seen:
-            names |= _engine_names(t, services, info, seen + (b,))
+            names |= _engine_names(t, services, info, model, seen + (b,))
     return names
+
+
+def _nginx_targets(svc, services, model):
+    """Services an nginx sends to: literal and per-request proxy_pass hosts and upstream servers, read from
+    its command, environment and the top-level configs it mounts."""
+    texts = [" ".join(service_tokens(svc))] + [_s(v) for v in env_of(svc).values()]
+    top = (model or {}).get("configs") or {}
+    for c in as_list(svc.get("configs")):
+        src = c.get("source") if isinstance(c, dict) else c
+        if isinstance(top.get(src), dict):
+            texts.append(_s(top[src].get("content")))
+    hosts = []
+    for text in texts:
+        text = NGINX_COMMENT.sub("", text)
+        hosts += PROXY_PASS.findall(text) + variable_upstreams(text)
+        for block in UPSTREAM_SERVER.findall(text):
+            hosts += UPSTREAM_HOST.findall(block)
+    return [s for s in dict.fromkeys(_service_of(h, services) for h in hosts) if s]
 
 
 def _service_of(host, services):
@@ -1040,7 +1066,7 @@ def check(ctx):
         check_dcgm_csv(path, model, services, out)
         check_node_exporter(path, services, out)
         if path.startswith("prod/"):
-            check_proxy_serving(path, services, check_engines(path, services, out), out)
+            check_proxy_serving(path, services, check_engines(path, services, out), out, model)
             check_config_variant(ctx, path, out)
         if otel_scope(services):
             # A collector config of an unexpected shape is a finding, never a crash.
@@ -1190,6 +1216,12 @@ def _serving(*steps, engine=VLLM_ENGINE, proxy_env=None, extra=None):
     base = [(("services", "model-x"), engine), (("services", "proxy-x", "environment"), env),
             (("services", "proxy-lora"), lora)]
     return _mut(*base, *(extra or ()), *steps)
+
+
+def _via_nginx(conf):
+    """Steps that add an nginx service `ngx` with `conf` mounted from a top-level config."""
+    return ((("configs", "ngx_conf"), {"content": conf}),
+            (("services", "ngx"), dict(NGINX, networks=["default", "eng"], configs=[{"source": "ngx_conf"}])))
 
 
 def _cmd(cmd, drop=(), add=()):
@@ -1433,6 +1465,18 @@ CASES = [
                           (("services", "model-y"), dict(SG_ENGINE, command=SG_CMD[:5] + ["n"] + SG_CMD[6:],
                                                          deploy=OTHER_GPU))],
                    proxy_env=[v.replace("http://e:8000", "http://router:9200").replace("MODEL_NAME=m", "MODEL_NAME=n")
+                              for v in PROXY_ENV]), SERVING_FILES),
+    _case("proxy through nginx to its engine", None,
+          _serving(*_via_nginx("server {\n  listen 8080;\n  location / { proxy_pass http://model-x:8000; }\n}\n"),
+                   proxy_env=[v.replace("http://e:8000", "http://ngx:8080") for v in PROXY_ENV]), SERVING_FILES),
+    _case("proxy through nginx to an engine that does not serve its model", "stack.proxy-model",
+          _serving(*_via_nginx("server {\n  listen 8080;\n  location / { proxy_pass http://model-x:8000; }\n}\n"),
+                   proxy_env=[v.replace("http://e:8000", "http://ngx:8080").replace("MODEL_NAME=m", "MODEL_NAME=other")
+                              for v in PROXY_ENV]), SERVING_FILES),
+    _case("proxy through an nginx upstream to an engine that does not serve its model", "stack.proxy-model",
+          _serving(*_via_nginx("upstream eng {\n  server model-x:8000;\n}\nserver {\n  listen 8080;\n"
+                               "  location / { proxy_pass http://eng; }\n}\n"),
+                   proxy_env=[v.replace("http://e:8000", "http://ngx:8080").replace("MODEL_NAME=m", "MODEL_NAME=other")
                               for v in PROXY_ENV]), SERVING_FILES),
     _case("LoRA name without a proxy", "stack.proxy-model",
           _serving((("services", "proxy-lora"), None)), SERVING_FILES),
