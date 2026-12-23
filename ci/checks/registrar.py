@@ -24,7 +24,7 @@ HASH_LABEL = "config-hash"
 MIN_GRACE_S = 90
 MAX_SLEEP_S = 10
 ENDPOINT_CALL = re.compile(r"(?<!un)register/endpoint")
-TRAP = re.compile(r"(?m)^\s*trap\s.*\bTERM\b")
+TRAP = re.compile(r"(?m)^\s*trap\s.*\b(?:SIG)?TERM\b")
 FUNCTION = re.compile(r"(?ms)^([ ]*)\w+\(\) \{\n(.*?)^\1\}")
 # One loop over several literal ports: several instances behind one registrar.
 PORT_LOOP = re.compile(r"(?m)^\s*for\s+\w+\s+in\s+\d+\s+\d+")
@@ -172,7 +172,10 @@ CASES = [
     _case("short grace period", "registrar.stop", _model(stop_grace_period="30s")),
     _case("no trap", "registrar.stop", _script("trap cleanup TERM INT\n", "")),
     _case("no unregister", "registrar.stop", _script("unregister/endpoint", "register/model")),
-    _case("trap ends the loop, then the script unregisters", None, _script("trap cleanup TERM INT", "trap 'exit 0' TERM")),
+    _case("trap ends the loop, then the script unregisters", None,
+          _model(SCRIPT.replace("trap cleanup TERM INT", "trap 'stop=1' TERM")
+                 .replace("while true; do", 'while [ -z "$$stop" ]; do') + "cleanup\n")),
+    _case("trap by the name SIGTERM", None, _script("trap cleanup TERM INT", "trap cleanup SIGTERM")),
     _case("foreground sleep in the loop", "registrar.stop", _script("  nap 60", "  sleep 60")),
     _case("foreground sleep of a variable length", "registrar.stop", _script("  nap 60", "  sleep $$INTERVAL")),
     _case("no health check", "registrar.health", _model(healthcheck=None)),
