@@ -94,6 +94,7 @@ file-name grammar in `.claude/rules/prod.md`. `privacy`: `flag set` (explicit no
 | `prod/util-empty-volume.yaml` | - | - | - | - | n.a. | standby |
 | `prod/util-pull-sage.yaml` | - | - | - | - | n.a. | candidate |
 | `prod/util-renew-certificate.yaml` | - | - | - | - | n.a. | standby |
+| `prod/util-serve-sage.yaml` | - | - | - | - | n.a. | standby |
 <!-- status:end -->
 
 `live` runs in production. `candidate` is being rolled out, at most one per serving group. `standby` is kept
