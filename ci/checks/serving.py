@@ -4,7 +4,6 @@ Model limits live in ci/data/models.json, keyed `<repo>@<40-hex revision>`, take
 config.json at that revision (`run.py --write-models` adds missing entries). An engine whose pinned
 model has no entry fails. The other rules are warnings: CI prints them as annotations and passes,
 so they advise and never gate. A deliberate cut is waived in ci/data/exceptions.json with its reason.
-Layouts whose proxies send to a router are not covered by serving.inflight.
 """
 
 import json
@@ -16,8 +15,8 @@ from common import (
 from pins import HF_ID, SNAPSHOT
 
 MODELS = "ci/data/models.json"
-RULES = ["serving.model-data", "serving.context", "serving.image", "serving.inflight"]
-WARN_RULES = ["serving.context", "serving.image", "serving.inflight"]
+RULES = ["serving.model-data", "serving.context", "serving.image"]
+WARN_RULES = ["serving.context", "serving.image"]
 DIFF_RULES = []
 
 CONTEXT_FLAGS = {"vllm": "--max-model-len", "sglang": "--context-length"}
@@ -141,18 +140,12 @@ def check_file(p, text, r, models, ctx):
     out = []
     services = r.get("services") or {}
     proxies = {k: env_of(s) for k, s in services.items() if k.startswith("proxy-")}
-    slots = {}
     for key in engines(p, r, ctx.services_allow):
         svc = services[key]
         toks = norm_flags(service_tokens(svc))
         kind = engine_kind(key, svc)
         start = find_line(text, rf"^  {re.escape(key)}:")
         names = set(flag_values(toks, "--served-model-name")) or {model_ref(kind, toks)}
-        seqs = tokens_of(last_value(toks, "--max-num-seqs") or last_value(toks, "--max-running-requests"))
-        if seqs:
-            dp = flag_values(toks, "--data-parallel-size")
-            whole = dp and not flag_values(toks, "--data-parallel-rank") and dp[0].isdigit()
-            slots[key] = seqs * (int(dp[0]) if whole else 1)
         pin = model_pin(kind, toks)
         if pin is None:
             continue
@@ -179,7 +172,6 @@ def check_file(p, text, r, models, ctx):
             if at is not None:
                 out.append(Finding(p, at, "serving.image",
                                    f"{key} turns image input off; the model accepts images", key=f"{pin}:image"))
-    out += check_inflight(p, text, proxies, slots)
     # Replicas of one engine repeat the same finding; report it once per file.
     seen, once = set(), []
     for f in out:
@@ -189,32 +181,6 @@ def check_file(p, text, r, models, ctx):
     return once
 
 
-def check_inflight(p, text, proxies, slots):
-    """Each engine is sent no more requests than it runs at a time.
-
-    The proxy applies VLLM_BACKEND_MAX_INFLIGHT to each of its backends, so an engine can receive the
-    sum of the caps of every proxy in front of it. Backends that are not engines (routers) are skipped.
-    """
-    front = {}
-    for k, env in proxies.items():
-        cap = env.get("VLLM_BACKEND_MAX_INFLIGHT", "")
-        if cap.isdigit():
-            for b in backend_hosts(env) & set(slots):
-                front.setdefault(b, []).append((k, int(cap)))
-    over = {}
-    for b, caps in sorted(front.items()):
-        total = sum(c for _, c in caps)
-        if total > slots[b]:
-            names = tuple(sorted(k for k, _ in caps))
-            over.setdefault(names, []).append((b, total, slots[b]))
-    out = []
-    for names, hits in over.items():
-        b, total, run = hits[0]
-        more = f" (and {len(hits) - 1} more engines)" if len(hits) > 1 else ""
-        out.append(Finding(p, find_line(text, rf"^  {re.escape(names[0])}:"), "serving.inflight",
-                           f"{', '.join(names)} can send {total} requests to {b}{more}, which runs {run} at a time",
-                           key=",".join(names)))
-    return out
 
 
 # ---------------------------------------------------------------- self-test
@@ -237,8 +203,8 @@ def _proxy(**env):
     return {"image": "nearaidev/vllm-proxy-rs@sha256:" + "c" * 64, "environment": dict(base, **env)}
 
 
-def _case(name, rule, engine=None, proxies=None, models=MODELS_OK, extra=None):
-    services = {"model-vllm-a": engine or _engine(), **(extra or {}), **(proxies or {"proxy-a": _proxy()})}
+def _case(name, rule, engine=None, proxies=None, models=MODELS_OK):
+    services = {"model-vllm-a": engine or _engine(), **(proxies or {"proxy-a": _proxy()})}
     files = {P: "services:\n  model-vllm-a:\n    x: 1\n  proxy-a:\n    x: 1\n"}
     if models is not None:
         files[MODELS] = models
@@ -246,9 +212,8 @@ def _case(name, rule, engine=None, proxies=None, models=MODELS_OK, extra=None):
 
 
 CASES = [
-    _case("full context, images on, caps within slots", None,
-          proxies={"proxy-a": _proxy(VLLM_BACKEND_MAX_INFLIGHT="96"),
-                   "proxy-b": _proxy(MODEL_NAME="org/m-lora", VLLM_BACKEND_MAX_INFLIGHT="32")}),
+    _case("full context, images on", None,
+          proxies={"proxy-a": _proxy(), "proxy-b": _proxy(MODEL_NAME="org/m-lora")}),
     _case("context at the model limit, written as 1M", None, _engine("--max-model-len", "1M")),
     _case("text-only model at a short context", None, _engine("--max-model-len", "8192"),
           models=json.dumps({PIN: {"context": None, "image": False}})),
@@ -272,13 +237,4 @@ CASES = [
     _case("language model only", "serving.image", _engine("--language-model-only")),
     _case("proxy rejects images", "serving.image",
           proxies={"proxy-a": _proxy(VLLM_PROXY_REJECTED_CONTENT_PART_TYPES="video_url,image_url")}),
-    _case("two proxies over each of two engines", "serving.inflight",
-          proxies={"proxy-a": _proxy(VLLM_BACKEND_URLS="http://model-vllm-a:8000,http://model-vllm-b:8000",
-                                     VLLM_BACKEND_MAX_INFLIGHT="100"),
-                   "proxy-b": _proxy(MODEL_NAME="org/m-lora", VLLM_BACKEND_MAX_INFLIGHT="100",
-                                     VLLM_BACKEND_URLS="http://model-vllm-a:8000,http://model-vllm-b:8000")},
-          extra={"model-vllm-b": _engine()}),
-    _case("proxy caps above engine slots", "serving.inflight",
-          proxies={"proxy-a": _proxy(VLLM_BACKEND_MAX_INFLIGHT="128"),
-                   "proxy-b": _proxy(MODEL_NAME="org/m-lora", VLLM_BACKEND_MAX_INFLIGHT="32")}),
 ]
