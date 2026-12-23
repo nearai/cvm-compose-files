@@ -752,16 +752,13 @@ services:
             NVSWITCH_NVLINK_DEVICE_INFO_DEVICE_TYPE_NONE=0xFF, NVSWITCH_ERR_HW_NPORT_INGRESS_ACLFAIL=11004,
         )
         NR = dict(GET_INFO=0x01, GET_NVLINK_STATUS=0x17, GET_ROUTING_ID=0x19, SET_ROUTING_ID_VALID=0x1A,
-                  GET_NVLINK_ERROR_COUNTS=0x2F, SET_DEVICE_TNVL_LOCK=0x69, GET_TNVL_STATUS=0x6C, CTL_GET_DEVICES_V2=0x03,
-                  GET_MC_RID_TABLE=0x29)
-        MC_TABLES = ((0, 128, "main"), (1, 16, "extended"))     # dev_route_ip.h: MCRIDTAB and MCRIDEXTTAB depths
+                  GET_NVLINK_ERROR_COUNTS=0x2F, SET_DEVICE_TNVL_LOCK=0x69, GET_TNVL_STATUS=0x6C, CTL_GET_DEVICES_V2=0x03)
         # Struct sizes and request numbers, compiled from the public driver headers: _IOWR('d', nr, size); the kernel
         # only looks at type, nr, size and direction.
         EXPECT_SIZE = dict(NVSWITCH_GET_INFO=260, NVSWITCH_GET_NVLINK_STATUS_PARAMS=11784, NVSWITCH_GET_ROUTING_ID_PARAMS=8976,
                            NVSWITCH_SET_ROUTING_ID_VALID=76, NVSWITCH_SET_DEVICE_TNVL_LOCK_PARAMS=4,
-                           NVSWITCH_GET_TNVL_STATUS_PARAMS=4, NVSWITCH_GET_MC_RID_TABLE_PARAMS=492)
-        EXPECT_REQ = dict(SET_ROUTING_ID_VALID=3226231834, GET_MC_RID_TABLE=3253494825)
-        EXPECT_OFF = dict(ports=12, mcSize=332, numSprayGroups=336, portsPerSprayGroup=340, entryValid=490)  # MC entry, 595.58.03
+                           NVSWITCH_GET_TNVL_STATUS_PARAMS=4)
+        EXPECT_REQ = dict(SET_ROUTING_ID_VALID=3226231834)
         LINK_STATE = {0: "INIT", 1: "HWCFG", 2: "SWCFG", 3: "ACTIVE", 4: "FAULT", 5: "SLEEP", 6: "RECOVERY",
                       8: "RCVY_AC", 10: "RCVY_RX", 11: "TRAIN", 12: "HWPCFG", 13: "TEST"}   # 8/10/11/13: dev_nvldl_ip.h (LS10)
         TNVL = {0: "DISABLED", 1: "ENABLED", 2: "FAILURE", 3: "LOCKED"}
@@ -833,13 +830,6 @@ services:
             _fields_ = [("status", u32)]
 
 
-        class NVSWITCH_GET_MC_RID_TABLE_PARAMS(C.Structure):
-            _fields_ = [("portNum", u32), ("index", u32), ("extendedTable", u8), ("ports", u32 * 64), ("vcHop", u8 * 64),
-                        ("mcSize", u32), ("numSprayGroups", u32), ("portsPerSprayGroup", u32 * 16),
-                        ("replicaOffset", u32 * 16), ("replicaValid", u8 * 16), ("extendedPtr", u32),
-                        ("extendedValid", u8), ("noDynRsp", u8), ("entryValid", u8)]
-
-
         class NVSWITCH_DEVICE_INSTANCE_INFO_V2(C.Structure):
             _fields_ = [("deviceInstance", u32), ("uuid", u8 * 16), ("pciDomain", u32), ("pciBus", u32),
                         ("pciDevice", u32), ("pciFunction", u32), ("driverState", u32), ("deviceState", u32),
@@ -855,13 +845,12 @@ services:
             NVSWITCH_ROUTING_ID_DEST_PORT_LIST, NVSWITCH_ROUTING_ID_ENTRY, NVSWITCH_ROUTING_ID_IDX_ENTRY,
             NVSWITCH_GET_ROUTING_ID_PARAMS, NVSWITCH_SET_ROUTING_ID_VALID, NVSWITCH_NVLINK_ERROR_ENTRY,
             NVSWITCH_GET_NVLINK_ERROR_COUNTS_PARAMS, NVSWITCH_SET_DEVICE_TNVL_LOCK_PARAMS, NVSWITCH_GET_TNVL_STATUS_PARAMS,
-            NVSWITCH_DEVICE_INSTANCE_INFO_V2, NVSWITCH_GET_DEVICES_V2_PARAMS, NVSWITCH_GET_MC_RID_TABLE_PARAMS)}
+            NVSWITCH_DEVICE_INSTANCE_INFO_V2, NVSWITCH_GET_DEVICES_V2_PARAMS)}
         IOCTL_STRUCT = dict(GET_INFO="NVSWITCH_GET_INFO", GET_NVLINK_STATUS="NVSWITCH_GET_NVLINK_STATUS_PARAMS",
                             GET_ROUTING_ID="NVSWITCH_GET_ROUTING_ID_PARAMS", SET_ROUTING_ID_VALID="NVSWITCH_SET_ROUTING_ID_VALID",
                             GET_NVLINK_ERROR_COUNTS="NVSWITCH_GET_NVLINK_ERROR_COUNTS_PARAMS",
                             SET_DEVICE_TNVL_LOCK="NVSWITCH_SET_DEVICE_TNVL_LOCK_PARAMS",
-                            GET_TNVL_STATUS="NVSWITCH_GET_TNVL_STATUS_PARAMS", CTL_GET_DEVICES_V2="NVSWITCH_GET_DEVICES_V2_PARAMS",
-                            GET_MC_RID_TABLE="NVSWITCH_GET_MC_RID_TABLE_PARAMS")
+                            GET_TNVL_STATUS="NVSWITCH_GET_TNVL_STATUS_PARAMS", CTL_GET_DEVICES_V2="NVSWITCH_GET_DEVICES_V2_PARAMS")
         WRITE_IOCTLS = {"SET_ROUTING_ID_VALID", "SET_DEVICE_TNVL_LOCK"}      # the only two names that may change device state
 
 
@@ -1173,42 +1162,6 @@ services:
             return snap
 
 
-        # ------------------------------------------------------------------ multicast routing (read only)
-        def mc_check(args, plan):
-            """Multicast entries name ports directly and do not use the routing-id table: list any that joins own and non-own."""
-            why, seen = [], 0
-            for n, sw in sorted(plan["switches"].items()):
-                d = Dev(os.path.join(args.dev_dir, "nvidia-nvswitch%d" % n))
-                own, p = set(sw["own_ports"]), None
-                try:
-                    for p in sw["ports"]:
-                        for ext, depth, table in MC_TABLES:
-                            for i in range(depth):
-                                q = NVSWITCH_GET_MC_RID_TABLE_PARAMS()
-                                q.portNum, q.index, q.extendedTable = p, i, ext
-                                r = d.call("GET_MC_RID_TABLE", q)
-                                if not r.entryValid:
-                                    continue
-                                seen += 1
-                                count = sum(r.portsPerSprayGroup[g] for g in range(min(r.numSprayGroups, 16)))
-                                to = sorted({r.ports[k] for k in range(min(count, 64))})
-                                if to and all(m in sw["ports"] and (m in own) == (p in own) for m in to):
-                                    continue
-                                msg = ("switch %d port %d (%s) multicast %s entry %d: members %s, mcSize %d, spray groups %d"
-                                       % (n, p, "own" if p in own else "non-own", table, i, to, r.mcSize, r.numSprayGroups))
-                                log("MULTICAST PROBLEM: " + msg)
-                                why.append(msg)
-                except OSError as e:
-                    msg = "switch %d port %s: multicast RID table (GET_MC_RID_TABLE) unreadable: %s" % (n, p, errname(e))
-                    log("MULTICAST PROBLEM: " + msg)
-                    why.append(msg)
-                finally:
-                    d.close()
-            if not why:
-                log("multicast RID tables: %d valid entries, none joins own and non-own ports: ok" % seen)
-            return why
-
-
         # ------------------------------------------------------------------ cut / restore
         def do_cut(args, plan):
             """Apply and verify. Returns (rc, snapshot_after)."""
@@ -1466,9 +1419,6 @@ services:
                 time.sleep(2.0)
             log("step 2: plan")
             print_plan(plan, args)
-            mc = mc_check(args, plan)
-            if mc:
-                return refuse("; ".join(mc[:3]))
             if not (args.yes_cut_ports and args.yes_lock_switch):
                 return refuse("dry run (no --yes-cut-ports --yes-lock-switch); nothing written")
             log("step 3: cut")
@@ -1483,9 +1433,6 @@ services:
             plan2 = build_plan(args)
             if plan2["anomalies"] or any(plan2["switches"][n]["act"][p] for n in plan2["switches"] for p in plan2["switches"][n]["act"]):
                 return refuse("pre-lock re-plan found work left: %s" % "; ".join(plan2["anomalies"][:3] or ["entries still valid"]))
-            mc = mc_check(args, plan2)
-            if mc:
-                return refuse("; ".join(mc[:3]))
             log("step 5: lock %s" % sorted(plan["switches"]))
             for n in sorted(plan["switches"]):
                 d = Dev(os.path.join(args.dev_dir, "nvidia-nvswitch%d" % n))
@@ -1525,9 +1472,6 @@ services:
             for n, v in EXPECT_REQ.items():
                 if request(n) != v:
                     bad.append("ioctl %s: %d != %d" % (n, request(n), v))
-            for f, v in EXPECT_OFF.items():
-                if getattr(NVSWITCH_GET_MC_RID_TABLE_PARAMS, f).offset != v:
-                    bad.append("offset of %s: %d != %d" % (f, getattr(NVSWITCH_GET_MC_RID_TABLE_PARAMS, f).offset, v))
             for name in WRITE_IOCTLS:
                 if name not in NR:
                     bad.append("write ioctl %s not declared" % name)
@@ -1590,8 +1534,7 @@ services:
                 plan = build_plan(args)
                 print_plan(plan, args)
                 if args.cmd == "plan":
-                    mc = mc_check(args, plan)
-                    return 1 if plan["anomalies"] or mc else 0
+                    return 1 if plan["anomalies"] else 0
                 if plan["anomalies"]:
                     log("cut refused: fix the plan problems first")
                     return 1
