@@ -114,8 +114,9 @@ services:
       start_period: 3600s
     environment:
       - HOST_IP=${HOST_IP}
-      - TLS_PORT_DSV41=${TLS_PORT_DSV41:-8001}
-      - TLS_PORT_DSV41_ABLITERATED=${TLS_PORT_DSV41_ABLITERATED:-8003}
+      - |-
+        ROUTES=8000 ${TLS_PORT_DSV41:-8001} deepseek-ai/DeepSeek-V4.1-Flash-1017 deepseek-v4-1-flash.completions.near.ai
+        8002 ${TLS_PORT_DSV41_ABLITERATED:-8003} deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated deepseek-v4-1-flash-abliterated.completions.near.ai
       - MODEL_PROXY_TOKEN=${MODEL_PROXY_TOKEN}
       - PROXY_TOKEN=${PROXY_TOKEN}
     configs:
@@ -125,7 +126,7 @@ services:
     logging: *logging-conf
     labels:
       # Hash of registrar_script: compose restarts a service for a changed label, not for a changed config.
-      config-hash: '3840e2a83c5d'
+      config-hash: 'bf4bea6dc7f7'
       com.datadoghq.ad.logs: '[{"source":"model-proxy-registrar","service":"model-proxy-registrar","tags":["model:multi","deployment:deepseek-v4.1-flash-1017-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"]}]'
 
   proxy-dsv41:
@@ -2424,7 +2425,8 @@ configs:
   registrar_script:
     content: |
       #!/bin/sh
-      # One engine set serves two models, each on its own port, so one registrar takes both in and out of rotation together.
+      # Registers the ports of one serving instance with model-proxy while they answer, and unregisters them on stop.
+      # ROUTES has one route per line: `port tls_port model domain`. All routes are one instance.
       PROXY_URL="https://completions.near.ai"
       TOKEN="$${MODEL_PROXY_TOKEN}"
       INFERENCE_TOKEN="$${PROXY_TOKEN}"
@@ -2434,7 +2436,51 @@ configs:
         exit 1
       fi
 
-      PORTS="8000 8002"
+      invalid_routes() {
+        echo "ERROR: ROUTES: $$1"
+        exit 1
+      }
+
+      is_port() {
+        case "$$1" in
+          "" | 0* | *[!0-9]* | ??????*) return 1 ;;
+        esac
+        [ "$$1" -le 65535 ]
+      }
+
+      # The values go into JSON bodies, URLs and variable names, so each field has a fixed character set.
+      PORTS=
+      TLS_PORTS=
+      line=0
+      while read -r port tls_port model domain extra; do
+        line=$$((line + 1))
+        [ -n "$$port" ] || continue
+        if [ -z "$$domain" ] || [ -n "$$extra" ]; then
+          invalid_routes "line $$line does not have four fields"
+        fi
+        if ! is_port "$$port" || ! is_port "$$tls_port"; then
+          invalid_routes "line $$line: ports must be numbers from 1 to 65535"
+        fi
+        case "$$model" in
+          *[!A-Za-z0-9._:/-]*) invalid_routes "line $$line: the model has a character that is not allowed" ;;
+        esac
+        case "$$domain" in
+          *[!A-Za-z0-9.-]*) invalid_routes "line $$line: the domain has a character that is not allowed" ;;
+        esac
+        case " $$PORTS " in
+          *" $$port "*) invalid_routes "line $$line repeats a port" ;;
+        esac
+        case " $$TLS_PORTS " in
+          *" $$tls_port "*) invalid_routes "line $$line repeats a TLS port" ;;
+        esac
+        PORTS="$${PORTS:+$$PORTS }$$port"
+        TLS_PORTS="$${TLS_PORTS:+$$TLS_PORTS }$$tls_port"
+        eval "TLS_$$port=\$$tls_port MODEL_$$port=\$$model DOMAIN_$$port=\$$domain"
+      done <<EOF
+      $$ROUTES
+      EOF
+      [ -n "$$PORTS" ] || invalid_routes "no route"
+
       # Time of the last pass that left every port registered, 0 when there is none; the health check reads it.
       STAMP=/tmp/registrar_registered
       STATUS_FILE=/tmp/registrar_status
@@ -2446,26 +2492,21 @@ configs:
       for port in $$PORTS; do
         eval "REG_$$port=false; DROP_$$port=false; FAILS_$$port=0"
       done
+      # Copies of one port's variables, filled by eval.
+      was=
+      registered=
+      drop=
 
       routing_port_for() {
-        case $$1 in
-          8000) echo "$${TLS_PORT_DSV41}" ;;
-          8002) echo "$${TLS_PORT_DSV41_ABLITERATED}" ;;
-        esac
+        eval "echo \"\$$TLS_$$1\""
       }
 
       model_for() {
-        case $$1 in
-          8000) echo "deepseek-ai/DeepSeek-V4.1-Flash-1017" ;;
-          8002) echo "deepseek-ai/DeepSeek-V4.1-Flash-1017-abliterated" ;;
-        esac
+        eval "echo \"\$$MODEL_$$1\""
       }
 
       domain_for() {
-        case $$1 in
-          8000) echo "deepseek-v4-1-flash.completions.near.ai" ;;
-          8002) echo "deepseek-v4-1-flash-abliterated.completions.near.ai" ;;
-        esac
+        eval "echo \"\$$DOMAIN_$$1\""
       }
 
       # Long commands run in the background so that a stop signal interrupts the wait at once.
@@ -2634,6 +2675,7 @@ configs:
         if [ "$$registered" = true ] && [ "$$fails" -ge "$$MAX_RETRIES" ]; then
           echo "Retry limit reached for port $$1"
           eval "REG_$$1=false; DROP_$$1=true"
+          echo 0 > "$$STAMP"
         fi
         return 1
       }
