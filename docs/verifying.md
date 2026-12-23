@@ -226,6 +226,9 @@ What verification does not cover by design:
 - The logging rules apply to services classified as SGLang or vLLM (see What the proof covers).
 - CI checks compose files, build contexts, workflows and repo text. It does not check image contents.
 - The CI guards are partial checks, not a full review. Review reads what they do not parse.
+- The serving rules compare engines with `ci/data/models.json`, which the same PR can edit. Review
+  checks any change to it against the model's `config.json` at the pinned revision. The serving
+  warnings never fail CI.
 
 Deviations CI detects in live files are entries in `ci/data/exceptions.json`; each binds one rule, one
 file and the matched value. Counts per rule:
@@ -238,5 +241,6 @@ file and the matched value. Counts per rule:
 | `privacy.secret` | 14 | secret variables without a required-value check |
 | `public.domain` | 14 | domain names outside the public allowlist |
 | `public.host` | 7 | host names in config values, labels or service names |
+| `serving.context` | 3 | standby layouts and a GPU-sharing engine that serve less than the model's context |
 | `stack.engine-backend` | 2 | a proxy backend list set at deploy time |
 | `status.key-set` | 2 | candidates whose services differ from their live files |

@@ -43,8 +43,8 @@ Read the rule file for a path before you change files under it; Claude Code load
 ## Common changes
 - New or changed deployable on an existing image: copy `ci/templates/<engine>.yaml` to `prod/`; CI's
   `names.*` findings give the exact file name. Pin models and images, add `ci/data/` rows, run
-  `--write-status`, mark it `candidate` (or `live` for a new model). Merge cuts a release tag; deploy
-  that tag and path. A follow-up PR marks it `live` and deletes the file it replaced.
+  `--write-models` and `--write-status`, mark it `candidate` (`live` for a new model). Merge cuts a
+  release tag; deploy that tag and path. A follow-up PR marks it `live` and deletes the file it replaced.
 - New image: PR 1 adds `docker/<dir>/` and `publish-<dir>.yaml`. After merge, a maintainer dispatches
   the workflow on `main`; it builds, scans, attests and signs. PR 2 pins the digest in a deployable and
   adds its `images.allow` row (dir, `main` commit), its docs/verifying.md Digests row and, for a new
