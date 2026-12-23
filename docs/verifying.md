@@ -243,6 +243,5 @@ file and the matched value. Counts per rule:
 | `public.host` | 7 | host names in config values, labels or service names |
 | `serving.context` | 3 | standby layouts and a GPU-sharing engine that serve less than the model's context |
 | `stack.engine-backend` | 2 | a proxy backend list set at deploy time |
-| `stack.engine-cache-report` | 3 | engines without a prompt cache, and a standby layout |
-| `stack.engine-uva` | 1 | a standby layout |
+| `stack.engine-cache-report` | 2 | engines without a prompt cache |
 | `status.key-set` | 2 | candidates whose services differ from their live files |
