@@ -236,12 +236,13 @@ file and the matched value. Counts per rule:
 | rule | entries | what it waives |
 |---|---|---|
 | `layout.ext`, `layout.size` | 1 each | the adapter weights file in `adapters/` |
-| `pins.digest` | 13 | image references pinned by tag, or defined inline |
-| `pins.raw-key` | 4 | images defined inline in a deployable |
-| `privacy.secret` | 14 | secret variables without a required-value check |
-| `public.domain` | 14 | domain names outside the public allowlist |
-| `public.host` | 7 | host names in config values, labels or service names |
-| `serving.context` | 3 | standby layouts and a GPU-sharing engine that serve less than the model's context |
+| `pins.digest` | 16 | image references pinned by tag, or defined inline |
+| `pins.raw-key` | 10 | images defined inline in a deployable |
+| `portblock.vllm-cc` | 4 | vLLM engines without the confidential-compute setting |
+| `privacy.secret` | 15 | secret variables without a required-value check |
+| `public.domain` | 15 | domain names outside the public allowlist |
+| `public.host` | 13 | host names in config values, labels or service names |
+| `serving.context` | 4 | standby layouts and a GPU-sharing engine that serve less than the model's context |
 | `stack.engine-backend` | 2 | a proxy backend list set at deploy time |
-| `stack.engine-cache-report` | 2 | engines without a prompt cache |
+| `stack.engine-cache-report` | 4 | engines without a prompt cache |
 | `status.key-set` | 2 | candidates whose services differ from their live files |
