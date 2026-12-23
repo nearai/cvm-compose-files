@@ -226,6 +226,9 @@ What verification does not cover by design:
 - The logging rules apply to services classified as SGLang or vLLM (see What the proof covers).
 - CI checks compose files, build contexts, workflows and repo text. It does not check image contents.
 - The CI guards are partial checks, not a full review. Review reads what they do not parse.
+- The serving rules compare engines with `ci/data/models.json`, which the same PR can edit. Review
+  checks any change to it against the model's `config.json` at the pinned revision. The serving
+  warnings never fail CI, and `serving.inflight` skips proxies that send to a router.
 
 Deviations CI detects in live files are entries in `ci/data/exceptions.json`; each binds one rule, one
 file and the matched value. Counts per rule:

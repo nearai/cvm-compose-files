@@ -244,8 +244,12 @@ def write_expected(doc):
         f.write(json.dumps(doc, indent=2) + "\n")
 
 
-def write_models():
-    """Add an entry for every pinned prod model missing from ci/data/models.json."""
+def write_models(no_config=()):
+    """Add an entry for every pinned prod model missing from ci/data/models.json.
+
+    Any fetch error writes nothing and fails. A model with no config.json (not a transformers model)
+    is recorded without limits only when named with --no-config.
+    """
     import urllib.request
     head = Tree()
     sa = load_json(head, SERVICES, {})
@@ -260,17 +264,29 @@ def write_models():
             if pin:
                 pins.add(pin)
     token = os.environ.get("HF_TOKEN")
+    failed = []
     for pin in sorted(pins - set(doc)):
+        if pin in no_config:
+            doc[pin] = {"context": None, "image": False}
+            print(f"{pin}: {doc[pin]} (--no-config)")
+            continue
         repo, rev = pin.split("@")
         req = urllib.request.Request(f"https://huggingface.co/{repo}/resolve/{rev}/config.json",
                                      headers={"Authorization": f"Bearer {token}"} if token else {})
         try:
             cfg = json.load(urllib.request.urlopen(req, timeout=60))
-        except Exception as e:  # no config.json (a non-transformers model) or no access
-            print(f"{pin}: {e}; recorded without limits, check it by hand")
-            cfg = {}
+            if not isinstance(cfg, dict):
+                raise ValueError("config.json is not an object")
+        except Exception as e:  # network, access, missing file or bad JSON: never record a guess
+            failed.append(f"{pin}: {e}")
+            continue
         doc[pin] = serving.limits_from_config(cfg)
         print(f"{pin}: {doc[pin]}")
+    if failed:
+        print("\n".join(failed), file=sys.stderr)
+        print("nothing written. Set HF_TOKEN for a private repo; for a model without config.json, "
+              "pass --no-config <repo>@<revision>", file=sys.stderr)
+        return 1
     with open(f"{ROOT}/{serving.MODELS}", "w") as f:
         f.write(json.dumps(dict(sorted(doc.items())), indent=2) + "\n")
     return 0
@@ -446,6 +462,7 @@ def main():
     ap.add_argument("--write-expected", action="store_true")
     ap.add_argument("--write-status", action="store_true")
     ap.add_argument("--write-models", action="store_true")
+    ap.add_argument("--no-config", action="append", default=[], metavar="REPO@REVISION")
     ap.add_argument("--nginx-test", action="store_true")
     a = ap.parse_args()
     if a.self_test:
@@ -467,7 +484,7 @@ def main():
         write_expected(expected_doc(head, Renderer(head, sa), Renderer(head, sa, interpolate=False)))
         return 0
     if a.write_models:
-        return write_models()
+        return write_models(a.no_config)
     if a.write_status:
         text = status.write_status(real_ctx(None))
         with open(os.path.join(ROOT, "README.md"), "w") as f:
