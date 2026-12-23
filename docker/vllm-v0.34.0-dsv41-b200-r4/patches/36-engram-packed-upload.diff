@@ -1,0 +1,208 @@
+--- a/vllm/models/deepseek_v41/common/engram.py
++++ b/vllm/models/deepseek_v41/common/engram.py
+@@ -1639,6 +1639,8 @@
+     if not engrams or gathered_hashes.shape[0] == 0:
+         return
+     hashes_cpu = gathered_hashes.cpu()
++    if (_NEAR_PACKED_INFWD or _NEAR_INFWD_MODES) and near_packed_stage_infwd(hashes_cpu, engrams, gathered_hashes.device):
++        return
+     for engram in engrams:
+         engram.near_prepare_embeddings_cpu(hashes_cpu[:, engram.layer_hash_index])
+ 
+@@ -2030,3 +2032,180 @@
+             num_warps=num_warps,
+         )
+         return output
++
++
++# ---- NEAR packed prestage upload (VLLM_NEAR_ENGRAM_PACKED_UPLOAD=1) v2 ----
++_NEAR_PACKED = _NEAR_PRESTAGE and os.environ.get("VLLM_NEAR_ENGRAM_PACKED_UPLOAD") == "1"
++_NEAR_PACKED_CHECK = int(os.environ.get("VLLM_NEAR_PACKED_CHECK", "0"))
++_near_packed: dict = {"pin": None, "steps": 0, "chk": [0, 0, 0, 0.0], "chk_fwd": [0, 0, 0, 0.0], "mode": None,
++                       "fwd": {}}
++_NEAR_PACKED_INFWD = _NEAR_PACKED and os.environ.get("VLLM_NEAR_ENGRAM_PACKED_INFWD") == "1"
++_NEAR_PACKED_CHECK_FWD = int(os.environ.get("VLLM_NEAR_PACKED_CHECK_FWD", "0"))
++_NEAR_GATHER_THREADS = int(os.environ.get("VLLM_NEAR_ENGRAM_GATHER_THREADS", "0"))
++_NEAR_INFWD_MODES = [m for m in os.environ.get("VLLM_NEAR_PACKED_INFWD_MODES", "").split(",") if m in ("orig", "pack", "pack8")]
++_NEAR_PACKED_WINDOW_S = float(os.environ.get("VLLM_NEAR_PACKED_WINDOW_S", "150"))
++
++
++def _near_packed_plain_to(t, *a, **k):
++    """torch's own Tensor.to (the CC module keeps it as _orig_to before wrapping)."""
++    try:
++        from vllm.v1 import conf_compute_utils as _cc
++        f = _cc._orig_to
++    except Exception:
++        f = torch.Tensor.to
++    return f(t, *a, **k)
++
++
++def _near_packed_gather(table, ids_cpu, pin, off):
++    """near_lookup_cpu_ids' CPU half: this layer's values, scales and ownership into pin[off:]."""
++    num_tokens = ids_cpu.shape[0]
++    head_end = min(table.head_start + table.part_n_hash_cols, table.n_hash_cols)
++    ids = ids_cpu[:, table.head_start : head_end].to(torch.int64)
++    heads = ids.shape[1]
++    local = ids - table.vocab_start_idx
++    owned = (local >= 0) & (local < table.part_num_embeddings)
++    local = torch.where(owned, local, 0).reshape(-1)
++    n = local.numel()
++    if table._shared_memory is not None:
++        weight_cpu, scale_cpu = table._shared_memory.weight, table._shared_memory.weight_scale_inv
++    else:
++        weight_cpu, scale_cpu = table.weight.data, table.weight_scale_inv.data
++    dim, nb = table.dim, table.dim // table.block_size
++    sizes = (n * dim, n * nb, n)
++    vals = pin[off : off + sizes[0]].view(n, dim)
++    scs = pin[off + sizes[0] : off + sizes[0] + sizes[1]].view(n, nb)
++    own = pin[off + sizes[0] + sizes[1] : off + sum(sizes)]
++    torch.index_select(weight_cpu.view(torch.uint8), 0, local, out=vals)
++    torch.index_select(scale_cpu, 0, local, out=scs)
++    own.copy_(owned.reshape(-1))
++    return (num_tokens, heads, n, off, sizes)
++
++
++def _near_packed_dequant(table, meta, dev_buf, out):
++    """near_lookup_cpu_ids' GPU half, reading this layer's slice of the uploaded buffer."""
++    num_tokens, heads, n, off, sizes = meta
++    dim, block = table.dim, table.block_size
++    v_d = dev_buf[off : off + sizes[0]]
++    s_d = dev_buf[off + sizes[0] : off + sizes[0] + sizes[1]]
++    k_d = dev_buf[off + sizes[0] + sizes[1] : off + sum(sizes)]
++    values = v_d.view(torch.float8_e4m3fn).float()
++    scale = torch.exp2(s_d.float() - 127.0)
++    deq = (values.view(-1, dim // block, block) * scale.view(n, dim // block).unsqueeze(-1)).view(num_tokens, heads, dim)
++    deq = deq * k_d.view(torch.bool).view(num_tokens, heads, 1)
++    local_heads = table.part_n_hash_cols
++    dest = out.view(num_tokens, local_heads, dim)
++    dest[:, :heads].copy_(deq)
++    if heads < local_heads:
++        dest[:, heads:].zero_()
++
++
++def _near_packed_check(hashes_cpu, engrams, key="chk") -> None:
++    """The rows just staged against the original lookup of the same hashes, bit for bit (counts only)."""
++    c = _near_packed[key]
++    nt = hashes_cpu.shape[0]
++    rows = mism = 0
++    maxd = 0.0
++    for engram in engrams:
++        staged = engram.staged_rows[:nt]
++        ref = torch.empty_like(staged)
++        engram.embed_tokens.near_lookup_cpu_ids(hashes_cpu[:, engram.layer_hash_index].contiguous(), ref)
++        rows += staged.shape[0] * staged.shape[1]
++        mism += int((staged.view(torch.int16) != ref.view(torch.int16)).any(-1).sum())
++        d = (staged.float() - ref.float()).abs().nan_to_num(nan=float("inf"))
++        if d.numel():
++            maxd = max(maxd, float(d.max()))
++    c[0] += 1
++    c[1] += rows
++    c[2] += mism
++    c[3] = max(c[3], maxd)
++    lim = _NEAR_PACKED_CHECK if key == "chk" else _NEAR_PACKED_CHECK_FWD
++    if c[0] in (1, 10, 100) or c[0] == lim:
++        logger.info("NEAR packed upload check (%s) %d/%d steps: rows=%d row_mismatch=%d max_abs_diff=%g",
++                    "prestage" if key == "chk" else "in-forward", c[0], lim, c[1], c[2], c[3])
++
++
++def near_packed_stage(hashes_cpu: torch.Tensor, engrams: list, device: torch.device, infwd: bool = False) -> None:
++    """Stage every prestaged Engram layer's rows for this step with one pinned buffer and one H2D. The next step's
++    host sync on the hashes orders the buffer's reuse after this copy (same stream)."""
++    s = _near_packed
++    nt = hashes_cpu.shape[0]
++    need = 0
++    for engram in engrams:
++        t_ = engram.embed_tokens
++        assert engram.staged_rows.shape[0] >= nt, "engram staging buffer too small"
++        heads = min(t_.head_start + t_.part_n_hash_cols, t_.n_hash_cols) - t_.head_start
++        need += nt * heads * (t_.dim + t_.dim // t_.block_size + 1)
++    if s["pin"] is None or s["pin"].numel() < need:
++        s["pin"] = torch.empty(max(need, 1 << 24), dtype=torch.uint8, pin_memory=True)
++    pin = s["pin"]
++    metas, off = [], 0
++    for engram in engrams:
++        meta = _near_packed_gather(engram.embed_tokens, hashes_cpu[:, engram.layer_hash_index], pin, off)
++        metas.append(meta)
++        off += sum(meta[4])
++    if off:
++        dev_buf = _near_packed_plain_to(pin[:off], device, non_blocking=True)
++        for engram, meta in zip(engrams, metas):
++            _near_packed_dequant(engram.embed_tokens, meta, dev_buf, engram.staged_rows[:nt])
++    for engram in engrams:
++        if engram._prefetch_done is not None:
++            engram._prefetch_done.record(torch.cuda.current_stream())
++    if infwd:
++        if s["chk_fwd"][0] < _NEAR_PACKED_CHECK_FWD:
++            try:
++                _near_packed_check(hashes_cpu, engrams, "chk_fwd")
++            except Exception as e:
++                logger.error("NEAR packed upload check failed: %s", type(e).__name__)
++                s["chk_fwd"][0] = _NEAR_PACKED_CHECK_FWD
++        return
++    s["steps"] += 1
++    if s["steps"] == 1:
++        logger.info("NEAR Engram prestage: packed upload active (one H2D per step)")
++    if s["chk"][0] < _NEAR_PACKED_CHECK:
++        try:
++            _near_packed_check(hashes_cpu, engrams)
++        except Exception as e:
++            logger.error("NEAR packed upload check failed: %s", type(e).__name__)
++            s["chk"][0] = _NEAR_PACKED_CHECK
++
++
++def _near_infwd_mode() -> str:
++    """orig / pack / pack8 for this in-forward staging (fixed by env, or rotated by window)."""
++    s = _near_packed
++    if _NEAR_INFWD_MODES:
++        import time as _t
++        m = _NEAR_INFWD_MODES[int(_t.time() // _NEAR_PACKED_WINDOW_S) % len(_NEAR_INFWD_MODES)]
++    else:
++        m = ("pack8" if _NEAR_GATHER_THREADS else "pack") if _NEAR_PACKED_INFWD else "orig"
++    if m != s["mode"]:
++        s["mode"] = m
++        logger.info("NEAR Engram in-forward staging mode: %s", m)
++    return m
++
++
++def near_packed_stage_infwd(hashes_cpu: torch.Tensor, engrams: list, device: torch.device) -> bool:
++    """near_stage_engram_rows' body for a non-FULL step: False = run the original loop."""
++    mode = _near_infwd_mode()
++    import time as _t
++    t0 = _t.perf_counter()
++    if mode == "orig":
++        for engram in engrams:
++            engram.near_prepare_embeddings_cpu(hashes_cpu[:, engram.layer_hash_index])
++    else:
++        nthreads = (_NEAR_GATHER_THREADS or 8) if mode == "pack8" else 0
++        old = torch.get_num_threads()
++        if nthreads:
++            torch.set_num_threads(nthreads)
++        try:
++            near_packed_stage(hashes_cpu, engrams, device, infwd=True)
++        finally:
++            if nthreads:
++                torch.set_num_threads(old)
++    a = _near_packed["fwd"].setdefault(mode, [0, 0.0, 0])
++    a[0] += 1
++    a[1] += _t.perf_counter() - t0
++    a[2] += int(hashes_cpu.shape[0])
++    if a[0] % 200 == 0:
++        logger.info("NEAR in-forward staging %s: %d stagings, %.2f ms avg host time, %.0f tokens avg", mode, a[0],
++                    1e3 * a[1] / a[0], a[2] / a[0])
++    return True
+--- a/vllm/models/deepseek_v41/nvidia/model.py
++++ b/vllm/models/deepseek_v41/nvidia/model.py
+@@ -1082,8 +1082,11 @@
+         if hashes.shape[0] == 0:
+             return False
+         hashes_cpu = hashes.cpu()
+-        for engram in engrams:
+-            engram.near_prepare_embeddings_cpu(hashes_cpu[:, engram.layer_hash_index])
++        if _near_engram_mod._NEAR_PACKED:
++            _near_engram_mod.near_packed_stage(hashes_cpu, engrams, hashes.device)
++        else:
++            for engram in engrams:
++                engram.near_prepare_embeddings_cpu(hashes_cpu[:, engram.layer_hash_index])
+ 
+         now = time.monotonic()
+         if self._near_prestage_t0 is None:

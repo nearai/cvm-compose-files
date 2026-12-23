@@ -1,0 +1,861 @@
+--- /dev/null
++++ b/vllm_near_hybrid_suffix_dspark.py
+@@ -0,0 +1,499 @@
++# SPDX-License-Identifier: Apache-2.0
++"""GPU kernels and hybrid suffix/DSpark controller for speculative decoding."""
++from __future__ import annotations
++
++import os
++from typing import Any
++
++import torch
++from vllm.logger import init_logger
++from vllm.triton_utils import tl, triton
++from vllm.v1.worker.gpu.spec_decode.suffix.speculator import (
++    _BUCKET_SLOTS,
++    _HASH_MUL,
++    _NUM_LEN_BUCKETS,
++    _STATS_HALF_LIFE,
++    SuffixSpeculator,
++    _corpus_draft,
++    _len_bucket,
++    _suffix_observe_kernel,
++)
++
++logger = init_logger(__name__)
++
++
++@triton.jit
++def _hybrid_local_scan_fast_kernel(
++    token_ids_ptr,  # *int32  [max_num_reqs, token_ids_stride]
++    token_ids_stride,
++    idx_mapping_ptr,  # *int32  [B]
++    total_len_ptr,  # *int32  [max_num_reqs]
++    num_sampled_ptr,  # *int32  [B]
++    scratch_ptr,  # *int64  [B, scratch_stride]
++    scratch_stride,
++    Lp1,
++    MAX_DEPTH: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    """Exact GPU local suffix scan with early exit once no position in the block matches."""
++    b = tl.program_id(0).to(tl.int64)
++    blk = tl.program_id(1).to(tl.int64)
++    req = tl.load(idx_mapping_ptr + b).to(tl.int64)
++    seq_len = tl.load(total_len_ptr + req).to(tl.int64)
++    num_sampled = tl.load(num_sampled_ptr + b)
++    row = token_ids_ptr + req * token_ids_stride
++    scratch_off = b * scratch_stride + blk
++
++    if (blk * BLOCK >= seq_len) | (num_sampled <= 0):
++        tl.store(scratch_ptr + scratch_off, tl.zeros((), tl.int64))
++        return
++
++    pos = blk * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
++    active = (pos >= 1) & (pos < seq_len)
++    match_len = tl.zeros([BLOCK], dtype=tl.int64)
++    t = 0
++    while (t < MAX_DEPTH) & (tl.max(active.to(tl.int32), axis=0) > 0):
++        tail_pos = seq_len - 1 - t
++        tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
++        src_pos = pos - 1 - t
++        ok = active & (src_pos >= 0) & (tail_pos >= 0)
++        tok = tl.load(row + src_pos, mask=ok, other=-1)
++        active = ok & (tok == tail_tok)
++        match_len += active.to(tl.int64)
++        t += 1
++
++    score = tl.where(match_len > 0, match_len * Lp1 + pos, 0)
++    tl.store(scratch_ptr + scratch_off, tl.max(score, axis=0))
++
++
++@triton.jit
++def _hybrid_suffix_merge_kernel(
++    token_ids_ptr,  # *int32  [max_num_reqs, token_ids_stride]
++    token_ids_stride,
++    idx_mapping_ptr,  # *int32  [B]
++    total_len_ptr,  # *int32  [max_num_reqs]
++    num_sampled_ptr,  # *int32  [B]
++    last_sampled_ptr,  # *int64  [max_num_reqs]
++    scratch_ptr,  # *int64  [B, scratch_stride]
++    scratch_stride,
++    num_blocks,
++    Lp1,
++    corpus_ptr,  # *int32  [corpus_len]
++    corpus_len,
++    table_ptr,  # *int64  [2, NUM_BUCKETS, SLOTS]
++    draft_tokens_ptr,  # *int64  [B, K]  (in/out: holds DSpark drafts, overwritten on suffix hit)
++    draft_tokens_stride,
++    conf_ptr,  # *fp32  [B, K]  (in/out: holds DSpark confidences)
++    conf_stride,
++    override_mask_ptr,  # *int32  [B]  (output: 0=dspark, 1=causal stitch [0=dspark,1..K-1=suf], 2=full suf)
++    stats_ptr,  # *int64  [2 * _NUM_LEN_BUCKETS, K, 2]
++    last_bucket_ptr,  # *int32  [max_num_reqs]
++    last_valid_ptr,  # *int32  [max_num_reqs]
++    stats_counter_ptr,  # *int64  [3]  (0: total_rows, 1: causal_hits, 2: ultra_or_full_hits)
++    min_depth,
++    ultra_depth,
++    causal_gate,
++    soft_depth,
++    soft_margin,
++    min_emit,
++    core_k,
++    core_conf_floor,
++    suf_conf_floor,
++    vocab_size,
++    HAS_CORPUS: tl.constexpr,
++    ADAPTIVE: tl.constexpr,
++    HASH_MUL: tl.constexpr,
++    NUM_BUCKETS: tl.constexpr,
++    SLOTS: tl.constexpr,
++    MAX_DEPTH: tl.constexpr,
++    DEPTH_PO2: tl.constexpr,
++    K: tl.constexpr,
++    K_PO2: tl.constexpr,
++    NB_PO2: tl.constexpr,
++):
++    b = tl.program_id(0).to(tl.int64)
++    req = tl.load(idx_mapping_ptr + b).to(tl.int64)
++    seq_len = tl.load(total_len_ptr + req).to(tl.int64)
++    num_sampled = tl.load(num_sampled_ptr + b)
++    last_tok = tl.load(last_sampled_ptr + req).to(tl.int64)
++    # Clamp filler into [0, vocab_size) so embed_tokens cannot go out of bounds.
++    last_tok = tl.where((last_tok >= 0) & (last_tok < vocab_size), last_tok, tl.zeros((), tl.int64))
++    row = token_ids_ptr + req * token_ids_stride
++
++    nb = tl.arange(0, NB_PO2).to(tl.int64)
++    l_score = tl.max(
++        tl.load(scratch_ptr + b * scratch_stride + nb, mask=nb < num_blocks, other=0),
++        axis=0,
++    )
++    l_len = l_score // Lp1
++    l_pos = l_score - l_len * Lp1
++
++    k_iota = tl.arange(0, K_PO2).to(tl.int64)
++    k_mask = k_iota < K
++    idx = l_pos + k_iota
++    draft_ok = k_mask & (idx < seq_len) & (l_len > 0)
++    draft = tl.load(row + idx, mask=draft_ok, other=0).to(tl.int64)
++
++    if HAS_CORPUS:
++        g_len, g_draft, g_n = _corpus_draft(
++            row,
++            seq_len,
++            table_ptr,
++            corpus_ptr,
++            corpus_len,
++            HASH_MUL,
++            NUM_BUCKETS,
++            SLOTS,
++            MAX_DEPTH,
++            DEPTH_PO2,
++            K,
++            K_PO2,
++        )
++        use_corpus = g_len > l_len
++        draft = tl.where(use_corpus, g_draft, draft)
++        draft_ok = tl.where(use_corpus, k_iota < g_n, draft_ok)
++        match_len = tl.where(use_corpus, g_len, l_len)
++        source = use_corpus.to(tl.int64)
++    else:
++        match_len = l_len
++        source = tl.zeros((), tl.int64)
++
++    draft_ok = draft_ok & (num_sampled > 0) & (draft >= 0) & (draft < vocab_size)
++    num_valid = tl.sum(draft_ok.to(tl.int32), axis=0)
++    hard_hit = (match_len >= min_depth) & (num_valid >= min_emit)
++    ultra_hit = (ultra_depth > 0) & (match_len >= ultra_depth) & (num_valid >= min_emit)
++
++    # Causal DSpark-gated stitching: keep DSpark x_0 ~ q_0 at pos 0 when match_len < ultra_depth,
++    # and switch positions 1..K-1 to Suffix iff x_0 == s_0 (purely causal in x_{<1}).
++    ds_tok0 = tl.load(draft_tokens_ptr + b * draft_tokens_stride).to(tl.int64)
++    suf_tok0 = tl.sum(tl.where(k_iota == 0, draft, tl.zeros((), tl.int64)), axis=0)
++    suf_ok0 = tl.sum(tl.where(k_iota == 0, draft_ok.to(tl.int32), 0), axis=0) != 0
++    causal_hit = hard_hit & suf_ok0 & (ds_tok0 == suf_tok0)
++
++    if ADAPTIVE:
++        # Compare online suffix survival against DSpark confidence head survival.
++        bucket = source * _NUM_LEN_BUCKETS + _len_bucket(tl.maximum(match_len, 1))
++        stat = stats_ptr + (bucket * K + k_iota) * 2
++        accepted = tl.load(stat, mask=k_mask, other=0).to(tl.float32)
++        observed = tl.load(stat + 1, mask=k_mask, other=0).to(tl.float32)
++        learned = (accepted + 3.0) / (observed + 4.0)
++        cur_conf = tl.load(conf_ptr + b * conf_stride + k_iota, mask=k_mask, other=0.0)
++        p_suf = tl.where(draft_ok, tl.maximum(learned, 1e-6), 1e-6)
++        surv_suf = tl.where(draft_ok, tl.exp(tl.cumsum(tl.log(p_suf), axis=0)), 0.0)
++        e_suf = tl.sum(surv_suf, axis=0)
++        in_core = k_mask & (k_iota < core_k)
++        p_ds = tl.where(in_core, tl.maximum(cur_conf, 1e-6), 1e-6)
++        surv_ds = tl.where(in_core, tl.exp(tl.cumsum(tl.log(p_ds), axis=0)), 0.0)
++        e_ds = tl.sum(surv_ds, axis=0)
++        soft_hit = (
++            (soft_depth > 0)
++            & (match_len >= soft_depth)
++            & (num_valid >= min_emit)
++            & (e_suf > e_ds + soft_margin)
++        )
++        if causal_gate != 0:
++            causal_soft = soft_hit & suf_ok0 & (ds_tok0 == suf_tok0)
++            override_mode = tl.where(
++                (num_sampled > 0) & ultra_hit,
++                tl.full((), 2, tl.int32),
++                tl.where(
++                    (num_sampled > 0) & (causal_hit | causal_soft),
++                    tl.full((), 1, tl.int32),
++                    tl.zeros((), tl.int32),
++                ),
++            )
++        else:
++            override_mode = tl.where(
++                (num_sampled > 0) & (hard_hit | soft_hit),
++                tl.full((), 2, tl.int32),
++                tl.zeros((), tl.int32),
++            )
++    else:
++        if causal_gate != 0:
++            override_mode = tl.where(
++                (num_sampled > 0) & ultra_hit,
++                tl.full((), 2, tl.int32),
++                tl.where(
++                    (num_sampled > 0) & causal_hit,
++                    tl.full((), 1, tl.int32),
++                    tl.zeros((), tl.int32),
++                ),
++            )
++        else:
++            override_mode = tl.where(
++                (num_sampled > 0) & hard_hit,
++                tl.full((), 2, tl.int32),
++                tl.zeros((), tl.int32),
++            )
++
++    tl.store(override_mask_ptr + b, override_mode)
++    if num_sampled > 0:
++        tl.atomic_add(stats_counter_ptr + 0, tl.full((), 1, tl.int64))
++        if override_mode == 1:
++            tl.atomic_add(stats_counter_ptr + 1, tl.full((), 1, tl.int64))
++        elif override_mode == 2:
++            tl.atomic_add(stats_counter_ptr + 2, tl.full((), 1, tl.int64))
++
++    if override_mode == 2:
++        out = tl.where(draft_ok, draft, last_tok)
++        tl.store(draft_tokens_ptr + b * draft_tokens_stride + k_iota, out, mask=k_mask)
++        if ADAPTIVE:
++            conf = tl.where(draft_ok, tl.maximum(learned, suf_conf_floor), 0.0)
++            tl.store(conf_ptr + b * conf_stride + k_iota, conf, mask=k_mask)
++            tl.store(last_bucket_ptr + req, bucket.to(tl.int32))
++            tl.store(last_valid_ptr + req, num_valid)
++    elif override_mode == 1:
++        # Causal stitch: pos 0 retains DSpark draft and q_0; write suffix onto pos 1..K-1.
++        out = tl.where(draft_ok, draft, last_tok)
++        tl.store(
++            draft_tokens_ptr + b * draft_tokens_stride + k_iota,
++            out,
++            mask=k_mask & (k_iota >= 1),
++        )
++        if ADAPTIVE:
++            conf = tl.where(
++                k_iota == 0,
++                tl.maximum(cur_conf, suf_conf_floor),
++                tl.where(draft_ok, tl.maximum(learned, suf_conf_floor), 0.0),
++            )
++            tl.store(conf_ptr + b * conf_stride + k_iota, conf, mask=k_mask)
++            tl.store(last_bucket_ptr + req, bucket.to(tl.int32))
++            tl.store(last_valid_ptr + req, num_valid)
++    else:
++        if ADAPTIVE:
++            # Non-suffix request: preserve DSpark drafts on 0..core_k-1, zero tail core_k..K-1.
++            if core_k > 0:
++                new_conf = tl.where(
++                    k_iota < core_k,
++                    tl.maximum(cur_conf, core_conf_floor),
++                    0.0,
++                )
++            else:
++                new_conf = tl.maximum(cur_conf, core_conf_floor)
++            tl.store(conf_ptr + b * conf_stride + k_iota, new_conf, mask=k_mask)
++            tl.store(last_bucket_ptr + req, tl.full((), -1, tl.int32))
++            tl.store(last_valid_ptr + req, tl.zeros((), tl.int32))
++
++
++@triton.jit
++def _point_mass_draft_logits_kernel(
++    draft_logits_ptr,  # *bf16/fp16/fp32 [max_num_reqs, K, V]
++    stride_0,
++    stride_1,
++    idx_mapping_ptr,  # *int32 [B]
++    draft_tokens_ptr,  # *int64 [B, K]
++    draft_tokens_stride,
++    override_mask_ptr,  # *int32 [B]  (0=dspark, 1=causal stitch, 2=full suf)
++    core_k,
++    vocab_size,
++    BLOCK_V: tl.constexpr,
++):
++    """Write exact point-mass logits (0.0 at tok, -inf elsewhere) for:
++      - mode == 2 (full/ultra suffix): all steps 0..K-1,
++      - mode == 1 (causal stitch): steps 1..K-1 only (step 0 preserves DSpark q_0),
++      - mode == 0 (pure DSpark): tail steps core_k..K-1 only (safety filler).
++    """
++    b = tl.program_id(0).to(tl.int64)
++    step = tl.program_id(1).to(tl.int64)
++    mode = tl.load(override_mask_ptr + b)
++    if (mode == 0) & (step < core_k):
++        return
++    if (mode == 1) & (step == 0):
++        return
++    vblk = tl.program_id(2).to(tl.int64)
++
++    req = tl.load(idx_mapping_ptr + b).to(tl.int64)
++    tok = tl.load(draft_tokens_ptr + b * draft_tokens_stride + step).to(tl.int64)
++    offs = vblk * BLOCK_V + tl.arange(0, BLOCK_V).to(tl.int64)
++    mask = offs < vocab_size
++    vals = tl.where(offs == tok, 0.0, float("-inf"))
++    ptr = draft_logits_ptr + req * stride_0 + step * stride_1 + offs
++    tl.store(ptr, vals.to(ptr.dtype.element_ty), mask=mask)
++
++
++class HybridSuffixBridge:
++    """Zero-sync GPU suffix engine attached to DSparkSpeculator."""
++
++    def __init__(self, vllm_config: Any, device: torch.device, req_states: Any):
++        spec = vllm_config.speculative_config
++        assert spec is not None
++        max_depth = int(os.environ.get("DS41F_SUFFIX_MAX_DEPTH", "24"))
++        corpus_toks = int(os.environ.get("DS41F_SUFFIX_CORPUS_TOKENS", "1048576"))
++        spec.suffix_decoding_max_tree_depth = max_depth
++        spec.suffix_decoding_corpus_tokens = corpus_toks
++        if getattr(spec, "suffix_decoding_max_cached_requests", None) in (None, 0):
++            spec.suffix_decoding_max_cached_requests = 4096
++
++        self.suffix = SuffixSpeculator(vllm_config, device, req_states)
++        self.device = device
++        self.req_states = req_states
++        self.vocab_size = int(vllm_config.model_config.get_vocab_size())
++        self.min_depth = int(os.environ.get("DS41F_SUFFIX_MIN_DEPTH", "6"))
++        self.ultra_depth = int(os.environ.get("DS41F_SUFFIX_ULTRA_DEPTH", "16"))
++        self.causal_gate = int(os.environ.get("DS41F_SUFFIX_CAUSAL_GATE", "0"))
++        self.soft_depth = int(os.environ.get("DS41F_SUFFIX_SOFT_DEPTH", "4"))
++        self.soft_margin = float(os.environ.get("DS41F_SUFFIX_SOFT_MARGIN", "0.30"))
++        self.min_emit = int(os.environ.get("DS41F_SUFFIX_MIN_EMIT", "5"))
++        self.core_k = int(os.environ.get("DS41F_HYBRID_DSPARK_CORE_K", "6"))
++        self.core_conf_floor = float(os.environ.get("DS41F_HYBRID_CORE_FLOOR", "0.85"))
++        self.suf_conf_floor = float(os.environ.get("DS41F_SUFFIX_CONF_FLOOR", "0.96"))
++        self.override_mask = torch.zeros(
++            self.suffix.max_num_reqs, dtype=torch.int32, device=device
++        )
++        self._dummy_conf = torch.zeros(
++            (1, self.suffix.num_speculative_steps), dtype=torch.float32, device=device
++        )
++        self.stats_counter = torch.zeros(3, dtype=torch.int64, device=device)
++        logger.info(
++            "[DS41F_HYBRID_SUFFIX_DSPARK] enabled: K=%d min_depth=%d ultra_depth=%d causal_gate=%d "
++            "soft_depth=%d soft_margin=%.2f min_emit=%d core_k=%d core_floor=%.2f suf_floor=%.2f "
++            "corpus=%d max_depth=%d",
++            self.suffix.num_speculative_steps,
++            self.min_depth,
++            self.ultra_depth,
++            self.causal_gate,
++            self.soft_depth,
++            self.soft_margin,
++            self.min_emit,
++            self.core_k,
++            self.core_conf_floor,
++            self.suf_conf_floor,
++            self.suffix.corpus_len,
++            self.suffix.max_depth,
++        )
++
++    def add_request(self, req_index: int) -> None:
++        self.suffix.add_request(req_index)
++
++    def on_requests_finished(self, finished_req_ids: Any) -> None:
++        self.suffix.on_requests_finished(finished_req_ids)
++
++    def reset_state(self) -> None:
++        self.suffix.reset_state()
++        self.stats_counter.zero_()
++
++    def apply(
++        self,
++        speculator: Any,
++        input_batch: Any,
++        num_sampled: torch.Tensor,
++        num_rejected: torch.Tensor,
++        last_sampled: torch.Tensor,
++    ) -> None:
++        num_reqs = input_batch.num_reqs
++        if num_reqs <= 0:
++            return
++        suf = self.suffix
++        token_ids = self.req_states.all_token_ids.gpu
++        total_len = self.req_states.total_len.gpu
++        idx_mapping = input_batch.idx_mapping
++        K = suf.num_speculative_steps
++        k_po2 = max(1, triton.next_power_of_2(K))
++        adaptive = bool(getattr(speculator, "enable_adaptive_verification", False))
++
++        if adaptive:
++            if suf.new_slots:
++                from vllm.utils.torch_utils import async_tensor_h2d
++
++                slots = async_tensor_h2d(suf.new_slots, self.device, torch.int64)
++                suf.last_bucket.index_fill_(0, slots, -1)
++                suf.new_slots.clear()
++            _suffix_observe_kernel[(num_reqs,)](
++                idx_mapping,
++                num_sampled,
++                num_rejected,
++                suf.accept_stats,
++                suf.last_bucket,
++                suf.last_valid,
++                K=K,
++                K_PO2=k_po2,
++                num_warps=1,
++            )
++            suf.num_steps += 1
++            if suf.num_steps % _STATS_HALF_LIFE == 0:
++                suf.accept_stats.bitwise_right_shift_(1)
++
++        _hybrid_local_scan_fast_kernel[(num_reqs, suf.n_blocks)](
++            token_ids,
++            token_ids.stride(0),
++            idx_mapping,
++            total_len,
++            num_sampled,
++            suf.scratch,
++            suf.scratch.stride(0),
++            suf.max_model_len + 1,
++            MAX_DEPTH=suf.max_depth,
++            BLOCK=suf.block_l,
++            num_warps=4,
++        )
++
++        draft_tokens = speculator.draft_tokens
++        conf_buf = getattr(speculator, "draft_token_confidence_probs", None)
++        if conf_buf is None:
++            conf_buf = self._dummy_conf
++            adaptive = False
++        _hybrid_suffix_merge_kernel[(num_reqs,)](
++            token_ids,
++            token_ids.stride(0),
++            idx_mapping,
++            total_len,
++            num_sampled,
++            last_sampled.view(-1),
++            suf.scratch,
++            suf.scratch.stride(0),
++            suf.n_blocks,
++            suf.max_model_len + 1,
++            suf.corpus,
++            suf.corpus.shape[0],
++            suf.table,
++            draft_tokens,
++            draft_tokens.stride(0),
++            conf_buf,
++            conf_buf.stride(0),
++            self.override_mask,
++            suf.accept_stats,
++            suf.last_bucket,
++            suf.last_valid,
++            self.stats_counter,
++            self.min_depth,
++            self.ultra_depth,
++            self.causal_gate,
++            self.soft_depth,
++            self.soft_margin,
++            self.min_emit,
++            self.core_k,
++            self.core_conf_floor,
++            self.suf_conf_floor,
++            self.vocab_size,
++            HAS_CORPUS=suf.has_corpus,
++            ADAPTIVE=adaptive,
++            HASH_MUL=_HASH_MUL,
++            NUM_BUCKETS=suf.num_buckets,
++            SLOTS=_BUCKET_SLOTS,
++            MAX_DEPTH=suf.max_depth,
++            DEPTH_PO2=max(4, triton.next_power_of_2(suf.max_depth)),
++            K=K,
++            K_PO2=k_po2,
++            NB_PO2=max(1, triton.next_power_of_2(suf.n_blocks)),
++            num_warps=4,
++        )
++
++        # Write exact point-mass draft logits (0.0 at tok, -inf elsewhere) on overridden rows.
++        draft_logits = getattr(speculator, "draft_logits", None)
++        if draft_logits is not None and draft_logits.row_mapping is None:
++            vals = draft_logits.values
++            BLOCK_V = 1024
++            grid = (num_reqs, K, triton.cdiv(self.vocab_size, BLOCK_V))
++            _point_mass_draft_logits_kernel[grid](
++                vals,
++                vals.stride(0),
++                vals.stride(1),
++                idx_mapping,
++                draft_tokens,
++                draft_tokens.stride(0),
++                self.override_mask,
++                int(getattr(speculator, "_dspark_steps", K)),
++                self.vocab_size,
++                BLOCK_V=BLOCK_V,
++                num_warps=4,
++            )
+--- a/vllm/models/deepseek_v41/compressor.py
++++ b/vllm/models/deepseek_v41/compressor.py
+@@ -247,9 +247,11 @@
+         compilation_config.static_forward_context[prefix] = self
+ 
+         assert self.dtype == torch.float32
+-        # Drafts + bonus token + the previous row, as a power of two >= 8.
++        # DS41F_HYBRID_SUFFIX_DSPARK: optional minimum block_size override for P/D NIXL parity
++        import os as _ds41f_os
++        _min_blk = int(_ds41f_os.environ.get('DS41F_COMPRESSOR_BLOCK_SIZE', '8') or '8')
+         rows_per_step = get_current_vllm_config().num_speculative_tokens + 2
+-        self.block_size = max(8, 1 << (rows_per_step - 1).bit_length())
++        self.block_size = max(_min_blk, 8, 1 << (rows_per_step - 1).bit_length())
+ 
+     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+         # [B, H=1, N, C] -> [B, N, C]
+--- a/vllm/v1/worker/gpu/spec_decode/dspark/config.py
++++ b/vllm/v1/worker/gpu/spec_decode/dspark/config.py
+@@ -28,6 +28,12 @@
+     adaptive_verification_uses_draft_logits = False
+     supports_pcp = True
+ 
++    # DS41F_HYBRID_SUFFIX_DSPARK: allocate dense GPU token history when hybrid suffix is enabled
++    @property
++    def prefer_dense_token_history(self) -> bool:
++        import os as _ds41f_os
++        return _ds41f_os.environ.get('DS41F_HYBRID_SUFFIX_DSPARK', '0') == '1'
++
+     @classmethod
+     def matches(cls, spec: "SpeculativeConfig") -> bool:
+         # e.g. deepseek-ai/dspark_qwen3_8b_block7
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+@@ -558,8 +558,9 @@
+                 self.dcp_size,
+                 self.block_tables.cp_interleave,
+                 self.parallel_drafting_token_id,
++                # DS41F_HYBRID_SUFFIX_DSPARK: use decoupled _dspark_steps when narrower than target K
+                 self.num_query_per_req,
+-                self.num_speculative_steps,
++                getattr(self, '_dspark_steps', self.num_speculative_steps),
+                 self.max_num_reqs,
+                 self.max_num_tokens,
+                 self.max_model_len,
+--- a/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dspark/speculator.py
+@@ -62,10 +62,14 @@
+         self.sample_from_anchor = getattr(
+             self.draft_model_config.hf_config, "sample_from_anchor", True
+         )
++        # DS41F_HYBRID_SUFFIX_DSPARK: decouple DSpark parallel block width from target verify K
++        import os as _ds41f_os_ds
++        _req_core = int(_ds41f_os_ds.environ.get('DS41F_DSPARK_CORE_STEPS', str(self.num_speculative_steps)) or self.num_speculative_steps)
++        self._dspark_steps = max(1, min(_req_core, self.num_speculative_steps))
+         if self.sample_from_anchor:
+-            self.num_query_per_req = self.num_speculative_steps
++            self.num_query_per_req = self._dspark_steps
+         else:
+-            self.num_query_per_req = 1 + self.num_speculative_steps
++            self.num_query_per_req = 1 + self._dspark_steps
+ 
+         # DSpark consumes mean-pooled target aux hidden states at the target
+         # layers, combined to hidden_size via main_proj. Store that combined
+@@ -77,7 +81,7 @@
+         )
+ 
+         self._step_cols = torch.arange(
+-            self.num_speculative_steps, dtype=torch.int32, device=device
++            self._dspark_steps, dtype=torch.int32, device=device
+         )
+ 
+         self._anchor_idx = (
+@@ -99,6 +103,8 @@
+ 
+         # Whether the markov bias is fused into the Gumbel sample kernel.
+         self._fuse_markov_bias: bool = False
++        # DS41F_HYBRID_SUFFIX_DSPARK: optional GPU SuffixSpeculator bridge
++        self._hybrid_suffix: Any = None
+ 
+     def load_model(self, target_model: torch.nn.Module) -> None:
+         super().load_model(target_model)
+@@ -270,7 +276,7 @@
+             return
+ 
+         # Sequential Markov sampling over the backbone's output hidden states.
+-        n_spec = self.num_speculative_steps
++        n_spec = self._dspark_steps
+         num_sample = num_reqs * n_spec
+         # Per-(req, position) head hidden, ordered (req, step).
+         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
+@@ -287,10 +293,14 @@
+             self.input_buffers.input_ids[self._anchor_idx[:num_reqs]],
+             self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec),
+             self.sample_pos[:num_sample].view(num_reqs, n_spec),
+-            self.draft_tokens[:num_reqs],
++            self.draft_tokens[:num_reqs, :n_spec],
+         )
++        if n_spec < self.num_speculative_steps:
++            self.draft_tokens[:num_reqs, n_spec:] = self.draft_tokens[:num_reqs, n_spec - 1 : n_spec]
+         if confidence is not None:
+-            self.draft_token_confidence_probs[:num_reqs] = confidence
++            self.draft_token_confidence_probs[:num_reqs, :n_spec] = confidence
++            if n_spec < self.num_speculative_steps:
++                self.draft_token_confidence_probs[:num_reqs, n_spec:] = 0.0
+ 
+     def _sample_markov_chain(
+         self,
+@@ -312,7 +322,7 @@
+         markov_embeds = []
+         hidden_by_step = hidden.view(*out_tokens.shape, -1)
+         state: torch.Tensor | None = None
+-        for i in range(self.num_speculative_steps):
++        for i in range(self._dspark_steps):
+             # Sequential stage: Markov bias from the previously sampled token.
+             markov_embed, state = self._markov_step(prev, hidden_by_step[:, i], state)
+             if self.use_confidence_head:
+@@ -486,3 +496,76 @@
+             self._sample_sequential_sharded(num_reqs, head_hidden)
+         else:
+             self._sample_sequential(num_reqs, head_hidden)
++
++    # DS41F_HYBRID_SUFFIX_DSPARK: hybrid GPU Suffix + DSpark lifecycle & propose override
++    def attach_hybrid_suffix(self, req_states: Any) -> None:
++        from vllm_near_hybrid_suffix_dspark import HybridSuffixBridge
++        self._hybrid_suffix = HybridSuffixBridge(self.vllm_config, self.device, req_states)
++
++    def add_request(self, req_index: int) -> None:
++        super().add_request(req_index)
++        if self._hybrid_suffix is not None:
++            self._hybrid_suffix.add_request(req_index)
++
++    def on_requests_finished(self, finished_req_ids: Any) -> None:
++        super().on_requests_finished(finished_req_ids)
++        if self._hybrid_suffix is not None:
++            self._hybrid_suffix.on_requests_finished(finished_req_ids)
++
++    def reset_state(self) -> None:
++        if hasattr(super(), 'reset_state'):
++            super().reset_state()
++        if self._hybrid_suffix is not None:
++            self._hybrid_suffix.reset_state()
++
++    @torch.inference_mode()
++    def propose(
++        self,
++        input_batch: Any,
++        attn_metadata: dict[str, Any],
++        slot_mappings: dict[str, torch.Tensor],
++        last_hidden_states: torch.Tensor,
++        aux_hidden_states: list[torch.Tensor] | None,
++        num_sampled: torch.Tensor,
++        num_rejected: torch.Tensor,
++        last_sampled: torch.Tensor,
++        next_prefill_tokens: torch.Tensor,
++        temperature: torch.Tensor,
++        seeds: torch.Tensor,
++        dp_sync_state: Any = None,
++        dummy_run: bool = False,
++        skip_attn_for_dummy_run: bool = False,
++        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
++        is_profile: bool = False,
++        num_speculative_tokens: int | None = None,
++    ) -> torch.Tensor:
++        drafts = super().propose(
++            input_batch,
++            attn_metadata,
++            slot_mappings,
++            last_hidden_states,
++            aux_hidden_states,
++            num_sampled,
++            num_rejected,
++            last_sampled,
++            next_prefill_tokens,
++            temperature,
++            seeds,
++            dp_sync_state=dp_sync_state,
++            dummy_run=dummy_run,
++            skip_attn_for_dummy_run=skip_attn_for_dummy_run,
++            mm_inputs=mm_inputs,
++            is_profile=is_profile,
++            num_speculative_tokens=num_speculative_tokens,
++        )
++        if (
++            self._hybrid_suffix is not None
++            and not dummy_run
++            and not is_profile
++            and num_speculative_tokens != 0
++        ):
++            self._hybrid_suffix.apply(
++                self, input_batch, num_sampled, num_rejected, last_sampled
++            )
++        return drafts
++
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -313,6 +313,13 @@
+                 self.speculator = init_speculator(
+                     self.vllm_config, self.device, self.req_states
+                 )
++                # DS41F_HYBRID_SUFFIX_DSPARK: attach GPU SuffixSpeculator bridge onto DSparkSpeculator
++                import os as _ds41f_os
++                if (
++                    _ds41f_os.environ.get('DS41F_HYBRID_SUFFIX_DSPARK', '0') == '1'
++                    and hasattr(self.speculator, 'attach_hybrid_suffix')
++                ):
++                    self.speculator.attach_hybrid_suffix(self.req_states)
+ 
+             self.use_aux_hidden_state_outputs = (
+                 self.speculative_config.uses_aux_hidden_states
+--- a/vllm/models/deepseek_v41/nvidia/dspark.py
++++ b/vllm/models/deepseek_v41/nvidia/dspark.py
+@@ -337,7 +337,8 @@
+             isinstance(extra, dict)
+             and extra.get("dspark_fused_markov", False)
+             and spec_config.draft_sample_method == "probabilistic"
+-            and not spec_config.enable_adaptive_verification
++            # DS41F_HYBRID_SUFFIX_DSPARK: allow FusedMarkovSampler under adaptive_verification
++            and (not spec_config.enable_adaptive_verification or os.environ.get('DS41F_HYBRID_SUFFIX_DSPARK', '0') == '1' or os.environ.get('DS41F_FUSED_MARKOV_ADAPTIVE', '0') == '1')
+             and not vllm_config.model_config.use_fp64_gumbel
+             and getattr(vllm_config, "watermark_config", None) is None
+             and not vllm_config.parallel_config.enable_batch_sharded_sampling
+--- a/vllm/models/deepseek_v41/nvidia/ops/fused_markov.py
++++ b/vllm/models/deepseek_v41/nvidia/ops/fused_markov.py
+@@ -30,6 +30,7 @@
+     partial_max_ptr,  # [max_num_reqs, BLOCK_P]
+     partial_sum_ptr,
+     NUM_STEPS: tl.constexpr,
++    CACHE_STEPS: tl.constexpr,
+     VOCAB: tl.constexpr,
+     BLOCK_SIZE: tl.constexpr,
+     BLOCK_P: tl.constexpr,
+@@ -50,7 +51,7 @@
+ 
+     req_state_idx = tl.load(idx_mapping_ptr + row).to(tl.int64)
+     is_valid = req_state_idx >= 0
+-    cache_row = cache_ptr + (req_state_idx * NUM_STEPS + step) * VOCAB
++    cache_row = cache_ptr + (req_state_idx * CACHE_STEPS + step) * VOCAB
+     tl.store(cache_row + block, logits, mask=mask & is_valid)
+     temp = tl.load(temp_ptr + req_state_idx, mask=is_valid, other=0.0).to(tl.float32)
+     logits = logits.to(tl.float32)
+@@ -82,6 +83,7 @@
+     partial_max_ptr,
+     partial_sum_ptr,
+     NUM_STEPS: tl.constexpr,
++    CACHE_STEPS: tl.constexpr,
+     VOCAB: tl.constexpr,
+     RANK: tl.constexpr,
+     BLOCK_SIZE: tl.constexpr,
+@@ -121,7 +123,7 @@
+         )
+         i = tl.arange(0, BLOCK_SIZE)
+         offs = blk * BLOCK_SIZE + i
+-        cache_row = cache_ptr + (req_state_idx * NUM_STEPS + step) * VOCAB
++        cache_row = cache_ptr + (req_state_idx * CACHE_STEPS + step) * VOCAB
+         cached = tl.load(
+             cache_row + offs, mask=(offs < VOCAB) & is_valid, other=-float("inf")
+         )
+@@ -156,20 +158,27 @@
+         self.partial_sum = torch.empty_like(self.partial_max)
+ 
+     def __call__(self, spec, num_reqs: int, head_hidden: torch.Tensor) -> bool:
+-        model, n_spec = spec.model, spec.num_speculative_steps
+-        base_logits = model.compute_draft_logits(
+-            head_hidden[spec.sample_indices[: num_reqs * n_spec]]
+-        )
++        # DS41F_HYBRID_SUFFIX_DSPARK: decoupled _dspark_steps + confidence_head in FusedMarkovSampler
++        model = spec.model
++        n_spec = getattr(spec, '_dspark_steps', spec.num_speculative_steps)
++        cache_steps = spec.num_speculative_steps
++        sample_hidden = head_hidden[spec.sample_indices[: num_reqs * n_spec]]
++        base_logits = model.compute_draft_logits(sample_hidden)
+         markov_embed = model.markov_embed(
+             spec.input_buffers.input_ids[spec._anchor_idx[:num_reqs]]
+         )
++        _use_conf = bool(getattr(spec, 'use_confidence_head', False))
++        _conf_embeds = []
+         consts = dict(
+             NUM_STEPS=n_spec,
++            CACHE_STEPS=cache_steps,
+             VOCAB=self.vocab_size,
+             BLOCK_SIZE=_BLOCK_SIZE,
+             BLOCK_P=self.block_p,
+         )
+         for step in range(n_spec):
++            if _use_conf:
++                _conf_embeds.append(markov_embed.clone())
+             bias = model.markov_bias(markov_embed)
+             _markov_sample_kernel[(num_reqs, self.num_blocks)](
+                 base_logits,
+@@ -202,4 +211,14 @@
+                 **consts,
+             )
+             markov_embed = self.markov_embed[:num_reqs]
++        if n_spec < cache_steps:
++            spec.draft_tokens[:num_reqs, n_spec:] = spec.draft_tokens[:num_reqs, n_spec - 1 : n_spec]
++        if _use_conf:
++            _conf = model.compute_confidence(
++                sample_hidden,
++                torch.stack(_conf_embeds, dim=1).flatten(0, 1),
++            ).view(num_reqs, n_spec)
++            spec.draft_token_confidence_probs[:num_reqs, :n_spec] = _conf
++            if n_spec < cache_steps:
++                spec.draft_token_confidence_probs[:num_reqs, n_spec:] = 0.0
+         return True
+--- a/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py
++++ b/vllm/v1/worker/gpu/spec_decode/adaptive_verification.py
+@@ -286,8 +286,14 @@
+         self._copy_events = [torch.cuda.Event(blocking=True) for _ in range(2)]
+         self._pending_resets: list[int] = []
+         self._stale_idx = 0
++        # DS41F_HYBRID_SUFFIX_DSPARK: initialize decoupled tail slots [core_k:] to 0.0
++        import os as _ds41f_os_av
++        _ck = int(_ds41f_os_av.environ.get('DS41F_DSPARK_CORE_STEPS', str(self.num_speculative_steps)) or self.num_speculative_steps)
++        self._ds41f_init_k = max(1, min(_ck, self.num_speculative_steps))
++        self._ds41f_cg_slack_fill = _ds41f_os_av.environ.get('DS41F_CG_SLACK_FILL', '0') == '1'
+         for slot in self._stale_confidences:
+-            slot.np.fill(1.0)
++            slot.np.fill(0.0)
++            slot.np[:, : self._ds41f_init_k] = 1.0
+ 
+     def warmup_budget_kernel(self) -> None:
+         """JIT the draft-budget kernel so the first binding step doesn't compile."""
+@@ -298,9 +304,11 @@
+         )
+ 
+     def add_request(self, req_idx: int) -> None:
+-        self._stale_confidences[self._stale_idx].np[req_idx].fill(1.0)
++        self._stale_confidences[self._stale_idx].np[req_idx].fill(0.0)
++        self._stale_confidences[self._stale_idx].np[req_idx, : self._ds41f_init_k] = 1.0
+         self._pending_resets.append(req_idx)
+-        self._confidence_probs[req_idx].fill_(1.0)
++        self._confidence_probs[req_idx].zero_()
++        self._confidence_probs[req_idx, : self._ds41f_init_k].fill_(1.0)
+ 
+     def batches_to_profile(self, capture_sizes: list[int]) -> Iterator[dict[str, int]]:
+         """Dummy-run kwargs whose step timings seed the cost tables.
+@@ -380,7 +388,8 @@
+         with gpu_sync_allowed():
+             self._copy_events[ready_idx].synchronize()
+         if self._pending_resets:
+-            self._stale_confidences[ready_idx].np[self._pending_resets] = 1.0
++            self._stale_confidences[ready_idx].np[self._pending_resets] = 0.0
++            self._stale_confidences[ready_idx].np[self._pending_resets, : self._ds41f_init_k] = 1.0
+             self._pending_resets.clear()
+         # Last step's copy has landed: budgets read it, this step overwrites the
+         # slot they were reading before.
+@@ -459,6 +468,12 @@
+             for req_id, num_tokens in zip(req_ids, num_non_draft_tokens, strict=True)
+         }
+         draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
++        if self._ds41f_cg_slack_fill and 0 < draft_budget < max_draft_budget:
++            _pos_cap = int(np.count_nonzero(scores > 0.0))
++            _c0 = costs[draft_budget]
++            _same = np.flatnonzero(costs[draft_budget:] <= _c0 * 1.00001)
++            if _same.size > 0:
++                draft_budget = min(_pos_cap, draft_budget + int(_same[-1]))
+         self._batch_budget = (
+             num_drafts_per_req,
+             num_non_draft_tokens_per_req,

@@ -1,0 +1,170 @@
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -1302,6 +1302,13 @@
+             return
+         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
+             return
++        # KIMI_EXP81_DPLB_OFFLOAD_V1: SimpleCPUOffloadConnector uses cuMemcpyBatchAsync on CUDA VAs (not RDMA ibv_reg_mr),
++        # and gpu_model_runner wraps allocate_kv_cache in disable_expandable_segments() for physical stability.
++        if (
++            os.environ.get("VLLM_KIMI_EXP81_CPU_OFFLOAD_COMPAT", "1") == "1"
++            and self.kv_transfer_config.kv_connector == "SimpleCPUOffloadConnector"
++        ):
++            return
+ 
+         raise ValueError(
+             f"KV connector {self.kv_transfer_config.kv_connector} is "
+--- a/vllm/v1/engine/core_client.py
++++ b/vllm/v1/engine/core_client.py
+@@ -2304,8 +2304,28 @@
+             return engine
+ 
+         _w41b_picked = False
++        # KIMI_EXP81_DPLB_OFFLOAD_V1: KV-aware DP8 routing + high-watermark overflow for pinned ranks
++        _exp81_kv_dplb = (__import__("os").environ.get("VLLM_KIMI_EXP81_KV_DPLB", "0") == "1")
++        _exp81_ptoks = _w45c_prompt_len(request) if _exp81_kv_dplb else 0
++        _exp81_kv_cap = float(__import__("os").environ.get("VLLM_KIMI_EXP81_KV_CAP_TOKS", "1600000"))
++        _exp81_est_kv = min(1.0, _exp81_ptoks / max(1.0, _exp81_kv_cap)) if _exp81_kv_dplb else 0.0
++        eng_index = request.data_parallel_rank
++        if _exp81_kv_dplb and eng_index is not None and 0 <= eng_index < len(self.lb_engines):
++            _pin_hi = float(__import__("os").environ.get("VLLM_KIMI_EXP81_PIN_OVERFLOW_KV", "0.86"))
++            _pin_gap = float(__import__("os").environ.get("VLLM_KIMI_EXP81_PIN_OVERFLOW_GAP", "0.15"))
++            _pw_p, _pr_p, _pkv_p = self.lb_engines[eng_index]
++            if _pkv_p >= _pin_hi and (_pw_p > 0 or _pkv_p >= 0.92 or (_pkv_p + _exp81_est_kv) > 0.96):
++                _best_i = eng_index
++                _best_s = _pkv_p + 0.05 * (_pw_p + _pr_p)
++                for _ci, (_cw, _cr, _ckv) in enumerate(self.lb_engines):
++                    _cs = _ckv + 0.05 * (_cw + _cr)
++                    if _cs < _best_s:
++                        _best_s = _cs
++                        _best_i = _ci
++                if _best_i != eng_index and self.lb_engines[_best_i][2] <= (_pkv_p - _pin_gap):
++                    eng_index = _best_i
+         # Engines are in rank order.
+-        if (eng_index := request.data_parallel_rank) is None and (
++        if eng_index is None and (
+             eng_index := get_late_interaction_engine_index(
+                 request.pooling_params, len(self.core_engines)
+             )
+@@ -2317,9 +2337,17 @@
+             _w45c_ptoks = _w45c_prompt_len(request)
+             if _dplb45 is not None:
+                 _mm, _ptr, _lib, _e2i, _pen, _sp, _pw, _dtps, _max_s, _min_pt, _pf_cap, _n_eng = _dplb45
++                _kv_soft = float(__import__("os").environ.get("VLLM_KIMI_EXP81_KV_SOFT", "0.50"))
++                _kv_pen_w = float(__import__("os").environ.get("VLLM_KIMI_EXP81_KV_PEN_W", "40.0"))
+                 for _i in range(num_engines):
+                     _w, _r, _kv = current_counts[_i]
+-                    _pen[_i] = (_w * 6.0 * max(0.0, _kv - 0.5)) if _w else 0.0
++                    _base_pen = (_w * 6.0 * max(0.0, _kv - 0.5)) if _w else 0.0
++                    if _exp81_kv_dplb:
++                        _kv_excess = max(0.0, _kv - _kv_soft)
++                        _base_pen += _kv_pen_w * (_kv_excess * _kv_excess)
++                        if _w45c_ptoks >= 16384 and (_kv + _exp81_est_kv) > 0.88:
++                            _base_pen += 120.0 * ((_kv + _exp81_est_kv) - 0.88)
++                    _pen[_i] = _base_pen
+                 eng_index = int(_lib.w45c_dplb_pick_and_add_v4(_ptr, num_engines, _pen, _w45c_ptoks, _pw, _dtps, 0, _max_s, _min_pt, _pf_cap))
+                 _w41b_picked = True
+                 current_counts[eng_index][0] += 1
+--- a/vllm/v1/simple_kv_offload/cuda_mem_ops.py
++++ b/vllm/v1/simple_kv_offload/cuda_mem_ops.py
+@@ -22,6 +22,9 @@
+ 
+ 
+ def pin_tensor(tensor: torch.Tensor) -> None:
++    # KIMI_EXP81_DPLB_OFFLOAD_V1: optional bypass if cudaHostRegister is slow under SEV-SNP
++    if __import__("os").environ.get("VLLM_KIMI_EXP81_CPU_OFFLOAD_NO_PIN", "0") == "1":
++        return
+     """Pin a CPU tensor via cudaHostRegister.
+ 
+     This bypasses PyTorch's CUDACachingHostAllocator which rounds
+--- a/vllm/v1/simple_kv_offload/worker.py
++++ b/vllm/v1/simple_kv_offload/worker.py
+@@ -238,17 +238,53 @@
+                 "Pinned memory not available. CPU offload performance may be degraded."
+             )
+ 
++        # KIMI_EXP81_DPLB_OFFLOAD_V1_HOSTALLOC: CC=ON driver-pinned pool via cudaHostAlloc (avoids cudaHostRegister failure under SEV-SNP)
+         self.cpu_kv_caches = {}
+-        for name, gpu_tensor in unique_gpu_caches.items():
+-            cpu_shape = (self.num_cpu_blocks,) + gpu_tensor.shape[1:]
+-            # Allocate non-pinned first, then pin via cudaHostRegister to
+-            # bypass PyTorch's CUDACachingHostAllocator which rounds up to
+-            # the next power of 2 (e.g. 100 GB -> 128 GB).
+-            # CPU blocks are loaded only after a completed GPU-to-CPU store.
+-            tensor = torch.empty(cpu_shape, dtype=gpu_tensor.dtype, device="cpu")
+-            if pin_memory:
+-                pin_tensor(tensor)
+-            self.cpu_kv_caches[name] = tensor
++        _use_hostalloc = __import__("os").environ.get("VLLM_NEAR_CPU_OFFLOAD_HOSTALLOC", "0") == "1"
++        if _use_hostalloc:
++            import atexit as _ha_atexit
++            import ctypes as _ha_ctypes
++            import mmap as _ha_mmap
++            _ha_lib = None
++            for _cand in ("libcudart.so.13", "libcudart.so.12", "libcudart.so"):
++                try:
++                    _ha_lib = _ha_ctypes.CDLL(_cand)
++                    break
++                except OSError:
++                    continue
++            if _ha_lib is None:
++                raise RuntimeError("VLLM_NEAR_CPU_OFFLOAD_HOSTALLOC=1: cannot load libcudart")
++            _ha_lib.cudaHostAlloc.argtypes = [_ha_ctypes.POINTER(_ha_ctypes.c_void_p), _ha_ctypes.c_size_t, _ha_ctypes.c_uint]
++            _ha_lib.cudaHostAlloc.restype = _ha_ctypes.c_int
++            _ha_lib.cudaFreeHost.argtypes = [_ha_ctypes.c_void_p]
++            _ha_lib.cudaFreeHost.restype = _ha_ctypes.c_int
++            _layer_bytes = [int(self.num_cpu_blocks * t[0].nbytes) for t in unique_gpu_caches.values()]
++            _pg = _ha_mmap.PAGESIZE
++            _tot = (max(sum(_layer_bytes), 1) + _pg - 1) // _pg * _pg
++            _ptr = _ha_ctypes.c_void_p()
++            _err = _ha_lib.cudaHostAlloc(_ha_ctypes.byref(_ptr), _tot, 0)
++            if _err != 0 or not _ptr.value:
++                logger.warning("cudaHostAlloc failed (code=%d, bytes=%d); falling back to pageable CPU tensors", _err, _tot)
++                _use_hostalloc = False
++            else:
++                self._exp81_hostalloc_ptr = _ptr.value
++                self._exp81_hostalloc_lib = _ha_lib
++                _ha_atexit.register(lambda p=_ptr.value, l=_ha_lib: l.cudaFreeHost(_ha_ctypes.c_void_p(p)))
++                logger.info("SimpleCPUOffloadWorker [CPU]: host pool bytes=%d method=cudaHostAlloc (CC-pinned DMA)", _tot)
++                _arr = (_ha_ctypes.c_int8 * _tot).from_address(_ptr.value)
++                _buf = torch.frombuffer(_arr, dtype=torch.int8)
++                _off = 0
++                for _sz, (name, gpu_tensor) in zip(_layer_bytes, unique_gpu_caches.items()):
++                    cpu_shape = (self.num_cpu_blocks,) + gpu_tensor.shape[1:]
++                    self.cpu_kv_caches[name] = _buf[_off : _off + _sz].view(gpu_tensor.dtype).view(cpu_shape)
++                    _off += _sz
++        if not _use_hostalloc:
++            for name, gpu_tensor in unique_gpu_caches.items():
++                cpu_shape = (self.num_cpu_blocks,) + gpu_tensor.shape[1:]
++                tensor = torch.empty(cpu_shape, dtype=gpu_tensor.dtype, device="cpu")
++                if pin_memory:
++                    pin_tensor(tensor)
++                self.cpu_kv_caches[name] = tensor
+ 
+         self._backend = DmaCopyBackend()
+         self._backend.init(
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -6931,7 +6931,21 @@
+ 
+         """
+         allocation_context = kv_cache_allocation_context or nullcontext()
+-        with allocation_context:
++        # KIMI_EXP81_DPLB_OFFLOAD_V1: physically pin KV cache allocation (disable_expandable_segments) when SimpleCPUOffloadConnector is active
++        _exp81_kv_ctx = nullcontext()
++        try:
++            _kvt = self.vllm_config.kv_transfer_config
++            if (
++                os.environ.get("VLLM_KIMI_EXP81_CPU_OFFLOAD_COMPAT", "1") == "1"
++                and _kvt is not None
++                and _kvt.has_connector("SimpleCPUOffloadConnector")
++                and kv_cache_allocation_context is None
++            ):
++                from vllm.device_allocator.alloc_conf import disable_expandable_segments
++                _exp81_kv_ctx = disable_expandable_segments()
++        except Exception:
++            _exp81_kv_ctx = nullcontext()
++        with allocation_context, _exp81_kv_ctx:
+             kv_caches = allocate_kv_cache(
+                 kv_cache_config,
+                 self.device,

@@ -1,0 +1,1378 @@
+diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/models/qwen3_dflash.py
+--- a/vllm/model_executor/models/qwen3_dflash.py
++++ b/vllm/model_executor/models/qwen3_dflash.py
+@@ -64,6 +64,73 @@
+ 
+ _SLIDING_ATTENTION = "sliding_attention"
+ _DFLASH_FUSED_QK_ROPE = __import__("os").environ.get("VLLM_KIMI_K3_DFLASH_FUSED_QK_ROPE", "0") == "1"  # KIMI_OPT_21_DFLASH_QK_FLAG
++_DSPARK_FI_AR_NORM = __import__("os").environ.get("VLLM_KIMI_K3_DSPARK_FI_AR_NORM", "0") == "1"  # KIMI_OPT_27_DSPARK_FI_AR_NORM_FLAG
++_DSPARK_UNICAST_AR = __import__("os").environ.get("VLLM_KIMI_K3_DSPARK_UNICAST_AR", "0") == "1"  # KIMI_OPT_33_DSPARK_UNICAST_AR_FLAG
++_DSPARK_AR_MAX_ROWS_W27 = int(__import__("os").environ.get("VLLM_KIMI_K3_DSPARK_AR_MAX_ROWS", "40"))
++
++
++def _dspark_ar_norm(
++    hidden_states: torch.Tensor,
++    residual: torch.Tensor,
++    norm: RMSNorm,
++    parity: int,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """KIMI_OPT_27_DSPARK_AR_HELPER: fast UnicastSlab ArNorm <= AR_MAX_ROWS, fused FI 2-shot > 4 MiB, zero-clone CAR <= 4 MiB."""
++    if (not _DSPARK_FI_AR_NORM and not _DSPARK_UNICAST_AR) or hidden_states.shape[0] <= _DSPARK_AR_MAX_ROWS_W27:
++        return torch.ops.kimi_moon.draft_ar_norm(
++            hidden_states,
++            residual,
++            norm.weight,
++            float(norm.variance_epsilon),
++            parity,
++        )
++    # KIMI_OPT_33_DSPARK_UNICAST_AR_BODY: reuse TargetModel's 1-wave Lamport Two-Shot _WideHiddenAr!
++    if (
++        _DSPARK_UNICAST_AR
++        and hidden_states.dtype == torch.bfloat16
++        and hidden_states.ndim == 2
++        and hidden_states.shape[1] == 7168
++        and hidden_states.is_contiguous()
++    ):
++        from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.moe import wide as _w33_wide
++        _har = getattr(_w33_wide, "_GLOBAL_WIDE_HIDDEN_AR", None)
++        if _har is not None and hidden_states.shape[0] in _har.kernels:
++            _red = _har.run(hidden_states, parity)
++            return norm(_red, residual)
++    from vllm.distributed import (
++        get_tensor_model_parallel_world_size,
++        tensor_model_parallel_all_reduce,
++    )
++    from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
++        _AR_RESIDUAL_RMS_NORM,
++        _can_use_flashinfer,
++        flashinfer_trtllm_fused_allreduce_norm,
++    )
++
++    tp_size = get_tensor_model_parallel_world_size()
++    if (
++        flashinfer_trtllm_fused_allreduce_norm is not None
++        and residual.is_contiguous()
++    ):
++        ok, max_token_num = _can_use_flashinfer(hidden_states, tp_size)
++        if ok:
++            norm_out = torch.empty_like(hidden_states)
++            flashinfer_trtllm_fused_allreduce_norm(
++                allreduce_in=hidden_states,
++                residual=residual,
++                rms_gamma=norm.weight,
++                rms_eps=norm.variance_epsilon,
++                world_size=tp_size,
++                weight_bias=0.0,
++                launch_with_pdl=True,
++                fp32_acc=True,
++                max_token_num=max_token_num,
++                pattern_code=_AR_RESIDUAL_RMS_NORM,
++                norm_out=norm_out,
++            )
++            return norm_out, hidden_states
++    reduced = tensor_model_parallel_all_reduce(hidden_states)
++    return norm(reduced, residual)
+ 
+ 
+ def _is_mxfp8_linear(layer: nn.Module) -> bool:
+@@ -409,15 +476,11 @@
+         hidden_states: torch.Tensor,
+         residual: torch.Tensor | None,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+-        # KIMI_OPT_13_DFLASH_LAYER_ARNORM: fused UnicastSlab ArNorm + PDL weight prefetch!
++        # KIMI_OPT_13_DFLASH_LAYER_ARNORM + KIMI_OPT_27_DFLASH_LAYER_AR_BODY: UnicastSlab <=40, FI 2-shot >4MiB, zero-clone CAR <=4MiB!
+         if getattr(self, "_kimi_ar_norm", False):
+             if residual is not None:
+-                hidden_states, residual = torch.ops.kimi_moon.draft_ar_norm(
+-                    hidden_states,
+-                    residual,
+-                    self.input_layernorm.weight,
+-                    float(self.input_layernorm.variance_epsilon),
+-                    1,
++                hidden_states, residual = _dspark_ar_norm(
++                    hidden_states, residual, self.input_layernorm, 1
+                 )
+             else:
+                 residual = hidden_states
+@@ -428,12 +491,8 @@
+                 hidden_states=hidden_states,
+             )
+ 
+-            hidden_states, residual = torch.ops.kimi_moon.draft_ar_norm(
+-                hidden_states,
+-                residual,
+-                self.post_attention_layernorm.weight,
+-                float(self.post_attention_layernorm.variance_epsilon),
+-                0,
++            hidden_states, residual = _dspark_ar_norm(
++                hidden_states, residual, self.post_attention_layernorm, 0
+             )
+             hidden_states = self.mlp(hidden_states)
+             return hidden_states, residual
+@@ -874,14 +933,10 @@
+                 hidden_states=hidden_states,
+                 residual=residual,
+             )
+-        # KIMI_OPT_13_DFLASH_FINAL_ARNORM
++        # KIMI_OPT_13_DFLASH_FINAL_ARNORM + KIMI_OPT_27_DFLASH_FINAL_AR_BODY
+         if getattr(self, "_kimi_ar_norm", False) and residual is not None:
+-            hidden_states, _ = torch.ops.kimi_moon.draft_ar_norm(
+-                hidden_states,
+-                residual,
+-                self.norm.weight,
+-                float(self.norm.variance_epsilon),
+-                1,
++            hidden_states, _ = _dspark_ar_norm(
++                hidden_states, residual, self.norm, 1
+             )
+         else:
+             hidden_states, _ = self.norm(hidden_states, residual)
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/cutedsl/moe/wide.py
+@@ -94,6 +94,1007 @@
+ SHARED = "65-1024:front"
+ BESIDE_GRID = 144
+ _WIDE_TAIL_OVERLAP_UP = __import__("os").environ.get("VLLM_KIMI_K3_WIDE_TAIL_OVERLAP_UP", "0") == "1"  # KIMI_OPT_22_WIDE_TAIL_OVERLAP_UP_FLAG
++# ==============================================================================
++# KIMI_OPT_28_LATENT_ARNORM_KERNELS: 3-stage strict-DAG Lamport Two-Shot AR+RMSNorm ([B, 3584])
++# ==============================================================================
++_WIDE_LATENT_ARNORM = __import__("os").environ.get("VLLM_KIMI_K3_WIDE_LATENT_ARNORM", "0") == "1"
++_WIDE_LATENT_ARNORM_MIN_B = int(__import__("os").environ.get("VLLM_KIMI_K3_WIDE_LATENT_ARNORM_MIN_B", "256"))
++# ==============================================================================
++# KIMI_OPT_29_WIDE_HIDDEN_AR_KERNELS: 3-stage strict-DAG Lamport Two-Shot AR ([B, 7168])
++# ==============================================================================
++_WIDE_HIDDEN_AR = __import__("os").environ.get("VLLM_KIMI_K3_WIDE_HIDDEN_AR", "0") == "1"
++_GLOBAL_WIDE_HIDDEN_AR = None  # KIMI_OPT_33_GLOBAL_HIDDEN_AR_SLOT
++_WIDE_HIDDEN_AR_MIN_B = int(__import__("os").environ.get("VLLM_KIMI_K3_WIDE_HIDDEN_AR_MIN_B", "80"))
++_WIDE_HIDDEN_AR_MAX_B = int(__import__("os").environ.get("VLLM_KIMI_K3_WIDE_HIDDEN_AR_MAX_B", "512"))
++# ==============================================================================
++# KIMI_OPT_30_TRTLLM_SHARDED_FRONT_KERNELS: 1/8 sharded front + Unicast gather for TRTLLM MoE
++# ==============================================================================
++_TRTLLM_SHARDED_FRONT = __import__("os").environ.get("VLLM_KIMI_K3_TRTLLM_SHARDED_FRONT", "0") == "1"
++_TRTLLM_SHARDED_FRONT_MIN_B = int(__import__("os").environ.get("VLLM_KIMI_K3_TRTLLM_SHARDED_FRONT_MIN_B", "160"))
++_TRTLLM_SHARDED_FRONT_MAX_B = int(__import__("os").environ.get("VLLM_KIMI_K3_TRTLLM_SHARDED_FRONT_MAX_B", "512"))
++_W30_SENT = 0x80000000
++
++
++@cute.jit
++def _w30_clean_word(w):
++    r = cutlass.Uint32(w)
++    if r == cutlass.Uint32(_W30_SENT):
++        r = cutlass.Uint32(0)
++    return r
++
++
++class _TrtllmFrontPush:
++    """Stage 0: zero-incast self-last ring push of 1/8 FP32 front [B, 560] -> mailbox_peers[0, t, :]."""
++
++    def __init__(self, batch: int, num_experts: int):
++        assert num_experts % 4 == 0 and num_experts <= 896
++        self.batch = batch
++        self.num_experts = num_experts
++
++    @cute.jit
++    def __call__(self, front, peers, rank, s):
++        launch(self.kernel, (front, peers, rank, s), self.batch, 96)
++
++    @cute.kernel
++    def kernel(self, args):
++        front, peers, rank = args
++        tid = cute.arch.thread_idx()[0]
++        token = cute.arch.block_idx()[0]
++        cute.arch.griddepcontrol_wait()
++        row_bf16 = cutlass.Int64(token) * cutlass.Int64(3584 + 1792)
++        src = front.iterator + token * 560
++        if tid < 28:
++            # 28 threads * 4 FP32 = 112 router logits owned by this rank
++            global_e = rank * cutlass.Int32(112) + cutlass.Int32(4 * tid)
++            if global_e < cutlass.Int32(self.num_experts):
++                got = load_words(src + 4 * tid, count=4, mutable=True, cache_policy="cs")
++                cleaned = tuple(_w30_clean_word(got[i]) for i in range(4))
++                col_bf16 = cutlass.Int64(3584) + cutlass.Int64(2) * cutlass.Int64(global_e)
++                off = (row_bf16 + col_bf16) * cutlass.Int64(2)
++                for q in cutlass.range_constexpr(8):
++                    dst = (rank + cutlass.Int32(1 + q)) % cutlass.Int32(8)
++                    _w29_store_relaxed(peers[dst] + off, cleaned)
++        elif tid < 84:
++            # 56 threads * 8 FP32 -> 4 BF16x2 = 448 BF16 latent cols owned by this rank
++            frag = tid - 28
++            lat_src = src + 112 + 8 * frag
++            v0 = load_words(lat_src, count=4, mutable=True, cache_policy="cs")
++            v1 = load_words(lat_src + 4, count=4, mutable=True, cache_policy="cs")
++            p0 = _w30_clean_word(_w29_bf16x2(bits_float(v0[0]), bits_float(v0[1])))
++            p1 = _w30_clean_word(_w29_bf16x2(bits_float(v0[2]), bits_float(v0[3])))
++            p2 = _w30_clean_word(_w29_bf16x2(bits_float(v1[0]), bits_float(v1[1])))
++            p3 = _w30_clean_word(_w29_bf16x2(bits_float(v1[2]), bits_float(v1[3])))
++            packed = (p0, p1, p2, p3)
++            col_bf16 = cutlass.Int64(rank) * cutlass.Int64(448) + cutlass.Int64(8 * frag)
++            off = (row_bf16 + col_bf16) * cutlass.Int64(2)
++            for q in cutlass.range_constexpr(8):
++                dst = (rank + cutlass.Int32(1 + q)) % cutlass.Int32(8)
++                _w29_store_relaxed(peers[dst] + off, packed)
++        cute.arch.griddepcontrol_launch_dependents()
++
++
++class _TrtllmFrontGather:
++    """Stage 1: 224-thread (7-warp) parallel poll + strong rearm -> contiguous latent [B, 3584] + logits [B, E]."""
++
++    def __init__(self, batch: int, num_experts: int):
++        assert num_experts % 4 == 0 and num_experts <= 896
++        self.batch = batch
++        self.num_experts = num_experts
++        self.logit_chunks = num_experts // 4
++
++    @cute.jit
++    def __call__(self, mailbox, latent, logits, s):
++        launch(self.kernel, (mailbox, latent, logits, s), self.batch, 224)
++
++    @cute.kernel
++    def kernel(self, args):
++        mailbox, latent, logits = args
++        tid = cute.arch.thread_idx()[0]
++        token = cute.arch.block_idx()[0]
++        cute.arch.griddepcontrol_wait()
++        s0 = _w29_at(mailbox, 0, token, tid * 8)
++        s1 = _w29_at(mailbox, 0, token, (tid + 224) * 8)
++        w0 = _w29_load_volatile(s0, count=4)
++        w1 = _w29_load_volatile(s1, count=4)
++        if tid < self.logit_chunks:
++            sl = _w29_at(mailbox, 0, token, 3584 + tid * 8)
++            wl = _w29_load_volatile(sl, count=4)
++            while not _w29_published(wl):
++                wl = _w29_load_volatile(sl, count=4)
++            _w29_store_relaxed(sl, (cutlass.Uint32(_W30_SENT),) * 4)
++            store_words(logits.iterator + token * self.num_experts + tid * 4, wl)
++        while not _w29_published(w0):
++            w0 = _w29_load_volatile(s0, count=4)
++        _w29_store_relaxed(s0, (cutlass.Uint32(_W30_SENT),) * 4)
++        store_words(latent.iterator + token * 3584 + tid * 8, w0)
++        while not _w29_published(w1):
++            w1 = _w29_load_volatile(s1, count=4)
++        _w29_store_relaxed(s1, (cutlass.Uint32(_W30_SENT),) * 4)
++        store_words(latent.iterator + token * 3584 + (tid + 224) * 8, w1)
++        cute.arch.griddepcontrol_launch_dependents()
++
++
++@functools.cache
++def _compile_trtllm_sharded_front(batch: int, num_experts: int, rows: int, device: int):
++    i64, i32, f32 = cutlass.Int64, cutlass.Int32, cutlass.Float32
++    s = make_fake_stream()
++    with torch.accelerator.device_index(device):
++        k_push = cute.compile(
++            _TrtllmFrontPush(batch, num_experts),
++            fake((batch, 560), None, f32),
++            fake((8,), (1,), i64, 8),
++            i32(0),
++            s,
++        )
++        k_gather = cute.compile(
++            _TrtllmFrontGather(batch, num_experts),
++            fake((1, rows, 3584 + 1792)),
++            fake((batch, 3584)),
++            fake((batch, num_experts), None, f32),
++            s,
++        )
++    return k_push, k_gather
++
++_HIDDEN_PAIR_SENT = 0x80000000
++_HIDDEN_SENT_I32 = -0x80000000
++
++from ..common.primitives import (
++    add_rn as _w29_add_rn,
++    at as _w29_at,
++    bf16x2 as _w29_bf16x2,
++    load_volatile as _w29_load_volatile,
++    published as _w29_published,
++    store_relaxed as _w29_store_relaxed,
++)
++
++
++@cute.jit
++def _w29_clean_pair(w):
++    r = cutlass.Uint32(w)
++    if r == cutlass.Uint32(_HIDDEN_PAIR_SENT):
++        r = cutlass.Uint32(0)
++    return r
++
++
++class _HiddenRsPush:
++    """Stage 0: zero-incast self-last ring push of inp[t, 7168] -> rs_peers[owner][parity, rank, local_row]."""
++
++    def __init__(self, batch: int, batch_owned: int, cap_owned: int, slices: int = 2):
++        assert 7168 % (slices * 8) == 0
++        self.batch, self.batch_owned, self.cap_owned = batch, batch_owned, cap_owned
++        self.slices = slices
++        self.slice_elems = 7168 // slices
++        self.threads = self.slice_elems // 8
++
++    @cute.jit
++    def __call__(self, inp, rs_peers, rank, s):
++        launch(
++            self.kernel,
++            (inp, rs_peers, rank, s),
++            8 * self.batch_owned * self.slices,
++            self.threads,
++        )
++
++    @cute.kernel
++    def kernel(self, args):
++        inp, rs_peers, rank = args
++        tid = cute.arch.thread_idx()[0]
++        cta = cute.arch.block_idx()[0]
++        cute.arch.griddepcontrol_wait()
++        stride = self.batch_owned * self.slices
++        q = cta // stride
++        rem = cta - q * stride
++        local_row = rem // self.slices
++        c = rem - local_row * self.slices
++        owner = (rank + cutlass.Int32(1) + q) % cutlass.Int32(8)
++        t = local_row * cutlass.Int32(8) + owner
++        if t < self.batch:
++            col = c * self.slice_elems + tid * 8
++            got = load_words(
++                inp.iterator + t * 7168 + col,
++                count=4,
++                mutable=True,
++                cache_policy="cs",
++            )
++            cleaned = tuple(_w29_clean_pair(got[i]) for i in range(4))
++            dst_idx = (
++                cutlass.Int64(rank) * cutlass.Int64(self.cap_owned)
++                + cutlass.Int64(local_row)
++            ) * cutlass.Int64(7168) + cutlass.Int64(col)
++            _w29_store_relaxed(rs_peers[owner] + dst_idx * cutlass.Int64(2), cleaned)
++        cute.arch.griddepcontrol_launch_dependents()
++
++
++class _HiddenReducePush:
++    """Stage 1: poll 8 shards of owned row t, FP32 reduce -> BF16 -> ring-push 7 peers FIRST + store local."""
++
++    def __init__(self, batch: int, batch_owned: int, slices: int):
++        assert 7168 % (slices * 8) == 0
++        self.batch, self.batch_owned, self.slices = batch, batch_owned, slices
++        self.slice_elems = 7168 // slices
++        self.threads = self.slice_elems // 8
++
++    @cute.jit
++    def __call__(self, rs_buf, out, ag_peers, rank, s):
++        launch(
++            self.kernel,
++            (rs_buf, out, ag_peers, rank, s),
++            self.batch_owned * self.slices,
++            self.threads,
++        )
++
++    @cute.kernel
++    def kernel(self, args):
++        rs_buf, out, ag_peers, rank = args
++        tid = cute.arch.thread_idx()[0]
++        cta = cute.arch.block_idx()[0]
++        cute.arch.griddepcontrol_wait()
++        local_row = cta // self.slices
++        c = cta - local_row * self.slices
++        t = local_row * cutlass.Int32(8) + rank
++        if t < self.batch:
++            col = c * self.slice_elems + tid * 8
++            sources = [_w29_at(rs_buf, s, local_row, col) for s in range(8)]
++            loads = [_w29_load_volatile(src, count=4) for src in sources]
++            raw = cute.make_rmem_tensor((8, 4), cutlass.Uint32)
++            for s in cutlass.range_constexpr(8):
++                w = loads[s]
++                while not _w29_published(w):
++                    w = _w29_load_volatile(sources[s], count=4)
++                _w29_store_relaxed(sources[s], (cutlass.Uint32(_HIDDEN_PAIR_SENT),) * 4)
++                for e in cutlass.range_constexpr(4):
++                    raw[s, e] = w[e]
++            out_words = []
++            for e in cutlass.range_constexpr(4):
++                lo, hi = unpack_bf16(raw[0, e])
++                for s in cutlass.range_constexpr(1, 8):
++                    a, b = unpack_bf16(raw[s, e])
++                    lo, hi = _w29_add_rn(lo, a), _w29_add_rn(hi, b)
++                out_words.append(_w29_clean_pair(_w29_bf16x2(lo, hi)))
++            out_t = tuple(out_words)
++            ag_off = (cutlass.Int64(t) * cutlass.Int64(7168) + cutlass.Int64(col)) * cutlass.Int64(2)
++            for s in cutlass.range_constexpr(7):
++                dst_rank = (rank + cutlass.Int32(1 + s)) % cutlass.Int32(8)
++                _w29_store_relaxed(ag_peers[dst_rank] + ag_off, out_t)
++            store_words(out.iterator + t * 7168 + col, out_t)
++        cute.arch.griddepcontrol_launch_dependents()
++
++
++class _HiddenAgPoll:
++    """Stage 2: poll 7/8 remote reduced rows in exact reverse-ring arrival order -> rearm -> store out."""
++
++    def __init__(self, batch: int, batch_owned: int, slices: int = 2):
++        assert 7168 % (slices * 8) == 0
++        self.batch, self.batch_owned, self.slices = batch, batch_owned, slices
++        self.slice_elems = 7168 // slices
++        self.threads = self.slice_elems // 8
++
++    @cute.jit
++    def __call__(self, ag_buf, out, rank, s):
++        launch(
++            self.kernel,
++            (ag_buf, out, rank, s),
++            7 * self.batch_owned * self.slices,
++            self.threads,
++        )
++
++    @cute.kernel
++    def kernel(self, args):
++        ag_buf, out, rank = args
++        tid = cute.arch.thread_idx()[0]
++        cta = cute.arch.block_idx()[0]
++        cute.arch.griddepcontrol_wait()
++        stride = self.batch_owned * self.slices
++        g = cta // stride
++        rem = cta - g * stride
++        local_row = rem // self.slices
++        c = rem - local_row * self.slices
++        src_rank = (rank + cutlass.Int32(7) - g) % cutlass.Int32(8)
++        t = local_row * cutlass.Int32(8) + src_rank
++        if t < self.batch:
++            col = c * self.slice_elems + tid * 8
++            src = _w29_at(ag_buf, t, col)
++            words = _w29_load_volatile(src, count=4)
++            while not _w29_published(words):
++                words = _w29_load_volatile(src, count=4)
++            _w29_store_relaxed(src, (cutlass.Uint32(_HIDDEN_PAIR_SENT),) * 4)
++            store_words(out.iterator + t * 7168 + col, words)
++        cute.arch.griddepcontrol_launch_dependents()
++
++
++@functools.cache
++def _compile_hidden_ar(batch: int, cap_owned: int, cap: int, device: int):
++    i64, i32 = cutlass.Int64, cutlass.Int32
++    batch_owned = (batch + 7) // 8
++    c1 = 14 if batch <= 128 else 7
++    s = make_fake_stream()
++    with torch.accelerator.device_index(device):
++        # KIMI_OPT_32_COMPILE_HIDDEN_AR_1WAVE: use 224-thr 4x-ILP single-wave Stage 0 & Stage 2 for B >= 256
++        _k0_fn = (
++            _HiddenRsPush1W(batch, batch_owned, cap_owned)
++            if (_WIDE_HIDDEN_AR_1WAVE and batch >= 256)
++            else _HiddenRsPush(batch, batch_owned, cap_owned, 2)
++        )
++        _k2_fn = (
++            _HiddenAgPoll1W(batch, batch_owned)
++            if (_WIDE_HIDDEN_AR_1WAVE and batch >= 256)
++            else _HiddenAgPoll(batch, batch_owned, 2)
++        )
++        k0 = cute.compile(
++            _k0_fn,
++            fake((batch, 7168)),
++            fake((8,), (1,), i64, 8),
++            i32(0),
++            s,
++        )
++        k1 = cute.compile(
++            _HiddenReducePush(batch, batch_owned, c1),
++            fake((8, cap_owned, 7168)),
++            fake((batch, 7168)),
++            fake((8,), (1,), i64, 8),
++            i32(0),
++            s,
++        )
++        k2 = cute.compile(
++            _k2_fn,
++            fake((cap, 7168)),
++            fake((batch, 7168)),
++            i32(0),
++            s,
++        )
++    return k0, k1, k2
++
++# ==============================================================================
++# KIMI_OPT_31_HIDDEN_AR_FUSE_UP_KERNELS: fused shared[:, rank*896:(rank+1)*896] += up_out in Stage 0
++# ==============================================================================
++_WIDE_HIDDEN_AR_FUSE_UP = __import__("os").environ.get("VLLM_KIMI_K3_WIDE_HIDDEN_AR_FUSE_UP", "0") == "1"
++# ==============================================================================
++# ==============================================================================
++_WIDE_HIDDEN_AR_1WAVE = __import__("os").environ.get("VLLM_KIMI_K3_WIDE_HIDDEN_AR_1WAVE", "0") == "1"
++
++
++class _HiddenRsPush1W:
++    """Single-wave 224-thr 4x-ILP Stage 0: 1 CTA per full [7168] row (512 CTAs at B=510 <= 1332 cap)."""
++
++    def __init__(self, batch: int, batch_owned: int, cap_owned: int):
++        self.batch, self.batch_owned, self.cap_owned = batch, batch_owned, cap_owned
++
++    @cute.jit
++    def __call__(self, inp, rs_peers, rank, s):
++        launch(self.kernel, (inp, rs_peers, rank, s), 8 * self.batch_owned, 224)
++
++    @cute.kernel
++    def kernel(self, args):
++        inp, rs_peers, rank = args
++        tid = cute.arch.thread_idx()[0]
++        cta = cute.arch.block_idx()[0]
++        cute.arch.griddepcontrol_wait()
++        q = cta // self.batch_owned
++        local_row = cta - q * self.batch_owned
++        owner = (rank + cutlass.Int32(1) + q) % cutlass.Int32(8)
++        t = local_row * cutlass.Int32(8) + owner
++        if t < self.batch:
++            peer_base = rs_peers[owner] + (
++                (cutlass.Int64(rank) * cutlass.Int64(self.cap_owned) + cutlass.Int64(local_row))
++                * cutlass.Int64(7168)
++            ) * cutlass.Int64(2)
++            row_base = inp.iterator + t * 7168
++            # Issue all 4 ld.global.cs.v4 in flight together (4x MLP)
++            g0 = load_words(row_base + tid * 8, count=4, mutable=True, cache_policy="cs")
++            g1 = load_words(row_base + (1792 + tid * 8), count=4, mutable=True, cache_policy="cs")
++            g2 = load_words(row_base + (3584 + tid * 8), count=4, mutable=True, cache_policy="cs")
++            g3 = load_words(row_base + (5376 + tid * 8), count=4, mutable=True, cache_policy="cs")
++            _w29_store_relaxed(
++                peer_base + cutlass.Int64(tid * 8) * cutlass.Int64(2),
++                tuple(_w29_clean_pair(g0[i]) for i in range(4)),
++            )
++            _w29_store_relaxed(
++                peer_base + cutlass.Int64(1792 + tid * 8) * cutlass.Int64(2),
++                tuple(_w29_clean_pair(g1[i]) for i in range(4)),
++            )
++            _w29_store_relaxed(
++                peer_base + cutlass.Int64(3584 + tid * 8) * cutlass.Int64(2),
++                tuple(_w29_clean_pair(g2[i]) for i in range(4)),
++            )
++            _w29_store_relaxed(
++                peer_base + cutlass.Int64(5376 + tid * 8) * cutlass.Int64(2),
++                tuple(_w29_clean_pair(g3[i]) for i in range(4)),
++            )
++        cute.arch.griddepcontrol_launch_dependents()
++
++
++class _HiddenRsPushWithUp1W:
++    """Single-wave 224-thr 4x-ILP Stage 0 with fused shared[:, rank*896:(rank+1)*896] += up_out."""
++
++    def __init__(self, batch: int, batch_owned: int, cap_owned: int):
++        self.batch, self.batch_owned, self.cap_owned = batch, batch_owned, cap_owned
++
++    @cute.jit
++    def __call__(self, shared, up_out, rs_peers, rank, s):
++        launch(self.kernel, (shared, up_out, rs_peers, rank, s), 8 * self.batch_owned, 224)
++
++    @cute.kernel
++    def kernel(self, args):
++        shared, up_out, rs_peers, rank = args
++        tid = cute.arch.thread_idx()[0]
++        cta = cute.arch.block_idx()[0]
++        cute.arch.griddepcontrol_wait()
++        q = cta // self.batch_owned
++        local_row = cta - q * self.batch_owned
++        owner = (rank + cutlass.Int32(1) + q) % cutlass.Int32(8)
++        t = local_row * cutlass.Int32(8) + owner
++        if t < self.batch:
++            peer_base = rs_peers[owner] + (
++                (cutlass.Int64(rank) * cutlass.Int64(self.cap_owned) + cutlass.Int64(local_row))
++                * cutlass.Int64(7168)
++            ) * cutlass.Int64(2)
++            row_base = shared.iterator + t * 7168
++            up_base = up_out.iterator + t * 896
++            start_col = rank * cutlass.Int32(896)
++            end_col = start_col + cutlass.Int32(896)
++            # Issue all 4 shared loads in flight first
++            g0 = load_words(row_base + tid * 8, count=4, mutable=True, cache_policy="cs")
++            g1 = load_words(row_base + (1792 + tid * 8), count=4, mutable=True, cache_policy="cs")
++            g2 = load_words(row_base + (3584 + tid * 8), count=4, mutable=True, cache_policy="cs")
++            g3 = load_words(row_base + (5376 + tid * 8), count=4, mutable=True, cache_policy="cs")
++            gs = (g0, g1, g2, g3)
++            for k in cutlass.range_constexpr(4):
++                col = cutlass.Int32(k * 1792) + tid * cutlass.Int32(8)
++                got = gs[k]
++                out_w = cute.make_rmem_tensor(4, cutlass.Uint32)
++                if col >= start_col and col < end_col:
++                    ug = load_words(
++                        up_base + (col - start_col),
++                        count=4,
++                        mutable=True,
++                        cache_policy="cs",
++                    )
++                    for i in cutlass.range_constexpr(4):
++                        s0, s1 = unpack_bf16(got[i])
++                        u0, u1 = unpack_bf16(ug[i])
++                        out_w[i] = _w29_clean_pair(
++                            _w29_bf16x2(_w29_add_rn(s0, u0), _w29_add_rn(s1, u1))
++                        )
++                else:
++                    for i in cutlass.range_constexpr(4):
++                        out_w[i] = _w29_clean_pair(got[i])
++                _w29_store_relaxed(
++                    peer_base + cutlass.Int64(col) * cutlass.Int64(2),
++                    (out_w[0], out_w[1], out_w[2], out_w[3]),
++                )
++        cute.arch.griddepcontrol_launch_dependents()
++
++
++class _HiddenAgPoll1W:
++    """Single-wave 224-thr 4x-ILP Stage 2: ALL 448 CTAs resident from Cycle 0, 4 parallel load_volatile."""
++
++    def __init__(self, batch: int, batch_owned: int):
++        self.batch, self.batch_owned = batch, batch_owned
++
++    @cute.jit
++    def __call__(self, ag_buf, out, rank, s):
++        launch(self.kernel, (ag_buf, out, rank, s), 7 * self.batch_owned, 224)
++
++    @cute.kernel
++    def kernel(self, args):
++        ag_buf, out, rank = args
++        tid = cute.arch.thread_idx()[0]
++        cta = cute.arch.block_idx()[0]
++        cute.arch.griddepcontrol_wait()
++        g = cta // self.batch_owned
++        local_row = cta - g * self.batch_owned
++        src_rank = (rank + cutlass.Int32(7) - g) % cutlass.Int32(8)
++        t = local_row * cutlass.Int32(8) + src_rank
++        if t < self.batch:
++            s0 = _w29_at(ag_buf, t, tid * 8)
++            s1 = _w29_at(ag_buf, t, 1792 + tid * 8)
++            s2 = _w29_at(ag_buf, t, 3584 + tid * 8)
++            s3 = _w29_at(ag_buf, t, 5376 + tid * 8)
++            # Issue ALL 4 volatile polls in flight together!
++            w0 = _w29_load_volatile(s0, count=4)
++            w1 = _w29_load_volatile(s1, count=4)
++            w2 = _w29_load_volatile(s2, count=4)
++            w3 = _w29_load_volatile(s3, count=4)
++            sent4 = (cutlass.Uint32(_HIDDEN_PAIR_SENT),) * 4
++            out_row = out.iterator + t * 7168
++            while not _w29_published(w0):
++                w0 = _w29_load_volatile(s0, count=4)
++            _w29_store_relaxed(s0, sent4)
++            store_words(out_row + tid * 8, w0)
++            while not _w29_published(w1):
++                w1 = _w29_load_volatile(s1, count=4)
++            _w29_store_relaxed(s1, sent4)
++            store_words(out_row + (1792 + tid * 8), w1)
++            while not _w29_published(w2):
++                w2 = _w29_load_volatile(s2, count=4)
++            _w29_store_relaxed(s2, sent4)
++            store_words(out_row + (3584 + tid * 8), w2)
++            while not _w29_published(w3):
++                w3 = _w29_load_volatile(s3, count=4)
++            _w29_store_relaxed(s3, sent4)
++            store_words(out_row + (5376 + tid * 8), w3)
++        cute.arch.griddepcontrol_launch_dependents()
++
++
++class _HiddenRsPushWithUp:
++    """Stage 0 variant: adds up_out[t, 896] into shared[t, rank*896:(rank+1)*896] in registers & pushes."""
++
++    def __init__(self, batch: int, batch_owned: int, cap_owned: int, slices: int = 2):
++        assert 7168 % (slices * 8) == 0
++        self.batch, self.batch_owned, self.cap_owned = batch, batch_owned, cap_owned
++        self.slices = slices
++        self.slice_elems = 7168 // slices
++        self.threads = self.slice_elems // 8
++
++    @cute.jit
++    def __call__(self, shared, up_out, rs_peers, rank, s):
++        launch(
++            self.kernel,
++            (shared, up_out, rs_peers, rank, s),
++            8 * self.batch_owned * self.slices,
++            self.threads,
++        )
++
++    @cute.kernel
++    def kernel(self, args):
++        shared, up_out, rs_peers, rank = args
++        tid = cute.arch.thread_idx()[0]
++        cta = cute.arch.block_idx()[0]
++        cute.arch.griddepcontrol_wait()
++        stride = self.batch_owned * self.slices
++        q = cta // stride
++        rem = cta - q * stride
++        local_row = rem // self.slices
++        c = rem - local_row * self.slices
++        owner = (rank + cutlass.Int32(1) + q) % cutlass.Int32(8)
++        t = local_row * cutlass.Int32(8) + owner
++        if t < self.batch:
++            col = c * self.slice_elems + tid * 8
++            got = load_words(
++                shared.iterator + t * 7168 + col,
++                count=4,
++                mutable=True,
++                cache_policy="cs",
++            )
++            start_col = rank * cutlass.Int32(896)
++            end_col = start_col + cutlass.Int32(896)
++            out_w = cute.make_rmem_tensor(4, cutlass.Uint32)
++            if col >= start_col and col < end_col:
++                up_col = col - start_col
++                ug = load_words(
++                    up_out.iterator + t * 896 + up_col,
++                    count=4,
++                    mutable=True,
++                    cache_policy="cs",
++                )
++                for i in cutlass.range_constexpr(4):
++                    s0, s1 = unpack_bf16(got[i])
++                    u0, u1 = unpack_bf16(ug[i])
++                    out_w[i] = _w29_clean_pair(
++                        _w29_bf16x2(_w29_add_rn(s0, u0), _w29_add_rn(s1, u1))
++                    )
++            else:
++                for i in cutlass.range_constexpr(4):
++                    out_w[i] = _w29_clean_pair(got[i])
++            cleaned = (out_w[0], out_w[1], out_w[2], out_w[3])
++            dst_idx = (
++                cutlass.Int64(rank) * cutlass.Int64(self.cap_owned)
++                + cutlass.Int64(local_row)
++            ) * cutlass.Int64(7168) + cutlass.Int64(col)
++            _w29_store_relaxed(rs_peers[owner] + dst_idx * cutlass.Int64(2), cleaned)
++        cute.arch.griddepcontrol_launch_dependents()
++
++
++@functools.cache
++def _compile_hidden_rs_push_with_up(batch: int, cap_owned: int, device: int):
++    i64, i32 = cutlass.Int64, cutlass.Int32
++    batch_owned = (batch + 7) // 8
++    s = make_fake_stream()
++    with torch.accelerator.device_index(device):
++        # KIMI_OPT_32_COMPILE_HIDDEN_UP_1WAVE
++        _fn = (
++            _HiddenRsPushWithUp1W(batch, batch_owned, cap_owned)
++            if (_WIDE_HIDDEN_AR_1WAVE and batch >= 256)
++            else _HiddenRsPushWithUp(batch, batch_owned, cap_owned, 2)
++        )
++        return cute.compile(
++            _fn,
++            fake((batch, 7168)),
++            fake((batch, 896)),
++            fake((8,), (1,), i64, 8),
++            i32(0),
++            s,
++        )
++
++
++class _WideHiddenAr:
++    """2-parity UnicastSlab Two-Shot AllReduce for [B, 7168] (parity 0 = Attn o_proj, parity 1 = MLP)."""
++
++    def __init__(self, group, device, tp: int, rank: int, batches, cap: int):
++        from ... import symm as _symm
++
++        assert tp == 8 and cap > 0
++        if not _symm.unicast_spec_enabled():
++            raise RuntimeError(
++                "WideMoE unicast collective requires VLLM_KIMI_K3_SPEC_UNICAST=1"
++            )
++        self.device, self.rank, self.cap = device, rank, cap
++        self.max_owned = (cap + 7) // 8
++        self.rs_buf, _, _ = _symm.alloc_multicast_buffer(
++            (2, 8, self.max_owned, 7168),
++            torch.bfloat16,
++            device,
++            group,
++            "WideMoE hidden AR RS",
++        )
++        self.ag_buf, _, _ = _symm.alloc_multicast_buffer(
++            (2, cap, 7168),
++            torch.bfloat16,
++            device,
++            group,
++            "WideMoE hidden AR AG",
++        )
++        st = getattr(_symm, "_UNICAST_SLAB_STATE", None)
++        if st is None:
++            raise RuntimeError(
++                "WideMoE unicast collective requires an initialized unicast symmetric slab"
++            )
++        slab_ptrs = [int(p) for p in st["handle"].buffer_ptrs]
++        base = st["base"]
++        rs_off = int(self.rs_buf.data_ptr()) - base
++        ag_off = int(self.ag_buf.data_ptr()) - base
++        rs_par_bytes = self.rs_buf[0].numel() * 2
++        ag_par_bytes = self.ag_buf[0].numel() * 2
++        self.rs_peers = torch.tensor(
++            [[p + rs_off + par * rs_par_bytes for p in slab_ptrs] for par in range(2)],
++            dtype=torch.int64,
++            device=device,
++        )
++        self.ag_peers = torch.tensor(
++            [[p + ag_off + par * ag_par_bytes for p in slab_ptrs] for par in range(2)],
++            dtype=torch.int64,
++            device=device,
++        )
++        for t in (self.rs_buf, self.ag_buf):
++            t.view(torch.int32).fill_(_HIDDEN_SENT_I32)
++        torch.accelerator.synchronize(device)
++        torch.distributed.barrier(group=group)
++        self.kernels = {}
++        self.kernels_up = {}
++        dev = device.index
++        for b in batches:
++            if _WIDE_HIDDEN_AR_MIN_B <= b <= _WIDE_HIDDEN_AR_MAX_B:
++                self.kernels[b] = _compile_hidden_ar(b, self.max_owned, cap, dev)
++                # KIMI_OPT_31_HIDDEN_AR_INIT_UP: compile fused Stage 0 with up_out add for MoE tail
++                if _WIDE_HIDDEN_AR_FUSE_UP and b >= 256:
++                    self.kernels_up[b] = _compile_hidden_rs_push_with_up(b, self.max_owned, dev)
++
++    def run(self, inp: torch.Tensor, parity: int) -> torch.Tensor:
++        b = inp.shape[0]
++        k0, k1, k2 = self.kernels[b]
++        # Fresh out tensor (0-cost static CUDA-graph pool pointer): safe against AttnRes
++        # `is_block_write_layer` aliasing `prefix_sum = hidden_states` across layers!
++        out = torch.empty_like(inp)
++        s = stream(self.device)
++        r = cutlass.Int32(self.rank)
++        k0(to_cute(inp), to_cute(self.rs_peers[parity]), r, s)
++        k1(to_cute(self.rs_buf[parity]), to_cute(out), to_cute(self.ag_peers[parity]), r, s)
++        k2(to_cute(self.ag_buf[parity]), to_cute(out), r, s)
++        return out
++
++    def run_with_up(self, shared: torch.Tensor, up_out: torch.Tensor, parity: int) -> torch.Tensor:
++        # KIMI_OPT_31_HIDDEN_AR_RUN_WITH_UP: fused shared[:, rank*896:(rank+1)*896] += up_out + Two-Shot AR
++        b = shared.shape[0]
++        _, k1, k2 = self.kernels[b]
++        k0_up = self.kernels_up[b]
++        out = torch.empty_like(shared)
++        s = stream(self.device)
++        r = cutlass.Int32(self.rank)
++        k0_up(to_cute(shared), to_cute(up_out), to_cute(self.rs_peers[parity]), r, s)
++        k1(to_cute(self.rs_buf[parity]), to_cute(out), to_cute(self.ag_peers[parity]), r, s)
++        k2(to_cute(self.ag_buf[parity]), to_cute(out), r, s)
++        return out
++
++_LATENT_PAIR_SENT = 0x80000000
++_LATENT_SENT_I32 = -0x80000000
++
++
++def _latent_prims():
++    from ..common.primitives import (
++        add_rn,
++        alloc,
++        asm,
++        at,
++        load_volatile,
++        mul_rn,
++        published,
++        store_relaxed,
++        warp_sum,
++    )
++    return add_rn, alloc, asm, at, load_volatile, mul_rn, published, store_relaxed, warp_sum
++
++
++from ..common.primitives import (
++    add_rn as _w28_add_rn,
++    alloc as _w28_alloc,
++    asm as _w28_asm,
++    at as _w28_at,
++    load_volatile as _w28_load_volatile,
++    mul_rn as _w28_mul_rn,
++    published as _w28_published,
++    store_relaxed as _w28_store_relaxed,
++    warp_sum as _w28_warp_sum,
++)
++
++
++@_w28_asm(Float32, pure=True)
++def _w28_latent_rms_rstd(total: Float32, eps: Float32):
++    """rsqrt(total / 3584 + eps) matching vllm_c rms_norm (3584.0f == 0x45600000)."""
++    code = "{ .reg .f32 m; div.rn.f32 m,$1,0f45600000; add.rn.f32 m,m,$2; "
++    code += "rsqrt.approx.f32 $0,m; }"
++    return code, "=f,f,f", (total, eps)
++
++
++@cute.jit
++def _w28_clean_pair(w):
++    r = cutlass.Uint32(w)
++    if r == cutlass.Uint32(_LATENT_PAIR_SENT):
++        r = cutlass.Uint32(0)
++    return r
++
++
++class _LatentRsPush:
++    """Stage 0: zero-incast self-last ring push of routed[t, 3584] -> rs_peers[owner][parity, rank, local_row]."""
++
++    def __init__(self, batch: int, batch_owned: int, cap_owned: int):
++        self.batch, self.batch_owned, self.cap_owned = batch, batch_owned, cap_owned
++
++    @cute.jit
++    def __call__(self, routed, rs_peers, rank, s):
++        launch(self.kernel, (routed, rs_peers, rank, s), 8 * self.batch_owned, 448)
++
++    @cute.kernel
++    def kernel(self, args):
++        routed, rs_peers, rank = args
++        tid = cute.arch.thread_idx()[0]
++        cta = cute.arch.block_idx()[0]
++        cute.arch.griddepcontrol_wait()
++        q = cta // self.batch_owned
++        local_row = cta - q * self.batch_owned
++        owner = (rank + cutlass.Int32(1) + q) % cutlass.Int32(8)
++        t = local_row * cutlass.Int32(8) + owner
++        if t < self.batch:
++            got = load_words(
++                routed.iterator + t * 3584 + tid * 8,
++                count=4,
++                mutable=True,
++                cache_policy="cs",
++            )
++            cleaned = tuple(_w28_clean_pair(got[i]) for i in range(4))
++            dst_idx = (
++                cutlass.Int64(rank) * cutlass.Int64(self.cap_owned)
++                + cutlass.Int64(local_row)
++            ) * cutlass.Int64(3584) + cutlass.Int64(tid * 8)
++            _w28_store_relaxed(rs_peers[owner] + dst_idx * cutlass.Int64(2), cleaned)
++        cute.arch.griddepcontrol_launch_dependents()
++
++
++class _LatentReduceNormPush:
++    """Stage 1: poll 8 shards of owned row t, FP32 reduce -> BF16 -> RMSNorm in registers -> store local + ring-push 7 peers."""
++
++    def __init__(self, batch: int, batch_owned: int):
++        self.batch, self.batch_owned = batch, batch_owned
++
++    @cute.jit
++    def __call__(self, rs_buf, gamma, norm_out, ag_peers, rank, eps, s):
++        launch(
++            self.kernel,
++            (rs_buf, gamma, norm_out, ag_peers, rank, eps, s),
++            self.batch_owned,
++            448,
++        )
++
++    @cute.kernel
++    def kernel(self, args):
++        rs_buf, gamma, norm_out, ag_peers, rank, eps = args
++        tid = cute.arch.thread_idx()[0]
++        local_row = cute.arch.block_idx()[0]
++        lane, warp = tid % 32, tid // 32
++        smem = cutlass.utils.SmemAllocator()
++        warp_ss = _w28_alloc(smem, Float32, 16)
++        # Preload gamma (7 KiB L2-hot) before PDL wait & poll!
++        g_words = load_words(gamma.iterator + tid * 8, count=4)
++        cute.arch.griddepcontrol_wait()
++        t = local_row * cutlass.Int32(8) + rank
++        if t < self.batch:
++            sources = [_w28_at(rs_buf, s, local_row, tid * 8) for s in range(8)]
++            loads = [_w28_load_volatile(src, count=4) for src in sources]
++            raw = cute.make_rmem_tensor((8, 4), cutlass.Uint32)
++            for s in cutlass.range_constexpr(8):
++                w = loads[s]
++                while not _w28_published(w):
++                    w = _w28_load_volatile(sources[s], count=4)
++                _w28_store_relaxed(sources[s], (cutlass.Uint32(_LATENT_PAIR_SENT),) * 4)
++                for e in cutlass.range_constexpr(4):
++                    raw[s, e] = w[e]
++            vals = cute.make_rmem_tensor(8, Float32)
++            ss = Float32(0)
++            for e in cutlass.range_constexpr(4):
++                lo, hi = unpack_bf16(raw[0, e])
++                for s in cutlass.range_constexpr(1, 8):
++                    a, b = unpack_bf16(raw[s, e])
++                    lo, hi = _w28_add_rn(lo, a), _w28_add_rn(hi, b)
++                # Match unfused all_reduce -> RMSNorm single BF16 rounding
++                lo = Float32(cutlass.BFloat16(lo))
++                hi = Float32(cutlass.BFloat16(hi))
++                vals[2 * e] = lo
++                vals[2 * e + 1] = hi
++                ss = fma(lo, lo, ss)
++                ss = fma(hi, hi, ss)
++            ss = _w28_warp_sum(ss)
++            if lane == 0:
++                warp_ss[warp] = ss
++            cute.arch.sync_threads()
++            total_ss = Float32(0)
++            for w_idx in cutlass.range_constexpr(14):
++                total_ss = _w28_add_rn(total_ss, warp_ss[w_idx])
++            rstd = _w28_latent_rms_rstd(total_ss, eps)
++            out_words = []
++            for e in cutlass.range_constexpr(4):
++                g0, g1 = unpack_bf16(g_words[e])
++                y0 = _w28_mul_rn(_w28_mul_rn(vals[2 * e], rstd), g0)
++                y1 = _w28_mul_rn(_w28_mul_rn(vals[2 * e + 1], rstd), g1)
++                out_words.append(pack_pair(y0, y1, policy="latent"))
++            out_t = tuple(out_words)
++            store_words(norm_out.iterator + t * 3584 + tid * 8, out_t)
++            ag_off = (cutlass.Int64(t) * cutlass.Int64(3584) + cutlass.Int64(tid * 8)) * cutlass.Int64(2)
++            for s in cutlass.range_constexpr(7):
++                dst_rank = (rank + cutlass.Int32(1 + s)) % cutlass.Int32(8)
++                _w28_store_relaxed(ag_peers[dst_rank] + ag_off, out_t)
++        cute.arch.griddepcontrol_launch_dependents()
++
++
++class _LatentAgPoll:
++    """Stage 2: poll 7/8 remote normalized rows in reverse-ring arrival order -> rearm -> store norm_out."""
++
++    def __init__(self, batch: int, batch_owned: int):
++        self.batch, self.batch_owned = batch, batch_owned
++
++    @cute.jit
++    def __call__(self, ag_buf, norm_out, rank, s):
++        launch(self.kernel, (ag_buf, norm_out, rank, s), 7 * self.batch_owned, 448)
++
++    @cute.kernel
++    def kernel(self, args):
++        ag_buf, norm_out, rank = args
++        tid = cute.arch.thread_idx()[0]
++        cta = cute.arch.block_idx()[0]
++        cute.arch.griddepcontrol_wait()
++        g = cta // self.batch_owned
++        local_row = cta - g * self.batch_owned
++        src_rank = (rank + cutlass.Int32(7) - g) % cutlass.Int32(8)
++        t = local_row * cutlass.Int32(8) + src_rank
++        if t < self.batch:
++            src = _w28_at(ag_buf, t, tid * 8)
++            words = _w28_load_volatile(src, count=4)
++            while not _w28_published(words):
++                words = _w28_load_volatile(src, count=4)
++            _w28_store_relaxed(src, (cutlass.Uint32(_LATENT_PAIR_SENT),) * 4)
++            store_words(norm_out.iterator + t * 3584 + tid * 8, words)
++        cute.arch.griddepcontrol_launch_dependents()
++
++
++@functools.cache
++def _compile_latent_arnorm(batch: int, cap_owned: int, cap: int, device: int):
++    i64, i32, f32 = cutlass.Int64, cutlass.Int32, Float32
++    batch_owned = (batch + 7) // 8
++    s = make_fake_stream()
++    with torch.accelerator.device_index(device):
++        k0 = cute.compile(
++            _LatentRsPush(batch, batch_owned, cap_owned),
++            fake((batch, 3584)),
++            fake((8,), (1,), i64, 8),
++            i32(0),
++            s,
++        )
++        k1 = cute.compile(
++            _LatentReduceNormPush(batch, batch_owned),
++            fake((8, cap_owned, 3584)),
++            fake((3584,), (1,)),
++            fake((batch, 3584)),
++            fake((8,), (1,), i64, 8),
++            i32(0),
++            f32(1e-6),
++            s,
++        )
++        k2 = cute.compile(
++            _LatentAgPoll(batch, batch_owned),
++            fake((cap, 3584)),
++            fake((batch, 3584)),
++            i32(0),
++            s,
++        )
++    return k0, k1, k2
++
++
++class _WideLatentArNorm:
++    """2-parity UnicastSlab Two-Shot AR+RMSNorm for WideMoE [B, 3584] (TP=8, B <= cap)."""
++
++    def __init__(self, group, device, tp: int, rank: int, batches, cap: int):
++        from ... import symm as _symm
++
++        assert tp == 8 and cap > 0
++        if not _symm.unicast_spec_enabled():
++            raise RuntimeError(
++                "WideMoE unicast collective requires VLLM_KIMI_K3_SPEC_UNICAST=1"
++            )
++        self.device, self.rank, self.cap = device, rank, cap
++        self.max_owned = (cap + 7) // 8
++        self.rs_buf, _, _ = _symm.alloc_multicast_buffer(
++            (2, 8, self.max_owned, 3584),
++            torch.bfloat16,
++            device,
++            group,
++            "WideMoE latent AR RS",
++        )
++        self.ag_buf, _, _ = _symm.alloc_multicast_buffer(
++            (2, cap, 3584),
++            torch.bfloat16,
++            device,
++            group,
++            "WideMoE latent AR AG",
++        )
++        st = getattr(_symm, "_UNICAST_SLAB_STATE", None)
++        if st is None:
++            raise RuntimeError(
++                "WideMoE unicast collective requires an initialized unicast symmetric slab"
++            )
++        slab_ptrs = [int(p) for p in st["handle"].buffer_ptrs]
++        base = st["base"]
++        rs_off = int(self.rs_buf.data_ptr()) - base
++        ag_off = int(self.ag_buf.data_ptr()) - base
++        rs_par_bytes = self.rs_buf[0].numel() * 2
++        ag_par_bytes = self.ag_buf[0].numel() * 2
++        self.rs_peers = torch.tensor(
++            [[p + rs_off + par * rs_par_bytes for p in slab_ptrs] for par in range(2)],
++            dtype=torch.int64,
++            device=device,
++        )
++        self.ag_peers = torch.tensor(
++            [[p + ag_off + par * ag_par_bytes for p in slab_ptrs] for par in range(2)],
++            dtype=torch.int64,
++            device=device,
++        )
++        for t in (self.rs_buf, self.ag_buf):
++            t.view(torch.int32).fill_(_LATENT_SENT_I32)
++        torch.accelerator.synchronize(device)
++        torch.distributed.barrier(group=group)
++        self.out_buf = torch.empty((cap, 3584), dtype=torch.bfloat16, device=device)
++        self.kernels = {}
++        dev = device.index
++        for b in batches:
++            if b >= _WIDE_LATENT_ARNORM_MIN_B:
++                self.kernels[b] = _compile_latent_arnorm(b, self.max_owned, cap, dev)
++
++    def run(self, routed: torch.Tensor, norm, parity: int) -> torch.Tensor:
++        b = routed.shape[0]
++        k0, k1, k2 = self.kernels[b]
++        out = self.out_buf[:b]
++        s = stream(self.device)
++        r = cutlass.Int32(self.rank)
++        k0(to_cute(routed), to_cute(self.rs_peers[parity]), r, s)
++        k1(
++            to_cute(self.rs_buf[parity]),
++            to_cute(norm.weight),
++            to_cute(out),
++            to_cute(self.ag_peers[parity]),
++            r,
++            Float32(norm.variance_epsilon),
++            s,
++        )
++        k2(to_cute(self.ag_buf[parity]), to_cute(out), r, s)
++        return out
++
+ # Spec-engine front per batch: "sharded" (one GEMM over this rank's router rows and
+ # latent down shard, ``WidePublish`` multicasts them into every rank's mailbox, then
+ # ``WideRouteSharded``), "listed" (replicated router and latent down GEMMs, then
+@@ -339,6 +1340,43 @@
+         group = get_tp_group()
+         owner = group.device_group, self.device, tp, group.rank_in_group
+         self.mailbox = OprojMailbox(*owner, (1, max(cap, 1), 3584 + 2 * 896))
++        from ... import symm as _symm_wide
++        _has_unicast_slab = (
++            _symm_wide.unicast_spec_enabled()
++            and getattr(_symm_wide, "_UNICAST_SLAB_STATE", None) is not None
++        )
++        # KIMI_OPT_28_WIDE_SCRATCH_LATENT_AR: optional 2-parity UnicastSlab Two-Shot AR+RMSNorm for [B, 3584]
++        self.latent_arnorm = (
++            _WideLatentArNorm(*owner, self.batches, cap)
++            if _WIDE_LATENT_ARNORM and _has_unicast_slab and tp == 8 and cap > 0
++            else None
++        )
++        self._moe_layer_counter = 0
++        # KIMI_OPT_29_WIDE_SCRATCH_HIDDEN_AR: optional 2-parity UnicastSlab Two-Shot AR for [B, 7168]
++        self.hidden_ar = (
++            _WideHiddenAr(*owner, self.batches, cap)
++            if _WIDE_HIDDEN_AR and _has_unicast_slab and tp == 8 and cap > 0
++            else None
++        )
++        # KIMI_OPT_33_PUBLISH_GLOBAL_HIDDEN_AR: allow Qwen3DSpark to reuse _WideHiddenAr (0 extra VRAM)
++        if self.hidden_ar is not None:
++            global _GLOBAL_WIDE_HIDDEN_AR
++            _GLOBAL_WIDE_HIDDEN_AR = self.hidden_ar
++        # KIMI_OPT_30_WIDE_SCRATCH_TRTLLM_FRONT: peer pointers for existing 5.23 MiB WideScratch.mailbox
++        self.trtllm_front_peers = None
++        self.trtllm_logits_flat = None
++        if _TRTLLM_SHARDED_FRONT and tp == 8 and cap > 0:
++            from ... import symm as _symm
++            _st = getattr(_symm, "_UNICAST_SLAB_STATE", None)
++            if _st is not None:
++                _ptrs = [int(p) for p in _st["handle"].buffer_ptrs]
++                _off = int(self.mailbox.buffer.data_ptr()) - _st["base"]
++                self.trtllm_front_peers = torch.tensor(
++                    [p + _off for p in _ptrs], dtype=torch.int64, device=self.device
++                )
++                self.trtllm_logits_flat = torch.empty(
++                    (cap * 896,), dtype=torch.float32, device=self.device
++                )
+         empty = lambda s, t=torch.bfloat16: torch.empty(s, dtype=t, device=self.device)
+         self.ids, self.weights = empty((cap, 16), torch.int32), empty((cap, 16))
+         # KIMI_OPT_12_WIDE_ID_MAP: pre-allocated route_major identity map [cap, 16] int32 for fused unicast tail (32 KB)
+@@ -378,6 +1416,9 @@
+         """``packed``: this rank's [router rows; latent down shard] (``providers.
+         pack_front``, shared with the narrow front), else packed here."""
+         self.module, self.experts, self.state = module, experts, state
++        # KIMI_OPT_28_WIDEMOE_PARITY: deterministic layer parity (88 MoE layers -> 88 % 2 == 0)
++        self._latent_parity = getattr(state, "_moe_layer_counter", 0) & 1
++        state._moe_layer_counter = getattr(state, "_moe_layer_counter", 0) + 1
+         h = module.shared_experts.gate_up_proj.weight.shape[0] // 2
+         tp, rank = (
+             get_tensor_model_parallel_world_size(),
+@@ -427,6 +1468,24 @@
+             name = names[b]
+             ids, weights = state.ids[:b], state.weights[:b]
+             if name == "trtllm":
++                # KIMI_OPT_30_WIDEMOE_INIT_TRTLLM_FRONT: prepare 1/8 sharded front for TRTLLM batches
++                if (
++                    _TRTLLM_SHARDED_FRONT
++                    and state.trtllm_front_peers is not None
++                    and _TRTLLM_SHARDED_FRONT_MIN_B <= b <= _TRTLLM_SHARDED_FRONT_MAX_B
++                ):
++                    _ne = int(module.gate.weight.shape[0])
++                    if _ne % 4 == 0 and _ne <= 896:
++                        if packed is None:
++                            from ...runtime.providers import pack_front
++                            packed = pack_front(module, rank, tp)
++                        if packed.shape == (560, 7168):
++                            self.packed = packed
++                            self._w30_num_experts = _ne
++                            _mb_rows = state.mailbox.buffer.shape[1]
++                            _kp, _kg = _compile_trtllm_sharded_front(b, _ne, _mb_rows, dev)
++                            self.plans[b] = (name, _kp, _kg, _ne)
++                            continue
+                 self.plans[b] = (name,)
+                 continue
+             expanded = state.rows(b)
+@@ -513,6 +1572,33 @@
+                 down_done.record(state.front)
+             main.wait_event(down_done)
+             return self.tail(state.latent[:b], shared)
++        # KIMI_OPT_30_WIDEMOE_RUN_TRTLLM_FRONT: 1/8 sharded front + Unicast gather (zero cross-stream sync!)
++        if plan[0] == "trtllm" and len(plan) == 4:
++            _, _kp, _kg, _ne = plan
++            _front = torch.mm(x, self.packed.t(), out_dtype=torch.float32)
++            _dev_s = stream(state.device)
++            _kp(
++                to_cute(_front),
++                to_cute(state.trtllm_front_peers),
++                cutlass.Int32(self.rank),
++                _dev_s,
++            )
++            latent = state.latent[:b]
++            logits = state.trtllm_logits_flat[: b * _ne].view(b, _ne)
++            _kg(
++                to_cute(state.mailbox.buffer),
++                to_cute(latent),
++                to_cute(logits),
++                _dev_s,
++            )
++            routed = self.routed.forward_monolithic(latent, logits)
++            if where == "tail":
++                shared = shared_expert(late)
++            from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
++            if isinstance(routed, UnfinalizedMoEOutput):
++                main.wait_event(state.events[2])
++                return module.experts._small_batch_tail(routed, shared, None)
++            return self.tail(routed, shared)
+         with torch.cuda.stream(state.front):
+             state.front.wait_event(fork)
+             latent = module.routed_expert_down_proj(x)[0]
+@@ -578,13 +1664,40 @@
+         """Latent all-reduce + RMSNorm, this rank's up-projection columns added into
+         the shared expert's partial, then the all-reduce of the hidden rows."""
+         module, main = self.module, torch.cuda.current_stream(self.state.device)
+-        normed = module.experts.allreduce_norm_latent_out(routed, self.norm)
++        _la = getattr(self.state, "latent_arnorm", None)
++        if _la is not None and routed.shape[0] in _la.kernels and routed.is_contiguous():
++            normed = _la.run(routed, self.norm, self._latent_parity)
++        else:
++            normed = module.experts.allreduce_norm_latent_out(routed, self.norm)
+         start, width = self.columns
++        _har = getattr(self.state, "hidden_ar", None)
+         if _WIDE_TAIL_OVERLAP_UP:  # KIMI_OPT_22_TAIL_UP_BODY
+             up_out = torch.mm(normed, self.up.t())
+             main.wait_event(self.state.events[2])  # the shared expert's rows
++            # KIMI_OPT_31_WIDEMOE_TAIL_FUSE_UP_BODY: fuse add_(up_out) straight into Stage 0 NVLink push!
++            if (
++                _har is not None
++                and shared.shape[0] in _har.kernels_up
++                and width == 896
++                and start == self.rank * 896
++                and shared.dtype == torch.bfloat16
++                and up_out.dtype == torch.bfloat16
++                and shared.shape[1] == 7168
++                and shared.is_contiguous()
++                and up_out.is_contiguous()
++            ):
++                return _har.run_with_up(shared, up_out, 1)
+             shared.narrow(-1, start, width).add_(up_out)
+         else:
+             main.wait_event(self.state.events[2])  # the shared expert's rows
+             shared.narrow(-1, start, width).addmm_(normed, self.up.t())
++        # KIMI_OPT_29_WIDEMOE_TAIL_HIDDEN_AR: parity 1 for all 88 MoE hidden ARs
++        if (
++            _har is not None
++            and shared.shape[0] in _har.kernels
++            and shared.dtype == torch.bfloat16
++            and shared.shape[1] == 7168
++            and shared.is_contiguous()
++        ):
++            return _har.run(shared, 1)
+         return tensor_model_parallel_all_reduce(shared)
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
+@@ -272,10 +272,14 @@
+         self.wide_moe: dict[int, WideMoE] = {}
+         wide = wide_batches(self.wide)
+         wide_state = WideScratch(tp, device, wide) if wide else None
++        # KIMI_OPT_29_DECODE_BIND_HIDDEN_AR: share 2-parity [B, 7168] UnicastSlab AR across Attn + MLP
++        self._wide_hidden_ar = getattr(wide_state, "hidden_ar", None)
+         for layer in layers:
+             index, module = layer.layer_idx, layer.mlp
+             boxes = (mailbox, small_batch, twoshot)
+             self.attention[index] = Attention(layer, self, prefetch, *boxes)
++            # KIMI_OPT_29_DECODE_ATTN_BIND_HIDDEN_AR
++            self.attention[index]._wide_hidden_ar = self._wide_hidden_ar
+             if not layer.is_moe_layer:
+                 reduce = all_reduce if module.down_proj.reduce_results else None
+                 self.feed_forward[index] = PreparedDenseMLP(module, batches, reduce)
+@@ -461,7 +465,34 @@
+             # other wide rows (a step cap below 64): stock.
+             moe = self.wide_moe.get(layer.layer_idx)
+             wide_moe = moe is not None and moe.serves(b)
+-            hidden = moe.run(hidden) if wide_moe else layer.mlp(hidden)
++            if wide_moe:
++                hidden = moe.run(hidden)
++            else:
++                # KIMI_OPT_29_DECODE_DENSE_HIDDEN_AR: parity 1 for 4 dense MLP hidden ARs
++                _mlp = layer.mlp
++                _har = getattr(self, "_wide_hidden_ar", None)
++                if (
++                    _har is not None
++                    and b in _har.kernels
++                    and not getattr(_mlp, "shard_sequence_parallel", False)
++                    and getattr(_mlp, "gemm_rs_ar", None) is None
++                    and getattr(_mlp.down_proj, "reduce_results", False)
++                    and getattr(_mlp.down_proj, "input_is_parallel", False)
++                    and getattr(_mlp.down_proj, "bias", None) is None
++                ):
++                    _gu, _ = _mlp.gate_up_proj(hidden)
++                    _act = _mlp.act_fn(_gu)
++                    _part = _mlp.down_proj.quant_method.apply(_mlp.down_proj, _act, None)
++                    if (
++                        _part.dtype == torch.bfloat16
++                        and _part.shape[1] == 7168
++                        and _part.is_contiguous()
++                    ):
++                        hidden = _har.run(_part, 1)
++                    else:
++                        hidden = all_reduce(_part)
++                else:
++                    hidden = _mlp(hidden)
+             if layer.layer_idx + 1 in self.aux_layers:
+                 aux.append(
+                     backbone._capture_aux_hidden_stream(
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/providers.py
+@@ -377,6 +377,25 @@
+         fused = getattr(attention, "gemm_rs_ar", None)
+         if fused is not None and fused.should_run(local):
+             return fused.apply(local, attention.o_proj)
++        # KIMI_OPT_29_PROVIDERS_OPROJ_HIDDEN_AR: parity 0 for all 92 attention o_proj hidden ARs
++        _har = getattr(self, "_wide_hidden_ar", None)
++        _op = attention.o_proj
++        if (
++            _har is not None
++            and local.shape[0] in _har.kernels
++            and getattr(_op, "reduce_results", False)
++            and getattr(_op, "input_is_parallel", False)
++            and getattr(_op, "bias", None) is None
++        ):
++            _part = _op.quant_method.apply(_op, local, None)
++            if (
++                _part.dtype == torch.bfloat16
++                and _part.shape[1] == 7168
++                and _part.is_contiguous()
++            ):
++                return _har.run(_part, 0)
++            from vllm.distributed import tensor_model_parallel_all_reduce as _tp_ar
++            return _tp_ar(_part)
+         return attention.o_proj(local)[0]
+ 
+ 

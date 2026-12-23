@@ -7,6 +7,7 @@
   run.py --list-deployables  every deployable compose file, one per line
   run.py --noop <rev>     rendered diff of every deployable between <rev> and the working tree
   run.py --write-expected rewrite ci/data/expected.json from the working tree
+  run.py --write-models   add missing ci/data/models.json entries from Hugging Face (HF_TOKEN for private repos)
   run.py --write-status   rewrite the README status table from the rendered files, keeping each status
   run.py --nginx-test     nginx -t of every nginx default.conf, in its pinned image (needs Docker)
 
@@ -29,18 +30,23 @@ import layout
 import names
 import nginx
 import pins
+import portblock
+import registrar
 import privacy
 import public
+import serving
 import stack
 import status
 from common import (
-    EXCEPTIONS, EXPECTED, IMAGES, ROOT, SERVICES, TEMPLATES, Finding, RenderError, Renderer, Tree, env_lines, git,
-    git_history, load_json, render_dir, sha256,
+    EXCEPTIONS, EXPECTED, IMAGES, ROOT, SERVICES, TEMPLATES, Finding, RenderError, Renderer, Tree, engine_kind, engines,
+    env_lines, git, git_history, load_json, render_dir, service_tokens, sha256,
 )
 
-GUARDS = [layout, status, pins, privacy, public, frozen, claude, stack, nginx, docker, names]
+GUARDS = [layout, status, pins, privacy, public, frozen, claude, stack, serving, portblock, registrar, nginx, docker, names]
 RULES = ["run.render", "exceptions.format", "exceptions.unused", "exceptions.counts"]
 ALL_RULES = RULES + [r for g in GUARDS for r in g.RULES]
+# Rules that warn: printed as annotations, never fail the run or enter expected.json.
+WARN_RULES = {r for g in GUARDS for r in getattr(g, "WARN_RULES", [])}
 ENTRY_KEYS = {"rule", "path", "sha256", "reason", "remove_when"}
 # Rules that guard the agent setup and the waivers themselves.
 UNWAIVABLE_PREFIX = ("exceptions.", "claude.")
@@ -212,7 +218,8 @@ def expected_doc(head, rendered, raw=None):
     """Raw findings (before exceptions) of a head-only run, plus the probe results."""
     ctx = Context(head, None, rendered, raw=raw)
     # Unwaivable rules are never recorded as expected: any finding of theirs fails on its own.
-    findings = [f for g in GUARDS for f in g.check(ctx) if not (f.rule.startswith(UNWAIVABLE_PREFIX) or f.rule in UNWAIVABLE)]
+    findings = [f for g in GUARDS for f in g.check(ctx)
+                if not (f.rule.startswith(UNWAIVABLE_PREFIX) or f.rule in UNWAIVABLE or f.rule in WARN_RULES)]
     lines = sorted({f"{f.rule} {f.path} {sha256(f.key)}" for f in findings})
     return {"findings": lines, "probes": probe_lines(head, rendered)}
 
@@ -235,6 +242,54 @@ def check_expected(head, doc):
 def write_expected(doc):
     with open(f"{ROOT}/{EXPECTED}", "w") as f:
         f.write(json.dumps(doc, indent=2) + "\n")
+
+
+def write_models(no_config=()):
+    """Add an entry for every pinned prod model missing from ci/data/models.json.
+
+    Any fetch error writes nothing and fails. A model with no config.json (not a transformers model)
+    is recorded without limits only when named with --no-config.
+    """
+    import urllib.request
+    head = Tree()
+    sa = load_json(head, SERVICES, {})
+    render = Renderer(head, sa)
+    doc = load_json(head, serving.MODELS, {})
+    pins = set()
+    for p in head.deployables():
+        r = render(p)
+        for key in engines(p, r, sa):
+            svc = r["services"][key]
+            pin = serving.model_pin(engine_kind(key, svc), service_tokens(svc))
+            if pin:
+                pins.add(pin)
+    token = os.environ.get("HF_TOKEN")
+    failed = []
+    for pin in sorted(pins - set(doc)):
+        if pin in no_config:
+            doc[pin] = {"context": None, "image": False}
+            print(f"{pin}: {doc[pin]} (--no-config)")
+            continue
+        repo, rev = pin.split("@")
+        req = urllib.request.Request(f"https://huggingface.co/{repo}/resolve/{rev}/config.json",
+                                     headers={"Authorization": f"Bearer {token}"} if token else {})
+        try:
+            cfg = json.load(urllib.request.urlopen(req, timeout=60))
+            if not isinstance(cfg, dict):
+                raise ValueError("config.json is not an object")
+        except Exception as e:  # network, access, missing file or bad JSON: never record a guess
+            failed.append(f"{pin}: {e}")
+            continue
+        doc[pin] = serving.limits_from_config(cfg)
+        print(f"{pin}: {doc[pin]}")
+    if failed:
+        print("\n".join(failed), file=sys.stderr)
+        print("nothing written. Set HF_TOKEN for a private repo; for a model without config.json, "
+              "pass --no-config <repo>@<revision>", file=sys.stderr)
+        return 1
+    with open(f"{ROOT}/{serving.MODELS}", "w") as f:
+        f.write(json.dumps(dict(sorted(doc.items())), indent=2) + "\n")
+    return 0
 
 
 # ---------------------------------------------------------------- self-test
@@ -406,6 +461,8 @@ def main():
     ap.add_argument("--noop")
     ap.add_argument("--write-expected", action="store_true")
     ap.add_argument("--write-status", action="store_true")
+    ap.add_argument("--write-models", action="store_true")
+    ap.add_argument("--no-config", action="append", default=[], metavar="REPO@REVISION")
     ap.add_argument("--nginx-test", action="store_true")
     a = ap.parse_args()
     if a.self_test:
@@ -426,6 +483,8 @@ def main():
         sa = load_json(head, SERVICES, {})
         write_expected(expected_doc(head, Renderer(head, sa), Renderer(head, sa, interpolate=False)))
         return 0
+    if a.write_models:
+        return write_models(a.no_config)
     if a.write_status:
         text = status.write_status(real_ctx(None))
         with open(os.path.join(ROOT, "README.md"), "w") as f:
@@ -441,12 +500,18 @@ def main():
     findings = run_guards(ctx)
     if not ctx.render_errors:
         findings += check_expected(ctx.head, expected_doc(ctx.head, ctx._rendered, ctx._raw))
+    warnings = [f for f in findings if f.rule in WARN_RULES]
+    findings = [f for f in findings if f.rule not in WARN_RULES]
+    for f in sorted(warnings, key=lambda f: (f.path, f.line, f.rule)):
+        print(f"WARN {f}")
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print(f"::warning file={f.path},line={f.line or 1},title={f.rule}::{f.msg}")
     for f in sorted(findings, key=lambda f: (f.path, f.line, f.rule)):
         print(f)
     if findings:
         print(f"FAIL ({len(findings)} findings)")
         return 1
-    print("OK")
+    print("OK" + (f" ({len(warnings)} warnings)" if warnings else ""))
     return 0
 
 
