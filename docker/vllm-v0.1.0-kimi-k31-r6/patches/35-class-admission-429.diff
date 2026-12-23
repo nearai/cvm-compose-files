@@ -1,0 +1,1327 @@
+--- a/vllm/exceptions.py
++++ b/vllm/exceptions.py
+@@ -189,6 +189,41 @@
+         )
+ 
+ 
++def admit_retry_after(reason: str) -> int:
++    """Retry-After seconds for an admission rejection (patch 35)."""
++    import os
++
++    is_long = reason.startswith("overloaded_long")  # count and yield
++    name = (
++        "VLLM_ADMIT_RETRY_AFTER_LONG_S"
++        if is_long
++        else "VLLM_ADMIT_RETRY_AFTER_SHORT_S"
++    )
++    default = 10 if is_long else 1
++    try:
++        return max(1, int(os.environ.get(name, default)))
++    except ValueError:
++        return default
++
++
++class EngineOverloadedError(GracefulHTTPError):
++    """Engine-core class-aware admission rejection (patch 35).
++
++    HTTP 429 with a Retry-After header. ``reason`` is the
++    ``vllm:admission_rejections`` label (overloaded_short / overloaded_long).
++    """
++
++    def __init__(self, reason: str):
++        super().__init__(
++            "The engine has reached its prefill token backlog limit "
++            f"for this request class ({reason}). Please try again "
++            "later or on a different instance.",
++            HTTPStatus.TOO_MANY_REQUESTS,
++        )
++        self.reason = reason
++        self.retry_after = admit_retry_after(reason)
++
++
+ class ProfilerAlreadyActiveError(GracefulHTTPError):
+     """Raised when a profiling session is already active."""
+ 
+--- a/vllm/outputs.py
++++ b/vllm/outputs.py
+@@ -10,7 +10,12 @@
+ import torch
+ from typing_extensions import TypeVar
+ 
+-from vllm.exceptions import GenerationError, RetryableRequestError, VLLMValidationError
++from vllm.exceptions import (
++    EngineOverloadedError,
++    GenerationError,
++    RetryableRequestError,
++    VLLMValidationError,
++)
+ from vllm.logger import init_logger
+ from vllm.logprobs import PromptLogprobs, SampleLogprobs
+ from vllm.lora.request import LoRARequest
+@@ -27,9 +32,15 @@
+     message: str
+     retryable: bool = False
+ 
+-    def to_exception(self) -> GenerationError | VLLMValidationError:
++    def to_exception(self) -> Exception:
+         if self.code == "validation_error":
+             return VLLMValidationError(self.message)
++        if self.code in (
++            "overloaded_short",
++            "overloaded_long_count",
++            "overloaded_long_yield",
++        ):
++            return EngineOverloadedError(self.code)
+         if self.retryable:
+             return RetryableRequestError(self.message)
+         return GenerationError(self.message)
+--- a/vllm/entrypoints/serve/exception_handling/handlers/exception.py
++++ b/vllm/entrypoints/serve/exception_handling/handlers/exception.py
+@@ -21,4 +21,18 @@
+         )
+ 
+     err = create_error_response(exc)
+-    return JSONResponse(err.model_dump(), status_code=err.error.code)
++    retry_after = getattr(exc, "retry_after", None)
++    headers = {"Retry-After": str(retry_after)} if retry_after else None
++    return JSONResponse(
++        err.model_dump(), status_code=err.error.code, headers=headers
++    )
++
++
++def error_response_headers(err) -> dict[str, str] | None:
++    """Retry-After for a 429 ErrorResponse already built by a serving layer."""
++    from vllm.exceptions import admit_retry_after
++
++    for reason in ("overloaded_long_count", "overloaded_long_yield", "overloaded_short"):
++        if err.error.code == 429 and f"({reason})" in err.error.message:
++            return {"Retry-After": str(admit_retry_after(reason))}
++    return None
+--- a/vllm/entrypoints/openai/chat_completion/api_router.py
++++ b/vllm/entrypoints/openai/chat_completion/api_router.py
+@@ -23,6 +23,9 @@
+     with_cancellation,
+ )
+ from vllm.entrypoints.serve.utils.orca_metrics import metrics_header
++from vllm.entrypoints.serve.exception_handling.handlers.exception import (
++    error_response_headers,
++)
+ from vllm.entrypoints.serve.utils.sse_keep_alive import with_sse_keep_alive
+ from vllm.logger import init_logger
+ 
+@@ -68,7 +71,9 @@
+ 
+     if isinstance(generator, ErrorResponse):
+         return JSONResponse(
+-            content=generator.model_dump(), status_code=generator.error.code
++            content=generator.model_dump(),
++            status_code=generator.error.code,
++            headers=error_response_headers(generator),
+         )
+ 
+     elif isinstance(generator, ChatCompletionResponse):
+--- a/vllm/entrypoints/openai/chat_completion/serving.py
++++ b/vllm/entrypoints/openai/chat_completion/serving.py
+@@ -55,7 +55,7 @@
+ from vllm.entrypoints.serve.utils.tool_calls_utils import (
+     resolve_finish_reason,
+ )
+-from vllm.exceptions import GenerationError
++from vllm.exceptions import GenerationError, GracefulHTTPError
+ from vllm.inputs import EngineInput, MultiModalPlaceholders
+ from vllm.logger import init_logger
+ from vllm.logprobs import Logprob
+@@ -392,6 +392,20 @@
+                     session_id=session_id,
+                     priority=self._get_priority(request, raw_request),
+                 )
++            elif request.stream and hasattr(self.engine_client, "start_generate"):
++                generator = await self.engine_client.start_generate(
++                    engine_input,
++                    sampling_params,
++                    sub_request_id,
++                    lora_request=lora_request,
++                    trace_headers=trace_headers,
++                    priority=self._get_priority(request, raw_request),
++                    data_parallel_rank=data_parallel_rank,
++                    session_id=session_id,
++                    **self._engine_reasoning_kwargs(
++                        request, parser, chat_template_kwargs, prompt_token_ids
++                    ),
++                )
+             else:
+                 generator = self.engine_client.generate(
+                     engine_input,
+@@ -948,6 +962,8 @@
+             yield self.create_error_response(
+                 str(e), err_type="InternalServerError", status_code=e.status_code
+             )
++        except GracefulHTTPError as e:
++            yield self.create_error_response(e)
+         except Exception as e:
+             logger.exception("Error in chat completion stream generator.")
+             yield self.create_error_response(e)
+--- a/vllm/entrypoints/anthropic/api_router.py
++++ b/vllm/entrypoints/anthropic/api_router.py
+@@ -21,6 +21,10 @@
+ from vllm.entrypoints.serve.exception_handling.error_response import (
+     create_error_response,
+ )
++from vllm.entrypoints.serve.exception_handling.handlers.exception import (
++    error_response_headers,
++)
++from vllm.exceptions import GracefulHTTPError
+ from vllm.entrypoints.serve.utils.api_utils import (
+     load_aware_call,
+     validate_json_request,
+@@ -45,7 +49,9 @@
+         )
+     )
+     return JSONResponse(
+-        status_code=response.error.code, content=anthropic_error.model_dump()
++        status_code=response.error.code,
++        content=anthropic_error.model_dump(),
++        headers=error_response_headers(response),
+     )
+ 
+ 
+@@ -72,6 +78,8 @@
+ 
+     try:
+         generator = await handler.create_messages(request, raw_request)
++    except GracefulHTTPError as e:
++        return translate_error_response(create_error_response(e))
+     except Exception as e:
+         logger.exception("Error in create_messages: %s", e)
+         return translate_error_response(create_error_response(e))
+--- a/vllm/entrypoints/openai/completion/api_router.py
++++ b/vllm/entrypoints/openai/completion/api_router.py
+@@ -21,6 +21,9 @@
+     with_cancellation,
+ )
+ from vllm.entrypoints.serve.utils.orca_metrics import metrics_header
++from vllm.entrypoints.serve.exception_handling.handlers.exception import (
++    error_response_headers,
++)
+ from vllm.entrypoints.serve.utils.sse_keep_alive import with_sse_keep_alive
+ from vllm.logger import init_logger
+ 
+@@ -61,7 +64,9 @@
+ 
+     if isinstance(generator, ErrorResponse):
+         return JSONResponse(
+-            content=generator.model_dump(), status_code=generator.error.code
++            content=generator.model_dump(),
++            status_code=generator.error.code,
++            headers=error_response_headers(generator),
+         )
+     elif isinstance(generator, CompletionResponse):
+         return JSONResponse(
+--- a/vllm/entrypoints/openai/completion/serving.py
++++ b/vllm/entrypoints/openai/completion/serving.py
+@@ -159,66 +159,86 @@
+         # Schedule the request and get the result generator.
+         max_model_len = self.model_config.max_model_len
+         generators: list[AsyncGenerator[RequestOutput, None]] = []
+-        for i, engine_input in enumerate(engine_inputs):
+-            max_tokens = get_max_tokens(
+-                max_model_len,
+-                request.max_tokens,
+-                self._extract_prompt_len(engine_input),
+-                self.default_sampling_params,
+-                self.override_max_tokens,
+-                truncate_prompt_tokens=request.truncate_prompt_tokens,
+-            )
+-
+-            sampling_params: SamplingParams | BeamSearchParams
+-            if request.use_beam_search:
+-                sampling_params = request.to_beam_search_params(
+-                    max_tokens, self.default_sampling_params
+-                )
+-            else:
+-                sampling_params = request.to_sampling_params(
+-                    max_tokens,
++        started_request_ids: list[str] = []
++        try:
++            for i, engine_input in enumerate(engine_inputs):
++                max_tokens = get_max_tokens(
++                    max_model_len,
++                    request.max_tokens,
++                    self._extract_prompt_len(engine_input),
+                     self.default_sampling_params,
++                    self.override_max_tokens,
++                    truncate_prompt_tokens=request.truncate_prompt_tokens,
+                 )
+ 
+-            request_id_item = f"{request_id}-{i}"
++                sampling_params: SamplingParams | BeamSearchParams
++                if request.use_beam_search:
++                    sampling_params = request.to_beam_search_params(
++                        max_tokens, self.default_sampling_params
++                    )
++                else:
++                    sampling_params = request.to_sampling_params(
++                        max_tokens,
++                        self.default_sampling_params,
++                    )
++
++                request_id_item = f"{request_id}-{i}"
+ 
+-            self._log_inputs(
+-                request_id_item,
+-                engine_input,
+-                params=sampling_params,
+-                lora_request=lora_request,
+-            )
+-
+-            trace_headers = (
+-                None
+-                if raw_request is None
+-                else await self._get_trace_headers(raw_request.headers)
+-            )
+-            session_id = self._get_session_id(request, raw_request)
+-
+-            if isinstance(sampling_params, BeamSearchParams):
+-                generator = self.beam_search(
+-                    prompt=engine_input,
+-                    request_id=request_id,
++                self._log_inputs(
++                    request_id_item,
++                    engine_input,
+                     params=sampling_params,
+                     lora_request=lora_request,
+-                    trace_headers=trace_headers,
+-                    session_id=session_id,
+-                    priority=self._get_priority(request, raw_request),
+                 )
+-            else:
+-                generator = self.engine_client.generate(
+-                    engine_input,
+-                    sampling_params,
+-                    request_id_item,
+-                    lora_request=lora_request,
+-                    trace_headers=trace_headers,
+-                    priority=self._get_priority(request, raw_request),
+-                    data_parallel_rank=data_parallel_rank,
+-                    session_id=session_id,
++
++                trace_headers = (
++                    None
++                    if raw_request is None
++                    else await self._get_trace_headers(raw_request.headers)
+                 )
++                session_id = self._get_session_id(request, raw_request)
+ 
+-            generators.append(generator)
++                if isinstance(sampling_params, BeamSearchParams):
++                    generator = self.beam_search(
++                        prompt=engine_input,
++                        request_id=request_id,
++                        params=sampling_params,
++                        lora_request=lora_request,
++                        trace_headers=trace_headers,
++                        session_id=session_id,
++                        priority=self._get_priority(request, raw_request),
++                    )
++                elif request.stream and hasattr(self.engine_client, "start_generate"):
++                    generator = await self.engine_client.start_generate(
++                        engine_input,
++                        sampling_params,
++                        request_id_item,
++                        lora_request=lora_request,
++                        trace_headers=trace_headers,
++                        priority=self._get_priority(request, raw_request),
++                        data_parallel_rank=data_parallel_rank,
++                        session_id=session_id,
++                    )
++                    started_request_ids.append(request_id_item)
++                else:
++                    generator = self.engine_client.generate(
++                        engine_input,
++                        sampling_params,
++                        request_id_item,
++                        lora_request=lora_request,
++                        trace_headers=trace_headers,
++                        priority=self._get_priority(request, raw_request),
++                        data_parallel_rank=data_parallel_rank,
++                        session_id=session_id,
++                    )
++
++                generators.append(generator)
++        except BaseException:
++            for prev in generators:
++                await prev.aclose()
++            if started_request_ids and hasattr(self.engine_client, "abort"):
++                await self.engine_client.abort(started_request_ids)
++            raise
+ 
+         result_generator = merge_async_iterators(*generators)
+ 
+--- a/vllm/entrypoints/openai/responses/api_router.py
++++ b/vllm/entrypoints/openai/responses/api_router.py
+@@ -15,6 +15,9 @@
+ )
+ from vllm.entrypoints.openai.responses.serving import OpenAIServingResponses
+ from vllm.entrypoints.serve.engine.protocol import ErrorResponse
++from vllm.entrypoints.serve.exception_handling.handlers.exception import (
++    error_response_headers,
++)
+ from vllm.entrypoints.serve.utils.api_utils import (
+     load_aware_call,
+     validate_json_request,
+@@ -68,6 +71,7 @@
+         return JSONResponse(
+             content=generator.model_dump(mode="json", by_alias=True),
+             status_code=generator.error.code,
++            headers=error_response_headers(generator),
+         )
+     elif isinstance(generator, ResponsesResponse):
+         return JSONResponse(content=generator.model_dump(mode="json", by_alias=True))
+--- a/vllm/entrypoints/openai/responses/serving.py
++++ b/vllm/entrypoints/openai/responses/serving.py
+@@ -76,7 +76,7 @@
+ from vllm.entrypoints.serve.utils.tool_calls_utils import (
+     maybe_filter_parallel_tool_calls,
+ )
+-from vllm.exceptions import GenerationError, VLLMValidationError
++from vllm.exceptions import GenerationError, GracefulHTTPError, VLLMValidationError
+ from vllm.inputs import EngineInput
+ from vllm.logger import init_logger
+ from vllm.logprobs import Logprob as SampleLogprob
+@@ -513,25 +513,56 @@
+                             )
+                         ),
+                     )
+-            generator = self._generate_with_builtin_tools(
+-                request_id=request.request_id,
+-                engine_input=engine_input,
+-                sampling_params=sampling_params,
+-                context=context,
+-                tok_params=(
+-                    request.build_tok_params(self.model_config)
+-                    if isinstance(context, HarmonyContext)
+-                    else None
+-                ),
+-                lora_request=lora_request,
+-                priority=self._get_priority(request, raw_request),
+-                trace_headers=trace_headers,
+-                session_id=session_id,
+-                data_parallel_rank=data_parallel_rank,
+-                reasoning_parser_kwargs=reasoning_parser_kwargs,
+-                reasoning_ended=True if request._grammar_from_parser else None,
+-                max_tool_calls=request.max_tool_calls,
+-            )
++            initial_generator = None
++            if (
++                request.stream
++                and not request.background
++                and hasattr(self.engine_client, "start_generate")
++            ):
++                sub_request_id = f"{request.request_id}_0"
++                self._log_inputs(
++                    sub_request_id,
++                    engine_input,
++                    params=sampling_params,
++                    lora_request=lora_request,
++                )
++                initial_generator = await self.engine_client.start_generate(
++                    engine_input,
++                    sampling_params,
++                    sub_request_id,
++                    lora_request=lora_request,
++                    trace_headers=trace_headers,
++                    priority=self._get_priority(request, raw_request),
++                    session_id=session_id,
++                    data_parallel_rank=data_parallel_rank,
++                    reasoning_parser_kwargs=reasoning_parser_kwargs,
++                    reasoning_ended=True if request._grammar_from_parser else None,
++                )
++            try:
++                generator = self._generate_with_builtin_tools(
++                    request_id=request.request_id,
++                    engine_input=engine_input,
++                    sampling_params=sampling_params,
++                    context=context,
++                    tok_params=(
++                        request.build_tok_params(self.model_config)
++                        if isinstance(context, HarmonyContext)
++                        else None
++                    ),
++                    lora_request=lora_request,
++                    priority=self._get_priority(request, raw_request),
++                    trace_headers=trace_headers,
++                    session_id=session_id,
++                    data_parallel_rank=data_parallel_rank,
++                    reasoning_parser_kwargs=reasoning_parser_kwargs,
++                    reasoning_ended=True if request._grammar_from_parser else None,
++                    max_tool_calls=request.max_tool_calls,
++                    initial_generator=initial_generator,
++                )
++            except BaseException:
++                if initial_generator is not None:
++                    await initial_generator.aclose()
++                raise
+             generators.append(generator)
+ 
+         assert len(generators) == 1
+@@ -605,6 +636,7 @@
+                 model_name,
+                 tokenizer,
+                 request_metadata,
++                initial_generator=initial_generator,
+             )
+ 
+         return await self.responses_full_generator(
+@@ -655,6 +687,7 @@
+         reasoning_parser_kwargs: dict[str, Any] | None = None,
+         reasoning_ended: bool | None = None,
+         max_tool_calls: int | None = None,
++        initial_generator: AsyncGenerator[Any, None] | None = None,
+     ):
+         max_model_len = self.model_config.max_model_len
+         cache_salt = cast(str | None, engine_input.get("cache_salt"))
+@@ -666,25 +699,29 @@
+             # Ensure that each sub-request has a unique request id.
+             sub_request_id = f"{request_id}_{sub_request}"
+ 
+-            self._log_inputs(
+-                sub_request_id,
+-                engine_input,
+-                params=sampling_params,
+-                lora_request=lora_request,
+-            )
++            if sub_request == 0 and initial_generator is not None:
++                generator = initial_generator
++                initial_generator = None
++            else:
++                self._log_inputs(
++                    sub_request_id,
++                    engine_input,
++                    params=sampling_params,
++                    lora_request=lora_request,
++                )
+ 
+-            generator = self.engine_client.generate(
+-                engine_input,
+-                sampling_params,
+-                sub_request_id,
+-                lora_request=lora_request,
+-                trace_headers=trace_headers,
+-                priority=priority,
+-                session_id=session_id,
+-                data_parallel_rank=data_parallel_rank,
+-                reasoning_parser_kwargs=reasoning_parser_kwargs,
+-                reasoning_ended=reasoning_ended,
+-            )
++                generator = self.engine_client.generate(
++                    engine_input,
++                    sampling_params,
++                    sub_request_id,
++                    lora_request=lora_request,
++                    trace_headers=trace_headers,
++                    priority=priority,
++                    session_id=session_id,
++                    data_parallel_rank=data_parallel_rank,
++                    reasoning_parser_kwargs=reasoning_parser_kwargs,
++                    reasoning_ended=reasoning_ended,
++                )
+ 
+             async for res in generator:
+                 context.request_metrics = res.metrics
+@@ -788,6 +825,8 @@
+                     pass
+             except asyncio.CancelledError:
+                 return self.create_error_response("Client disconnected")
++            except GracefulHTTPError as e:
++                return self.create_error_response(e)
+ 
+         # NOTE: Implementation of status is still WIP, but for now
+         # we guarantee that if the status is not "completed", it is accurate.
+@@ -1350,6 +1389,7 @@
+         tokenizer: TokenizerLike,
+         request_metadata: RequestResponseMetadata,
+         created_time: int | None = None,
++        initial_generator: AsyncGenerator[Any, None] | None = None,
+     ) -> AsyncGenerator[StreamingResponsesResponse, None]:
+         # TODO:
+         # 1. Handle disconnect
+@@ -1369,6 +1409,8 @@
+             return event
+ 
+         async with AsyncExitStack() as exit_stack:
++            if initial_generator is not None:
++                exit_stack.push_async_callback(initial_generator.aclose)
+             if self.use_harmony:
+                 # TODO: in streaming, we noticed this bug:
+                 # https://github.com/vllm-project/vllm/issues/25697
+@@ -1415,7 +1457,7 @@
+                     _increment_sequence_number_and_return,
+                 ):
+                     yield event_data
+-            except GenerationError as e:
++            except (GenerationError, GracefulHTTPError) as e:
+                 error_json = self._convert_generation_error_to_streaming_response(e)
+                 yield _increment_sequence_number_and_return(
+                     TypeAdapter(StreamingResponsesResponse).validate_json(error_json)
+--- a/vllm/v1/metrics/loggers.py
++++ b/vllm/v1/metrics/loggers.py
+@@ -44,7 +44,13 @@
+ WAITING_REASON_DEFERRED = "deferred"
+ 
+ # User-facing reason labels for frontend admission rejections.
+-ADMISSION_REASONS = ("max_num_queued_reqs", "max_num_queued_tokens")
++ADMISSION_REASONS = (
++    "max_num_queued_reqs",
++    "max_num_queued_tokens",
++    "overloaded_short",
++    "overloaded_long_count",
++    "overloaded_long_yield",
++)
+ 
+ PerEngineStatLoggerFactory = Callable[[VllmConfig, int], "StatLoggerBase"]
+ AggregateStatLoggerFactory = type["AggregateStatLoggerBase"]
+--- a/vllm/v1/engine/output_processor.py
++++ b/vllm/v1/engine/output_processor.py
+@@ -64,11 +64,31 @@
+         self.request_id = request_id
+         self.output: RequestOutput | PoolingRequestOutput | Exception | None = None
+         self.ready = asyncio.Event()
++        self.admitted = asyncio.Event()
++        self._admit_n = 1
++        self._admit_remaining = 1
++        self._admit_exc: Exception | None = None
++        self._admit_engine_index: int | None = None
+ 
+         self._input_stream_task: asyncio.Task | None = None
+ 
++    def notify_admitted(self, exc: Exception | None = None) -> None:
++        """Wake waiters once EngineCore admits (or rejects) this request."""
++        if exc is not None:
++            if self._admit_exc is None:
++                self._admit_exc = exc
++            self.admitted.set()
++            return
++        self._admit_remaining -= 1
++        if self._admit_remaining <= 0:
++            self.admitted.set()
++
+     def put(self, output: RequestOutput | PoolingRequestOutput | Exception) -> None:
+         """Non-blocking put operation."""
++        if isinstance(output, Exception):
++            self.notify_admitted(output)
++        elif self._admit_n == 1:
++            self.admitted.set()
+         if self.output is None or isinstance(output, Exception):
+             self.output = output
+             self.ready.set()
+@@ -736,6 +756,7 @@
+         engine_core_timestamp: float | None = None,
+         iteration_stats: IterationStats | None = None,
+         weight_version: str | None = None,
++        engine_index: int | None = None,
+     ) -> OutputProcessorOutput:
+         """Process the EngineCoreOutputs:
+         1) Compute stats for logging
+@@ -767,8 +788,13 @@
+                 continue
+ 
+             error = engine_core_output.error
++            if error is not None and error.code == "p26_admitted":
++                if req_state.queue is not None:
++                    req_state.queue.notify_admitted()
++                continue
+             if error is not None and req_state.queue is not None:
+                 # Rejected on arrival, e.g. by a paused engine; nothing was run.
++                req_state.queue._admit_engine_index = engine_index
+                 req_state.queue.put(error.to_exception())
+                 self._finish_request(req_state)
+                 if req_state.streaming_input:
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -28,6 +28,7 @@
+     set_scaling_elastic_ep,
+ )
+ from vllm.exceptions import (
++    EngineOverloadedError,
+     GenerationError,
+     GracefulHTTPError,
+     MaxQueuedTokensError,
+@@ -90,6 +91,74 @@
+         super().__init__(str(cause))
+ 
+ 
++_PENDING_GC_ABORTS: set[asyncio.Task] = set()
++
++
++class _AdmittedStream:
++    """Async iterator that aborts an admitted request even if never iterated."""
++
++    def __init__(
++        self,
++        llm: "AsyncLLM",
++        q: RequestOutputCollector,
++        request_id: str,
++    ) -> None:
++        self._llm = llm
++        self._q = q
++        self._request_id = request_id
++        self._agen = llm._stream_from_queue(q, request_id)
++        self._started = False
++        self._closed = False
++
++    def __aiter__(self) -> "_AdmittedStream":
++        return self
++
++    async def __anext__(self) -> RequestOutput:
++        if self._closed:
++            raise StopAsyncIteration
++        self._started = True
++        try:
++            return await self._agen.__anext__()
++        except BaseException:
++            self._closed = True
++            raise
++
++    async def aclose(self) -> None:
++        if self._closed:
++            return
++        self._closed = True
++        await self._agen.aclose()
++        if not self._started:
++            try:
++                await self._llm.abort(self._q.request_id, internal=True)
++            finally:
++                self._q.close()
++
++    async def _abort_on_gc(self) -> None:
++        try:
++            await self._llm.abort(self._q.request_id, internal=True)
++        except Exception:
++            pass
++        finally:
++            self._q.close()
++
++    def __del__(self) -> None:
++        if self._closed or self._started:
++            return
++        self._closed = True
++        try:
++            loop = asyncio.get_running_loop()
++        except RuntimeError:
++            self._q.close()
++            return
++        if loop.is_closed():
++            self._q.close()
++            return
++        task = loop.create_task(self._abort_on_gc())
++        _PENDING_GC_ABORTS.add(task)
++        task.add_done_callback(_PENDING_GC_ABORTS.discard)
++
++
+ class AsyncLLM(EngineClient):
+     """An asynchronous wrapper for the vLLM engine."""
+ 
+@@ -539,6 +608,8 @@
+         assert isinstance(parent_params, SamplingParams)
+ 
+         # Fan out child requests (for n>1).
++        queue._admit_n = parent_params.n
++        queue._admit_remaining = parent_params.n
+         parent_request = ParentRequest(request)
+         child_requests: list[EngineCoreRequest] = []
+         for idx in range(parent_params.n):
+@@ -727,6 +798,194 @@
+     # requests we don't need to send multiple messages to core proc,
+     # and so we don't need multiple streams which then get
+     # re-multiplexed in the API server anyhow.
++    def _dp_retry_ranks(self, tried: set[int]) -> list[int]:
++        ec = getattr(self, "engine_core", None)
++        core_engines = getattr(ec, "core_engines", None)
++        if not core_engines or len(core_engines) <= 1:
++            return []
++        num_engines = len(core_engines)
++        remaining = [i for i in range(num_engines) if i not in tried]
++        lb = getattr(ec, "lb_engines", None)
++        if lb and len(lb) == num_engines:
++            remaining.sort(key=lambda i: (lb[i][0] + lb[i][1], lb[i][2], i))
++        return remaining
++
++    async def _submit_admitted_request(
++        self,
++        prompt: EngineCoreRequest
++        | PromptType
++        | EngineInput
++        | AsyncGenerator[StreamingInput, None],
++        sampling_params: SamplingParams,
++        request_id: str,
++        *,
++        prompt_text: str | None = None,
++        lora_request: LoRARequest | None = None,
++        tokenization_kwargs: dict[str, Any] | None = None,
++        trace_headers: Mapping[str, str] | None = None,
++        priority: int = 0,
++        data_parallel_rank: int | None = None,
++        session_id: str | None = None,
++        kv_hints: KvHintsEnvelope | None = None,
++        reasoning_ended: bool | None = None,
++        reasoning_parser_kwargs: dict[str, Any] | None = None,
++    ) -> RequestOutputCollector:
++        can_dp_retry = (
++            data_parallel_rank is None
++            and getattr(sampling_params, "n", 1) == 1
++            and not isinstance(prompt, (AsyncGenerator, EngineCoreRequest))
++            and bool(self._dp_retry_ranks(set()))
++        )
++        tried: set[int] = set()
++        rank_arg = data_parallel_rank
++        while True:
++            q: RequestOutputCollector | None = None
++            try:
++                q = await self.add_request(
++                    request_id,
++                    prompt,
++                    sampling_params,
++                    lora_request=lora_request,
++                    tokenization_kwargs=tokenization_kwargs,
++                    trace_headers=trace_headers,
++                    priority=priority,
++                    data_parallel_rank=rank_arg,
++                    session_id=session_id,
++                    kv_hints=kv_hints,
++                    prompt_text=prompt_text,
++                    reasoning_ended=reasoning_ended,
++                    reasoning_parser_kwargs=reasoning_parser_kwargs,
++                )
++                await q.admitted.wait()
++                if q._admit_exc is None:
++                    return q
++                exc = q._admit_exc
++                if isinstance(exc, EngineOverloadedError) and can_dp_retry:
++                    rejected_idx = q._admit_engine_index
++                    await self.abort(q.request_id, internal=True)
++                    q.close()
++                    q = None
++                    if rejected_idx is not None:
++                        tried.add(rejected_idx)
++                    elif rank_arg is not None:
++                        tried.add(rank_arg)
++                    candidates = self._dp_retry_ranks(tried)
++                    if candidates:
++                        rank_arg = candidates[0]
++                        tried.add(rank_arg)
++                        continue
++                raise exc
++            except (VLLMClientError, GracefulHTTPError, GenerationError) as e:
++                if isinstance(e, EngineOverloadedError):
++                    self._record_admission_rejection(e.reason)
++                if q is not None:
++                    await self.abort(q.request_id, internal=True)
++                    q.close()
++                raise
++            except BaseException:
++                if q is not None:
++                    await self.abort(q.request_id, internal=True)
++                    q.close()
++                raise
++
++    async def _stream_from_queue(
++        self,
++        q: RequestOutputCollector,
++        request_id: str,
++    ) -> AsyncGenerator[RequestOutput, None]:
++        try:
++            finished = False
++            while not finished:
++                out = q.get_nowait() or await q.get()
++                assert isinstance(out, RequestOutput)
++                finished = out.finished
++                if out is not STREAM_FINISHED:
++                    yield out
++        except (asyncio.CancelledError, GeneratorExit):
++            await self.abort(q.request_id, internal=True)
++            if self.log_requests:
++                logger.info("Request %s aborted.", request_id)
++            raise
++        except EngineDeadError:
++            if self.log_requests:
++                logger.info("Request %s failed (engine dead).", request_id)
++            raise
++        except (VLLMClientError, GracefulHTTPError, GenerationError) as e:
++            if isinstance(e, EngineOverloadedError):
++                self._record_admission_rejection(e.reason)
++            await self.abort(q.request_id, internal=True)
++            if self.log_requests:
++                logger.info("Request %s failed (bad request): %s.", request_id, e)
++            raise
++        except InputStreamError as e:
++            await self.abort(q.request_id, internal=True)
++            if self.log_requests:
++                logger.info("Request %s failed (input error): %s.", request_id, e)
++            raise e.cause from e
++        except Exception as e:
++            await self.abort(q.request_id, internal=True)
++            if self.log_requests:
++                logger.info("Request %s failed due to %s.", request_id, e)
++            raise EngineGenerateError() from e
++        finally:
++            q.close()
++
++    async def start_generate(
++        self,
++        prompt: EngineCoreRequest
++        | PromptType
++        | EngineInput
++        | AsyncGenerator[StreamingInput, None],
++        sampling_params: SamplingParams,
++        request_id: str,
++        *,
++        prompt_text: str | None = None,
++        lora_request: LoRARequest | None = None,
++        tokenization_kwargs: dict[str, Any] | None = None,
++        trace_headers: Mapping[str, str] | None = None,
++        priority: int = 0,
++        data_parallel_rank: int | None = None,
++        session_id: str | None = None,
++        kv_hints: KvHintsEnvelope | None = None,
++        reasoning_ended: bool | None = None,
++        reasoning_parser_kwargs: dict[str, Any] | None = None,
++    ) -> AsyncGenerator[RequestOutput, None]:
++        """Submit and await EngineCore admission before starting an SSE stream."""
++        from vllm.v1.core.sched.admission_p26 import admission_enabled_for_config
++
++        if not admission_enabled_for_config(self.vllm_config):
++            return self.generate(
++                prompt,
++                sampling_params,
++                request_id,
++                prompt_text=prompt_text,
++                lora_request=lora_request,
++                tokenization_kwargs=tokenization_kwargs,
++                trace_headers=trace_headers,
++                priority=priority,
++                data_parallel_rank=data_parallel_rank,
++                session_id=session_id,
++                kv_hints=kv_hints,
++                reasoning_ended=reasoning_ended,
++                reasoning_parser_kwargs=reasoning_parser_kwargs,
++            )
++        q = await self._submit_admitted_request(
++            prompt,
++            sampling_params,
++            request_id,
++            prompt_text=prompt_text,
++            lora_request=lora_request,
++            tokenization_kwargs=tokenization_kwargs,
++            trace_headers=trace_headers,
++            priority=priority,
++            data_parallel_rank=data_parallel_rank,
++            session_id=session_id,
++            kv_hints=kv_hints,
++            reasoning_ended=reasoning_ended,
++            reasoning_parser_kwargs=reasoning_parser_kwargs,
++        )
++        return _AdmittedStream(self, q, request_id)
++
+     async def generate(
+         self,
+         prompt: EngineCoreRequest
+@@ -772,6 +1031,28 @@
+             >>> gen = self.generate(engine_input, sampling_params, request_id)
+ 
+         """
++        from vllm.v1.core.sched.admission_p26 import admission_enabled_for_config
++
++        if admission_enabled_for_config(self.vllm_config):
++            q = await self._submit_admitted_request(
++                prompt,
++                sampling_params,
++                request_id,
++                prompt_text=prompt_text,
++                lora_request=lora_request,
++                tokenization_kwargs=tokenization_kwargs,
++                trace_headers=trace_headers,
++                priority=priority,
++                data_parallel_rank=data_parallel_rank,
++                session_id=session_id,
++                kv_hints=kv_hints,
++                reasoning_ended=reasoning_ended,
++                reasoning_parser_kwargs=reasoning_parser_kwargs,
++            )
++            async for out in self._stream_from_queue(q, request_id):
++                yield out
++            return
++
+         q: RequestOutputCollector | None = None
+         try:
+             q = await self.add_request(
+@@ -823,6 +1104,8 @@
+ 
+         # Request validation error or admission control rejection.
+         except (VLLMClientError, GracefulHTTPError, GenerationError) as e:
++            if isinstance(e, EngineOverloadedError):
++                self._record_admission_rejection(e.reason)
+             if q is not None:
+                 # E.g. a paused engine rejected one child: reclaim its n>1 siblings.
+                 await self.abort(q.request_id, internal=True)
+@@ -884,8 +1167,12 @@
+                     outputs = await engine_core.get_output_async()
+                     num_outputs = len(outputs.outputs)
+ 
++                    has_real_outputs = any(
++                        not (eco.error is not None and eco.error.code == "p26_admitted")
++                        for eco in outputs.outputs
++                    )
+                     iteration_stats = (
+-                        IterationStats() if (log_stats and num_outputs) else None
++                        IterationStats() if (log_stats and has_real_outputs) else None
+                     )
+ 
+                     # Split outputs into chunks of at most
+@@ -911,6 +1198,7 @@
+                             outputs.timestamp,
+                             iteration_stats,
+                             weight_version=outputs.weight_version,
++                            engine_index=outputs.engine_index,
+                         )
+                         # NOTE: RequestOutputs are pushed to their queues.
+                         assert not processed_outputs.request_outputs
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -67,6 +67,7 @@
+     resolve_kv_cache_block_sizes,
+     update_kv_cache_capacity,
+ )
++from vllm.v1.core.sched.admission_p26 import ADMITTED_CODE, AdmissionP26
+ from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+ from vllm.v1.core.sched.output import SchedulerOutput
+ from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+@@ -1806,7 +1807,12 @@
+             req, request_wave = request
+             if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(req):
+                 return
++            ack_needed = self._check_add_admission(req)
++            if ack_needed is None:
++                return
+             self.add_request(req, request_wave)
++            if ack_needed:
++                self._send_admitted_ack(req.request_id, req.client_index)
+         elif request_type == EngineCoreRequestType.ABORT:
+             self.abort_requests(request)
+         elif request_type == EngineCoreRequestType.UTILITY:
+@@ -1863,6 +1869,50 @@
+             self.add_request(request)
+         return True
+ 
++    def _check_add_admission(self, request: Request) -> bool | None:
++        """Patch 35: class-aware load shedding (429), off unless VLLM_ADMIT_* active.
++
++        Returns None if rejected (429 already sent), True if admission is active
++        and the request was admitted (caller sends an immediate ack before
++        prefill), or False if admission is disabled.
++        """
++        admission = self.__dict__.get("_p26_admission")
++        if admission is None:
++            admission = self._p26_admission = AdmissionP26.from_env(self.scheduler)
++        if not admission.enabled:
++            return False
++        try:
++            reason = admission.verdict(self.scheduler, request)
++        except Exception:
++            logger.exception(
++                "[admission] unexpected error evaluating request_id=%s; admitting",
++                request.request_id,
++            )
++            return True
++        if reason is None:
++            return True
++        logger.debug(
++            "[admission] rejecting request_id=%s reason=%s", request.request_id, reason
++        )
++        error = RequestError(
++            code=reason,
++            message="Engine at capacity for this request class; retry later.",
++            retryable=True,
++        )
++        self._send_finish_outputs_to_client(
++            [request.request_id], request.client_index, FinishReason.ERROR, error
++        )
++        return None
++
++    def _send_admitted_ack(self, req_id: str, client_index: int) -> None:
++        ack = EngineCoreOutput(
++            req_id,
++            [],
++            finish_reason=None,
++            error=RequestError(code=ADMITTED_CODE, message="", retryable=False),
++        )
++        self.output_queue.put_nowait((client_index, EngineCoreOutputs(outputs=[ack])))
++
+     def _reject_utility_in_shutdown(
+         self, client_idx: int, call_id: int, method_name: str
+     ) -> bool:
+--- /dev/null
++++ b/vllm/v1/core/sched/admission_p26.py
+@@ -0,0 +1,263 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Patch 35: class- and cache-aware engine-core admission (HTTP 429 shedding).
++
++Called from ``EngineCoreProc._handle_client_request`` (ADD), after the paused
++check and before ``add_request``. It measures work in UNCACHED prompt tokens
++(the prefix-cache hit is subtracted with a side-effect-free probe), per engine
++rank, and needs no collective.
++
++Classes (by uncached tokens of the new request, ``VLLM_ADMIT_LONG_CUTOFF_TOKENS``,
++0 disables long classification):
++  short: reject when other shorts are queued and
++         queued_short_uncached + own > VLLM_ADMIT_SHORT_MAX_TOKENS.
++         A lone short always fits (nothing queued -> admit).
++  long:  reject (overloaded_long_count) when VLLM_ADMIT_LONG_REJECT_ALL=1 or
++         in-flight longs >= VLLM_ADMIT_LONG_MAX_INFLIGHT, or
++         (overloaded_long_yield) when the short backlog (uncached tokens of
++         shorts only, never longs) exceeds VLLM_ADMIT_LONG_YIELD_SHORT_TOKENS
++         (0 = off). Cold large prefills are shed first; shorts keep being
++         accepted up to their own hard limit.
++
++Role gate: runs only when ``resolve_role_from_config`` returns ``"prefill"``
++(``kv_role=kv_producer`` or ``VLLM_ADMIT_ROLE=prefill``). Per request,
++``do_remote_prefill`` is never shed. Every knob is per engine core = per DP
++rank. Every knob is 0/unset = off, and the whole module is then inert.
++"""
++
++import os
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++ADMITTED_CODE = "p26_admitted"
++REASON_SHORT = "overloaded_short"
++REASON_LONG = "overloaded_long_count"
++REASON_LONG_YIELD = "overloaded_long_yield"
++REASONS = (REASON_SHORT, REASON_LONG, REASON_LONG_YIELD)
++
++DEFAULT_LONG_CUTOFF_TOKENS = 65536
++
++
++def _env_int(name: str, default: int = 0) -> int:
++    raw = os.environ.get(name)
++    if raw is None or not raw.strip():
++        return default
++    try:
++        return max(0, int(raw))
++    except ValueError:
++        logger.warning("Ignoring non-integer %s=%r (using %d)", name, raw, default)
++        return default
++
++
++def _env_bool(name: str, default: bool = False) -> bool:
++    raw = os.environ.get(name)
++    if raw is None or not raw.strip():
++        return default
++    v = raw.strip().lower()
++    if v in ("1", "true", "yes", "on"):
++        return True
++    if v in ("0", "false", "no", "off"):
++        return False
++    logger.warning("Ignoring non-boolean %s=%r (using %s)", name, raw, default)
++    return default
++
++
++def resolve_role_from_config(vllm_config) -> str:
++    """'prefill' or 'off'. Explicit: shedding runs only on a prefill/opted-in engine."""
++    forced = os.environ.get("VLLM_ADMIT_ROLE", "").strip().lower()
++    if forced in ("prefill", "off"):
++        return forced
++    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
++    return "prefill" if getattr(kv_cfg, "kv_role", None) == "kv_producer" else "off"
++
++
++def resolve_role(scheduler) -> str:
++    return resolve_role_from_config(getattr(scheduler, "vllm_config", None))
++
++
++def admission_enabled_for_config(vllm_config) -> bool:
++    """True iff both role gate and at least one admission limit are active."""
++    if resolve_role_from_config(vllm_config) != "prefill":
++        return False
++    return (
++        _env_int("VLLM_ADMIT_SHORT_MAX_TOKENS") > 0
++        or _env_int("VLLM_ADMIT_LONG_MAX_INFLIGHT") > 0
++        or _env_int("VLLM_ADMIT_LONG_YIELD_SHORT_TOKENS") > 0
++        or _env_bool("VLLM_ADMIT_LONG_REJECT_ALL")
++    )
++
++
++def _is_decode_side(req) -> bool:
++    kvp = getattr(req, "kv_transfer_params", None)
++    return bool(kvp) and bool(kvp.get("do_remote_prefill"))
++
++
++def _not_started(req) -> bool:
++    """Nothing computed on this rank (never started, or preempted and reset)."""
++    return req.num_computed_tokens == 0
++
++
++def _remaining_uncached(req) -> int:
++    """Prompt tokens this request still has to compute on this rank."""
++    if _not_started(req):
++        est = getattr(req, "p26_uncached", None)
++        if est is not None:
++            return est
++    return max(0, req.num_prompt_tokens - req.num_computed_tokens)
++
++
++def _probe_cached_tokens(sched, req) -> int:
++    """Side-effect-free local prefix-cache hit length in tokens."""
++    mgr = sched.kv_cache_manager
++    if hasattr(mgr, "get_num_cached_tokens"):
++        return int(mgr.get_num_cached_tokens(req))
++    if hasattr(mgr, "prefix_cache_lookup_enabled") and not mgr.prefix_cache_lookup_enabled(req):
++        return 0
++    coord = getattr(mgr, "coordinator", None)
++    if coord is None or not hasattr(coord, "find_longest_cache_hit"):
++        return 0
++    block_hashes = getattr(req, "block_hashes", None)
++    if not block_hashes:
++        return 0
++    max_hit = (
++        req.get_max_cache_hit_length(None)
++        if hasattr(req, "get_max_cache_hit_length")
++        else max(0, req.num_prompt_tokens - 1)
++    )
++    _, num_hits, _ = coord.find_longest_cache_hit(block_hashes, max_hit)
++    return int(num_hits)
++
++
++class AdmissionP26:
++    def __init__(
++        self,
++        short_max_tokens: int = 0,
++        long_max_inflight: int = 0,
++        cutoff: int = DEFAULT_LONG_CUTOFF_TOKENS,
++        long_yield_short_tokens: int = 0,
++        long_reject_all: bool = False,
++    ) -> None:
++        self.long_reject_all = long_reject_all
++        self.long_yield_short_tokens = long_yield_short_tokens
++        self.short_max_tokens = short_max_tokens
++        self.long_max_inflight = long_max_inflight
++        self.cutoff = cutoff
++        self.rejected: dict[str, int] = {r: 0 for r in REASONS}
++
++    @classmethod
++    def from_env(cls, scheduler=None) -> "AdmissionP26":
++        ctl = cls(
++            short_max_tokens=_env_int("VLLM_ADMIT_SHORT_MAX_TOKENS"),
++            long_max_inflight=_env_int("VLLM_ADMIT_LONG_MAX_INFLIGHT"),
++            cutoff=_env_int(
++                "VLLM_ADMIT_LONG_CUTOFF_TOKENS", DEFAULT_LONG_CUTOFF_TOKENS
++            ),
++            long_yield_short_tokens=_env_int("VLLM_ADMIT_LONG_YIELD_SHORT_TOKENS"),
++            long_reject_all=_env_bool("VLLM_ADMIT_LONG_REJECT_ALL"),
++        )
++        if ctl.enabled and scheduler is not None and resolve_role(scheduler) != "prefill":
++            logger.warning(
++                "VLLM_ADMIT_* is set but this engine is not identified as a "
++                "prefill engine (kv_role=kv_producer or VLLM_ADMIT_ROLE=prefill); "
++                "admission shedding is disabled."
++            )
++            ctl.short_max_tokens = ctl.long_max_inflight = 0
++            ctl.long_yield_short_tokens = 0
++            ctl.long_reject_all = False
++        if ctl.enabled:
++            logger.info(
++                "Patch 35 admission: short_max_tokens=%d long_max_inflight=%d "
++                "long_yield_short_tokens=%d cutoff=%d long_reject_all=%s",
++                ctl.short_max_tokens,
++                ctl.long_max_inflight,
++                ctl.long_yield_short_tokens,
++                ctl.cutoff,
++                ctl.long_reject_all,
++            )
++        return ctl
++
++    @property
++    def enabled(self) -> bool:
++        return (
++            self.short_max_tokens > 0
++            or self.long_max_inflight > 0
++            or self.long_yield_short_tokens > 0
++            or self.long_reject_all
++        )
++
++    def _exempt(self, sched, req) -> bool:
++        return (
++            _is_decode_side(req)
++            or req.abort_immediately
++            or req.resumable
++            or req.sampling_params is None
++            or sched.has_request(req.request_id)
++        )
++
++    def _is_long_tokens(self, tokens: int) -> bool:
++        return self.cutoff > 0 and tokens > self.cutoff
++
++    def backlog(self, sched) -> tuple[int, int]:
++        """(uncached tokens queued in short requests, number of in-flight longs)."""
++        short_q = longs = 0
++        for r in sched.requests.values():
++            if r.is_finished() or _is_decode_side(r):
++                continue
++            if _not_started(r):
++                try:
++                    hit = _probe_cached_tokens(sched, r)
++                    r.p26_uncached = max(0, r.num_prompt_tokens - hit)
++                    r.p26_long = self._is_long_tokens(r.p26_uncached)
++                except Exception:
++                    pass
++            rem = _remaining_uncached(r)
++            if rem <= 0:
++                r.p26_long = None
++                continue
++            is_long = getattr(r, "p26_long", None)
++            if is_long is None:
++                is_long = self._is_long_tokens(rem)
++                r.p26_long = is_long
++            if is_long:
++                longs += 1
++            else:
++                short_q += rem
++        return short_q, longs
++
++    def verdict(self, sched, req) -> str | None:
++        """None to admit, else the rejection reason. Never mutates the cache."""
++        if not self.enabled or self._exempt(sched, req):
++            return None
++        try:
++            hit = _probe_cached_tokens(sched, req)
++        except Exception:
++            logger.exception("Patch 35 cache probe failed; admitting request")
++            return None
++        own = max(0, req.num_prompt_tokens - hit)
++        is_long = self._is_long_tokens(own)
++        short_q, longs = self.backlog(sched)
++        reason = None
++        if is_long:
++            if self.long_reject_all:
++                reason = REASON_LONG
++            elif self.long_max_inflight > 0 and longs >= self.long_max_inflight:
++                reason = REASON_LONG
++            elif (
++                self.long_yield_short_tokens > 0
++                and short_q > self.long_yield_short_tokens
++            ):
++                reason = REASON_LONG_YIELD
++        elif (
++            self.short_max_tokens > 0
++            and short_q > 0
++            and short_q + own > self.short_max_tokens
++        ):
++            reason = REASON_SHORT
++        if reason is not None:
++            self.rejected[reason] += 1
++            return reason
++        req.p26_long = is_long
++        req.p26_uncached = own
++        return None

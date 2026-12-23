@@ -1,0 +1,261 @@
+--- a/flashinfer/comm/fd_exchange.py
++++ b/flashinfer/comm/fd_exchange.py
+@@ -43,6 +43,14 @@
+ 
+ logger = logging.getLogger(__name__)
+ 
++
++def _fd_xchg_base_dir() -> str | None:
++    d = os.environ.get("FLASHINFER_FD_EXCHANGE_DIR")
++    if d:
++        os.makedirs(d, exist_ok=True)
++        return d
++    return None
++
+ _FD_ITEMSIZE = array.array("i").itemsize
+ _TIMEOUT_S = 30.0
+ 
+@@ -131,6 +139,7 @@
+     # Private temp dir per rank prevents path collisions between concurrent groups.
+     with tempfile.TemporaryDirectory(
+         prefix=f"cuda_fd_xchg_{os.getpid()}_{comm_rank}_",
++        dir=_fd_xchg_base_dir(),
+         ignore_cleanup_errors=True,
+     ) as xchg_dir:
+         sock_path = os.path.join(xchg_dir, "fd.sock")
+@@ -216,6 +225,7 @@
+ 
+     with tempfile.TemporaryDirectory(
+         prefix=f"cuda_fd_bcast_{os.getpid()}_{comm_rank}_",
++        dir=_fd_xchg_base_dir(),
+         ignore_cleanup_errors=True,
+     ) as xchg_dir:
+         sock_path = os.path.join(xchg_dir, "fd.sock")
+--- a/vllm/distributed/device_communicators/all2all.py
++++ b/vllm/distributed/device_communicators/all2all.py
+@@ -764,7 +764,11 @@
+ 
+ 
+ class FlashInferNVLinkOneSidedManager(All2AllManagerBase):
+-    """MoE EP communication using FlashInfer's NVLink one-sided wrapper."""
++    """MoE EP communication using FlashInfer's NVLink one-sided wrapper.
++
++    Patched (NEAR) to support heterogeneous (top_k, num_experts) (e.g. DS4.1 main top_k=6
++    + DSpark draft top_k=3) and configurable Lamport transport via VLLM_NEAR_FI_ONESIDED_LAMPORT.
++    """
+ 
+     def __init__(self, cpu_group):
+         assert has_flashinfer_nvlink_one_sided(), (
+@@ -774,6 +778,7 @@
+         super().__init__(cpu_group)
+         self.initialized = False
+         self.communication: NVLinkOneSidedAlltoAll | None = None
++        self._comms: dict[tuple[int, int], NVLinkOneSidedAlltoAll] = {}
+         self.top_k = 0
+         self.num_experts = 0
+ 
+@@ -786,7 +791,8 @@
+         dispatch_format: "QuantFormat | None" = None,
+         extra_payload_bytes_per_token: int = 0,
+     ) -> None:
+-        """Share the largest token, dispatch-row and combine-row capacities."""
++        """Share the largest token, dispatch-row and combine-row capacities per (top_k, num_experts)."""
++        import os as _os
+         from flashinfer.moe_ep import (
+             BootstrapConfig,
+             MoEEpCommParams,
+@@ -795,19 +801,9 @@
+             create_communication,
+         )
+ 
+-        if self.initialized:
+-            assert top_k == self.top_k, (
+-                "FlashInfer one-sided communication does not support "
+-                f"heterogeneous top_k (got {top_k}, was built with {self.top_k})"
+-            )
+-            assert num_experts == self.num_experts, (
+-                "FlashInfer one-sided communication does not support "
+-                f"heterogeneous num_experts (got {num_experts}, "
+-                f"was built with {self.num_experts})"
+-            )
+-
+         if extra_payload_bytes_per_token < 0:
+             raise ValueError("extra_payload_bytes_per_token must be non-negative")
++        key = (int(top_k), int(num_experts))
+         params = MoEEpCommParams(
+             num_experts=num_experts,
+             top_k=top_k,
+@@ -816,7 +812,7 @@
+             dtype=torch.bfloat16,
+             dispatch_format=dispatch_format,
+         )
+-        communication = self.communication
++        communication = self._comms.get(key)
+         if communication is not None:
+             previous_max = communication.params.max_tokens_per_rank
+             previous_extra = communication.config.extra_payload_bytes_per_token
+@@ -832,8 +828,6 @@
+                 and dispatch_bytes <= previous_bytes
+             ):
+                 return
+-            # Use the larger hidden size for combine capacity. Its dispatch
+-            # format may need fewer bytes than another layer's actual payload.
+             if hidden_size < communication.params.hidden_size or (
+                 hidden_size == communication.params.hidden_size
+                 and dispatch_bytes < previous_bytes
+@@ -850,7 +844,16 @@
+             CustomCommunicator,
+         )
+ 
+-        # MNNVL handle exchange must cover EP (= DP*PCP*TP), including with PP.
++        lam_env = _os.environ.get("VLLM_NEAR_FI_ONESIDED_LAMPORT", "0").strip().lower()
++        if lam_env in ("1", "true", "yes"):
++            lamport_opt: bool | None = True
++        elif lam_env in ("auto", "none"):
++            lamport_opt = None
++        else:
++            lamport_opt = False
++        lam_max_env = _os.environ.get("VLLM_NEAR_FI_ONESIDED_LAMPORT_MAX_TOKENS", "").strip()
++        lam_max_opt = int(lam_max_env) if lam_max_env else None
++
+         bootstrap = BootstrapConfig(
+             world_size=self.world_size,
+             rank=self.rank,
+@@ -861,40 +864,48 @@
+             extra_payload_bytes_per_token=extra_payload_bytes_per_token,
+             use_low_precision_combine=envs.VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE,
+             comm_backend=CustomCommunicator(self.cpu_group),
+-            # Keep the fence transport; FlashInfer otherwise picks CFT counted
+-            # writes or the Lamport transport where the platform supports them.
+             cft=False,
+-            lamport=False,
++            lamport=lamport_opt,
++            lamport_max_tokens=lam_max_opt,
+         )
+         if communication is not None:
+-            # Growth happens during model initialization, before graph capture.
+-            # Destroy the old wrapper on every rank before replacing it;
+-            # FlashInfer owns the underlying workspace cache.
+             torch.accelerator.synchronize()
+             dist.barrier(group=self.cpu_group)
+-            self.cleanup()
++            communication.destroy()
++            del self._comms[key]
+             dist.barrier(group=self.cpu_group)
+         torch.accelerator.empty_cache()
+-        # Bootstrap metadata must stay on the CPU even when model layers are
+-        # constructed under a CUDA default-device context.
+         with torch.device("cpu"):
+             replacement = create_communication(bootstrap, params, backend=config)
+         assert isinstance(replacement, NVLinkOneSidedAlltoAll)
+-        self.communication = replacement
+-        self.top_k = top_k
+-        self.num_experts = num_experts
++        self._comms[key] = replacement
++        if self.communication is None:
++            self.communication = replacement
++            self.top_k = top_k
++            self.num_experts = num_experts
+         self.initialized = True
+         logger.info(
+-            "FlashInfer One-sided NVLink initialized for rank %s, size %s, hidden %s",
++            "FlashInfer One-sided NVLink initialized for rank %s, size %s, hidden %s, "
++            "top_k %s, num_experts %s, lamport=%s (max_tok=%s)",
+             self.rank,
+             self.world_size,
+             params.hidden_size,
++            top_k,
++            num_experts,
++            lamport_opt,
++            getattr(replacement, "lamport_max_tokens", 0),
+         )
+         dist.barrier(group=self.cpu_group)
+ 
+-    def get_communication(self) -> "NVLinkOneSidedAlltoAll":
+-        # Resolve at use time: another layer can grow the shared capacity during
+-        # model construction, replacing the wrapper created for an earlier layer.
++    def get_communication(
++        self, top_k: int | None = None, num_experts: int | None = None
++    ) -> "NVLinkOneSidedAlltoAll":
++        if top_k is not None and num_experts is not None:
++            comm = self._comms.get((int(top_k), int(num_experts)))
++            assert comm is not None, (
++                f"One-sided communication not initialized for top_k={top_k}, num_experts={num_experts}"
++            )
++            return comm
+         assert self.communication is not None, "One-sided communication not initialized"
+         return self.communication
+ 
+@@ -902,18 +913,17 @@
+         return self
+ 
+     def cleanup(self):
+-        if self.communication is not None:
+-            self.communication.destroy()
+-            self.communication = None
++        for comm in list(self._comms.values()):
++            comm.destroy()
++        self._comms.clear()
++        self.communication = None
+         self.initialized = False
+ 
+     def checkpoint_prepare(self) -> None:
+-        if self.communication is not None:
+-            communication = self.communication
++        for communication in self._comms.values():
+             if hasattr(communication, "checkpoint_prepare"):
+                 communication.checkpoint_prepare()
+             else:
+-                # FlashInfer 0.7.2 exposes checkpoints on the wrapped backend.
+                 communication.alltoall.checkpoint_prepare()
+ 
+     def checkpoint_restore(self) -> None:
+@@ -922,13 +932,12 @@
+                 CustomCommunicator,
+             )
+ 
+-            communicator = CustomCommunicator(self.cpu_group)
+-            communication = self.get_communication()
+-            if hasattr(communication, "checkpoint_restore"):
+-                communication.checkpoint_restore(communicator)
+-            else:
+-                communication.alltoall.checkpoint_restore(communicator)
+-
++            for communication in self._comms.values():
++                communicator = CustomCommunicator(self.cpu_group)
++                if hasattr(communication, "checkpoint_restore"):
++                    communication.checkpoint_restore(communicator)
++                else:
++                    communication.alltoall.checkpoint_restore(communicator)
+ 
+ class MoriAll2AllManager(All2AllManagerBase):
+     def __init__(self, cpu_group, all2all_backend: str):
+--- a/vllm/model_executor/layers/fused_moe/prepare_finalize/flashinfer_nvlink_one_sided.py
++++ b/vllm/model_executor/layers/fused_moe/prepare_finalize/flashinfer_nvlink_one_sided.py
+@@ -93,7 +93,7 @@
+             return None
+         if dtype not in (torch.bfloat16, torch.float16):
+             return None
+-        communication = self.all2all_manager.get_communication()
++        communication = self.all2all_manager.get_communication(self.top_k, self.num_experts)
+         buffer = communication.get_combine_input_buffer(dtype)
+         if tuple(buffer.shape) != tuple(shape) or buffer.device != device:
+             return None
+@@ -137,7 +137,7 @@
+                 mx_alignment=quant_config.mx_alignment,
+             )
+ 
+-        communication = self.all2all_manager.get_communication()
++        communication = self.all2all_manager.get_communication(self.top_k, self.num_experts)
+         received = communication.dispatch(
+             dispatch_x,
+             topk_ids,
+@@ -171,7 +171,7 @@
+         apply_router_weight_on_input: bool,
+         weight_and_reduce_impl: mk.TopKWeightAndReduce,
+     ) -> None:
+-        communication = self.all2all_manager.get_communication()
++        communication = self.all2all_manager.get_communication(self.top_k, self.num_experts)
+         communication.combine(
+             fused_expert_output,
+             output=output,

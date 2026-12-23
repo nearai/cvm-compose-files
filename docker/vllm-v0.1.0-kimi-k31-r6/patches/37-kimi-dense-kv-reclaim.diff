@@ -1,0 +1,311 @@
+--- /dev/null
++++ b/kimi_exp81_reclaim_helpers.py
+@@ -0,0 +1,273 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Runtime INT8-g128 embed_tokens + DeepGEMM E8M0 FP8 lm_head / ViT reclamation helpers."""
++from __future__ import annotations
++
++import os
++import torch
++import torch.nn.functional as F
++from vllm.triton_utils import tl, triton
++
++@triton.jit(do_not_specialize=["num_tokens"])
++def _embed_int8_g128_gather_kernel(
++    w_q_ptr,       # *int8 [V, H]
++    scales_ptr,    # *bf16 [V, H // 128]
++    ids_ptr,       # *int64 [num_tokens]
++    out_ptr,       # *bf16 [num_tokens, H]
++    num_tokens,
++    VOCAB_SIZE: tl.constexpr,
++    HIDDEN_DIM: tl.constexpr,
++    BLOCK_COLS: tl.constexpr,  # 512 cols = 4 g128 groups (7168 = 14 * 512 exact!)
++):
++    pid_tok = tl.program_id(0)
++    pid_tile = tl.program_id(1)
++    if pid_tok >= num_tokens:
++        return
++    tok_id = tl.load(ids_ptr + pid_tok).to(tl.int64)
++    valid = (tok_id >= 0) & (tok_id < VOCAB_SIZE)
++    safe_id = tl.where(valid, tok_id, 0)
++
++    N_SCALES: tl.constexpr = HIDDEN_DIM // 128
++    col_offs = pid_tile * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
++    col_mask = col_offs < HIDDEN_DIM
++    scale_offs = col_offs // 128
++
++    q = tl.load(
++        w_q_ptr + safe_id * HIDDEN_DIM + col_offs.to(tl.int64),
++        mask=valid & col_mask,
++        other=0,
++    ).to(tl.float32)
++    sc = tl.load(
++        scales_ptr + safe_id * N_SCALES + scale_offs.to(tl.int64),
++        mask=valid & col_mask,
++        other=0.0,
++    ).to(tl.float32)
++    val = tl.where(valid, q * sc, 0.0).to(tl.bfloat16)
++    out_row = out_ptr + pid_tok.to(tl.int64) * HIDDEN_DIM
++    tl.store(out_row + col_offs.to(tl.int64), val, mask=col_mask)
++
++
++class _Exp81INT8EmbeddingMethod:
++    """Drop-in VocabParallelEmbedding.quant_method backed by per-g128 INT8 HBM weights."""
++
++    def __init__(self, vocab_size: int, hidden_dim: int):
++        self.vocab_size = int(vocab_size)
++        self.hidden_dim = int(hidden_dim)
++
++    def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
++        orig_shape = input_.shape
++        flat_ids = input_.reshape(-1)
++        if flat_ids.dtype != torch.int64:
++            flat_ids = flat_ids.to(torch.int64)
++        n_tok = int(flat_ids.numel())
++        out = torch.empty((n_tok, self.hidden_dim), dtype=torch.bfloat16, device=layer.weight.device)
++        if n_tok > 0:
++            block_cols = 512
++            n_tiles = (self.hidden_dim + block_cols - 1) // block_cols
++            _embed_int8_g128_gather_kernel[(n_tok, n_tiles)](
++                layer.weight,
++                layer.exp81_int8_scales,
++                flat_ids,
++                out,
++                n_tok,
++                VOCAB_SIZE=self.vocab_size,
++                HIDDEN_DIM=self.hidden_dim,
++                BLOCK_COLS=block_cols,
++            )
++        return out.view(*orig_shape, self.hidden_dim)
++
++
++def _quantize_bf16_to_int8_g128(w_bf16: torch.Tensor, dev: torch.device, chunk_rows: int = 8192):
++    """Chunked GPU quantization of [V, H] BF16 -> int8 [V, H] + BF16 scales [V, H//128]."""
++    v_rows, h_dim = int(w_bf16.shape[0]), int(w_bf16.shape[1])
++    assert h_dim % 128 == 0
++    n_groups = h_dim // 128
++    q_out = torch.empty((v_rows, h_dim), dtype=torch.int8, device=dev)
++    scales_out = torch.empty((v_rows, n_groups), dtype=torch.bfloat16, device=dev)
++    for s0 in range(0, v_rows, chunk_rows):
++        s1 = min(s0 + chunk_rows, v_rows)
++        blk = w_bf16[s0:s1].to(device=dev, dtype=torch.float32).view(-1, n_groups, 128)
++        absmax = blk.abs().amax(dim=-1, keepdim=True)
++        sc_bf16 = (absmax / 127.0).squeeze(-1).to(torch.bfloat16)
++        denom = sc_bf16.float().unsqueeze(-1).clamp_min(1e-12)
++        q = torch.round(blk / denom).clamp_(-127.0, 127.0).to(torch.int8).view(-1, h_dim)
++        q_out[s0:s1].copy_(q)
++        scales_out[s0:s1].copy_(sc_bf16)
++    return q_out, scales_out
++
++
++def exp81_apply_causal_lm_reclaim(causal_lm: torch.nn.Module) -> None:
++    """Apply opt-in INT8-g128 embed_tokens & FP8 E8M0 lm_head reclamation after weight loading."""
++    if getattr(causal_lm, "_exp81_reclaim_done", False):
++        return
++    causal_lm._exp81_reclaim_done = True
++
++    rank = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
++    dev = torch.device("cuda", rank) if torch.cuda.is_available() else torch.device("cpu")
++
++    # 1. embed_tokens -> per-g128 INT8 (-1,102 MiB/GPU, near-lossless rl2 ~ 0.0014)
++    if os.environ.get("VLLM_KIMI_EXP81_EMBED_INT8", "0") == "1":
++        emb = getattr(getattr(causal_lm, "model", None), "embed_tokens", None)
++        w = getattr(emb, "weight", None)
++        if emb is not None and isinstance(w, torch.Tensor) and w.ndim == 2 and w.dtype == torch.bfloat16:
++            with torch.no_grad():
++                v_rows, h_dim = int(w.shape[0]), int(w.shape[1])
++                orig_bytes = w.numel() * w.element_size()
++                sample_ids = torch.tensor([0, 1, 17, 1024, 50000, v_rows - 1], dtype=torch.int64, device=dev)
++                ref_rows = w.index_select(0, sample_ids.to(w.device)).to(dev).float() if rank == 0 else None
++
++                q_int8, scales = _quantize_bf16_to_int8_g128(w.detach(), dev)
++                emb.weight = torch.nn.Parameter(q_int8, requires_grad=False)
++                emb.register_buffer("exp81_int8_scales", scales, persistent=False)
++                emb.quant_method = _Exp81INT8EmbeddingMethod(v_rows, h_dim)
++                del w
++                torch.cuda.empty_cache()
++
++                if rank == 0 and ref_rows is not None:
++                    got_rows = emb.quant_method.embedding(emb, sample_ids).float()
++                    cos = float(F.cosine_similarity(got_rows.flatten(), ref_rows.flatten(), dim=0).item())
++                    rl2 = float((got_rows - ref_rows).norm().item() / max(ref_rows.norm().item(), 1e-6))
++                    nonfin = int((~torch.isfinite(got_rows)).sum().item())
++                    if nonfin != 0 or cos < 0.9995 or rl2 > 0.01:
++                        raise RuntimeError(f"[exp81][embed_int8] selftest FAILED: cos={cos:.6f} rl2={rl2:.5f} nf={nonfin}")
++                    saved_mib = (orig_bytes - (q_int8.nbytes + scales.nbytes)) / (1024 ** 2)
++                    print(
++                        f"[exp81][embed_int8] quantized embed_tokens ({v_rows}x{h_dim}) -> INT8-g128 "
++                        f"(saved=-{saved_mib:.1f} MiB/GPU, cos={cos:.6f}, rl2={rl2:.5f}, nonfin=0)",
++                        flush=True,
++                    )
++
++
++    # 2. lm_head -> Blackwell DeepGEMM E8M0 FP8 (-1,119 MiB/GPU)
++    if os.environ.get("VLLM_KIMI_EXP81_LMHEAD_FP8", "0") == "1":
++        lm_head = getattr(causal_lm, "lm_head", None)
++        w = getattr(lm_head, "weight", None)
++        if (
++            lm_head is not None
++            and isinstance(w, torch.Tensor)
++            and w.ndim == 2
++            and w.dtype == torch.bfloat16
++            and (int(w.shape[0]) % 128 == 0)
++            and (int(w.shape[1]) % 128 == 0)
++        ):
++            from vllm.model_executor.layers.quantization.utils.fp8_utils import (
++                deepgemm_post_process_fp8_weight_block,
++            )
++            from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import (
++                _W34DeepGemmFp8LinearMethod,
++                _w34_prewarm_deepgemm_shapes,
++            )
++            from vllm.third_party.deep_gemm import per_block_cast_to_fp8
++            from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
++
++            use_e8m0 = bool(is_deep_gemm_e8m0_used())
++            qm_fp8 = _W34DeepGemmFp8LinearMethod(use_e8m0)
++            with torch.no_grad():
++                out_dim, in_dim = int(w.shape[0]), int(w.shape[1])
++                orig_bytes = w.numel() * w.element_size()
++                w_gpu = w.detach().to(device=dev) if w.device.type == "cpu" else w.detach()
++                x_t = torch.randn((8, in_dim), dtype=torch.bfloat16, device=dev) * 0.2 if rank == 0 else None
++                ref_y = F.linear(x_t, w_gpu).float() if (rank == 0 and x_t is not None) else None
++
++                wq, ws = per_block_cast_to_fp8(w_gpu, use_ue8m0=use_e8m0, gran_k=128)
++                dg_w, dg_ws = deepgemm_post_process_fp8_weight_block(
++                    wq=wq, ws=ws, quant_block_shape=(128, 128), use_e8m0=use_e8m0
++                )
++                del wq, ws, w_gpu
++                lm_head.weight = torch.nn.Parameter(dg_w, requires_grad=False)
++                lm_head.register_buffer("w34_weight_scale", dg_ws, persistent=False)
++                lm_head.quant_method = qm_fp8
++                del w
++                torch.cuda.empty_cache()
++
++                if rank == 0 and ref_y is not None and x_t is not None:
++                    got_y = qm_fp8.apply(lm_head, x_t, None).float()
++                    rl2 = float((got_y - ref_y).norm().item() / max(ref_y.norm().item(), 1e-6))
++                    nonfin = int((~torch.isfinite(got_y)).sum().item())
++                    del x_t, ref_y, got_y
++                    if nonfin != 0 or rl2 > 0.08:
++                        raise RuntimeError(f"[exp81][lm_head_fp8] selftest FAILED: rl2={rl2:.5f} nf={nonfin}")
++                    saved_mib = (orig_bytes - (dg_w.nbytes + dg_ws.nbytes)) / (1024 ** 2)
++                    print(
++                        f"[exp81][lm_head_fp8] converted lm_head ({out_dim}x{in_dim}) -> DeepGEMM E8M0 FP8 "
++                        f"(saved=-{saved_mib:.1f} MiB/GPU, rl2={rl2:.4f}, nonfin=0)",
++                        flush=True,
++                    )
++                _w34_prewarm_deepgemm_shapes({(out_dim, in_dim, False): lm_head}, qm_fp8, rank)
++
++
++def exp81_apply_vision_fp8_reclaim(vlm_model: torch.nn.Module) -> None:
++    """Convert vision_tower + mm_projector BF16 128x128 linears -> DeepGEMM E8M0 FP8 (-350 MiB/GPU)."""
++    if os.environ.get("VLLM_KIMI_EXP81_VIT_FP8", "0") != "1":
++        return
++    if getattr(vlm_model, "_exp81_vit_fp8_done", False):
++        return
++    vlm_model._exp81_vit_fp8_done = True
++
++    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
++        deepgemm_post_process_fp8_weight_block,
++    )
++    from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import (
++        _W34DeepGemmFp8LinearMethod,
++        _w34_prewarm_deepgemm_shapes,
++    )
++    from vllm.third_party.deep_gemm import per_block_cast_to_fp8
++    from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
++
++    rank = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
++    dev = torch.device("cuda", rank) if torch.cuda.is_available() else torch.device("cpu")
++    use_e8m0 = bool(is_deep_gemm_e8m0_used())
++    qm_fp8 = _W34DeepGemmFp8LinearMethod(use_e8m0)
++
++    converted = 0
++    saved_bytes = 0
++    shape_to_mod: dict[tuple, object] = {}
++    st_msg = ""
++    with torch.no_grad():
++        for parent_name in ("vision_tower", "mm_projector"):
++            parent = getattr(vlm_model, parent_name, None)
++            if parent is None:
++                continue
++            for mod_name, mod in parent.named_modules():
++                w = getattr(mod, "weight", None)
++                if not isinstance(w, torch.Tensor) or w.ndim != 2 or w.dtype != torch.bfloat16:
++                    continue
++                if getattr(mod, "bias", None) is not None or not hasattr(mod, "quant_method"):
++                    continue
++                out_dim, in_dim = int(w.shape[0]), int(w.shape[1])
++                if out_dim < 128 or in_dim < 128 or (out_dim % 128) != 0 or (in_dim % 128) != 0:
++                    continue
++                orig_bytes = w.numel() * w.element_size()
++                w_gpu = w.detach().to(device=dev) if w.device.type == "cpu" else w.detach()
++                do_st = (converted == 0 and rank == 0)
++                x_t = torch.randn((16, in_dim), dtype=torch.bfloat16, device=dev) * 0.2 if do_st else None
++                ref_y = F.linear(x_t, w_gpu).float() if (do_st and x_t is not None) else None
++
++                wq, ws = per_block_cast_to_fp8(w_gpu, use_ue8m0=use_e8m0, gran_k=128)
++                dg_w, dg_ws = deepgemm_post_process_fp8_weight_block(
++                    wq=wq, ws=ws, quant_block_shape=(128, 128), use_e8m0=use_e8m0
++                )
++                del wq, ws, w_gpu
++                mod.weight = torch.nn.Parameter(dg_w, requires_grad=False)
++                mod.register_buffer("w34_weight_scale", dg_ws, persistent=False)
++                mod.quant_method = qm_fp8
++                del w
++                if do_st and ref_y is not None and x_t is not None:
++                    got_y = qm_fp8.apply(mod, x_t, None).float()
++                    rl2 = float((got_y - ref_y).norm().item() / max(ref_y.norm().item(), 1e-6))
++                    nonfin = int((~torch.isfinite(got_y)).sum().item())
++                    del x_t, ref_y, got_y
++                    if nonfin != 0 or rl2 > 0.08:
++                        raise RuntimeError(f"[exp81][vit_fp8] selftest FAILED on {parent_name}.{mod_name}: rl2={rl2:.5f}")
++                    st_msg = f"selftest({parent_name}.{mod_name}, rl2={rl2:.4f}, nonfin=0)"
++                saved_bytes += max(0, orig_bytes - (dg_w.nbytes + dg_ws.nbytes))
++                shape_to_mod.setdefault((out_dim, in_dim, False), mod)
++                converted += 1
++    if converted:
++        torch.cuda.empty_cache()
++        if rank == 0:
++            print(
++                f"[exp81][vit_fp8] converted {converted} vision_tower/mm_projector linears -> DeepGEMM E8M0 FP8 "
++                f"(saved=-{saved_bytes / (1024**2):.1f} MiB/GPU, {st_msg})",
++                flush=True,
++            )
++        _w34_prewarm_deepgemm_shapes(shape_to_mod, qm_fp8, rank)
+--- a/vllm/model_executor/models/kimi_k25_vit.py
++++ b/vllm/model_executor/models/kimi_k25_vit.py
+@@ -824,7 +824,10 @@
+     """Apply MM projector to vision tower outputs."""
+     num_embedding_list = [x.shape[0] for x in vt_output]
+     batched = torch.cat(vt_output, dim=0)
++    # KIMI_EXP81_DENSE_RECLAIM_V1: keep BF16 activations when mm_projector uses FP8 DeepGEMM weights
+     projector_dtype = next(mm_projector.parameters()).dtype
++    if projector_dtype in (torch.float8_e4m3fn, torch.float8_e5m2, torch.uint8, torch.int8):
++        projector_dtype = torch.bfloat16
+     if batched.dtype != projector_dtype:
+         batched = batched.to(projector_dtype)
+     proj_out = mm_projector(batched)
+--- a/vllm/models/kimi_k3/nvidia/model.py
++++ b/vllm/models/kimi_k3/nvidia/model.py
+@@ -2066,6 +2066,9 @@
+                 )
+         from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import w34_apply_to_model
+         w34_apply_to_model(self.model)
++        # KIMI_EXP81_DENSE_RECLAIM_V1: opt-in INT8-g128 embed_tokens + DeepGEMM E8M0 FP8 lm_head reclamation
++        from kimi_exp81_reclaim_helpers import exp81_apply_causal_lm_reclaim
++        exp81_apply_causal_lm_reclaim(self)
+         # MOON_W45B_PWAL_KV_HOOK: convert post-absorption kv_b_proj -> in-place FP8 (-288 MiB/GPU) if already absorbed
+         from .specialized_decode.runtime.providers import w45b_convert_kv_b_proj_inplace
+         w45b_convert_kv_b_proj_inplace(self.model)
+@@ -2325,6 +2328,9 @@
+ 
+     def process_weights_after_loading(self) -> None:
+         self.language_model.process_weights_after_loading()
++        # KIMI_EXP81_DENSE_RECLAIM_V1: opt-in DeepGEMM E8M0 FP8 for vision_tower & mm_projector
++        from kimi_exp81_reclaim_helpers import exp81_apply_vision_fp8_reclaim
++        exp81_apply_vision_fp8_reclaim(self)
+ 
+     # -- SupportsEncoderCudaGraph protocol methods --
+ 

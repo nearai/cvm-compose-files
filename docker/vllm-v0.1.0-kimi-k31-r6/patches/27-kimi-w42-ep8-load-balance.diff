@@ -1,0 +1,248 @@
+diff --git a/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py b/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+index 48542bf..9902b82 100644
+--- a/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
++++ b/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+@@ -232,6 +232,156 @@ def _matches_weight_spec(linear: nn.Module, spec: MegaMoEWeightSpec) -> bool:
+     )
+ 
+ 
++
++# ==============================================================================
++# MOON_W42_EP8_PERM_MEGAMOE_V1: Zero-overhead bijective EP8 expert load balancing
++# ==============================================================================
++import json as _w42_json
++import os as _w42_os
++import re as _w42_re
++import struct as _w42_struct
++from pathlib import Path as _w42_Path
++
++_W42_BIAS_CACHE: dict[str, dict[int, list[float]]] = {}
++_W42_FILE_PERM_CACHE: dict[str, dict[int, list[int]]] = {}
++
++
++def _w42_parse_layer_idx(prefix: str) -> int:
++    m = _w42_re.search(r"layers\.(\d+)\.", prefix or "")
++    return int(m.group(1)) if m else -1
++
++
++def _w42_load_all_biases(model_dir: str) -> dict[int, list[float]]:
++    cached = _W42_BIAS_CACHE.get(model_dir)
++    if cached is not None:
++        return cached
++    out: dict[int, list[float]] = {}
++    try:
++        mdir = _w42_Path(model_dir)
++        idx_p = mdir / "model.safetensors.index.json"
++        if not idx_p.exists():
++            _W42_BIAS_CACHE[model_dir] = out
++            return out
++        wm = _w42_json.loads(idx_p.read_text()).get("weight_map", {})
++        by_file: dict[str, list[tuple[int, str]]] = {}
++        for k, fn in wm.items():
++            if "e_score_correction_bias" in k:
++                li = _w42_parse_layer_idx(k)
++                if li >= 0:
++                    by_file.setdefault(fn, []).append((li, k))
++        for fn, items in by_file.items():
++            fpath = mdir / fn
++            if not fpath.exists():
++                continue
++            with open(fpath, "rb") as f:
++                hlen = _w42_struct.unpack("<Q", f.read(8))[0]
++                hdr = _w42_json.loads(f.read(hlen))
++                data0 = 8 + hlen
++                for li, k in items:
++                    info = hdr.get(k)
++                    if not info:
++                        continue
++                    a, b = info["data_offsets"]
++                    f.seek(data0 + a)
++                    raw = f.read(b - a)
++                    n = int(info["shape"][0])
++                    dt = info["dtype"]
++                    if dt == "F32":
++                        vals = list(_w42_struct.unpack(f"<{n}f", raw))
++                    elif dt == "BF16":
++                        u16 = _w42_struct.unpack(f"<{n}H", raw)
++                        vals = [_w42_struct.unpack("<f", _w42_struct.pack("<I", x << 16))[0] for x in u16]
++                    else:
++                        continue
++                    out[li] = vals
++    except Exception:
++        pass
++    _W42_BIAS_CACHE[model_dir] = out
++    return out
++
++
++def _w42_build_perm(layer_idx: int, num_experts: int, ep_size: int, model_dir: str) -> tuple[list[int], list[int]] | None:
++    mode = _w42_os.environ.get("VLLM_KIMI_K3_W42_EP8_PERM", "bias_snake").strip()
++    if not mode or mode.lower() in ("0", "off", "none", "false"):
++        return None
++    if ep_size <= 1 or num_experts <= ep_size or (num_experts % ep_size) != 0:
++        return None
++    loc = num_experts // ep_size
++    orig_to_phys: list[int] | None = None
++
++    if mode.startswith("file:"):
++        fpath = mode[5:]
++        fmap = _W42_FILE_PERM_CACHE.get(fpath)
++        if fmap is None:
++            raw = _w42_json.loads(_w42_Path(fpath).read_text())
++            fmap = {int(k): [int(x) for x in v] for k, v in raw.items()}
++            _W42_FILE_PERM_CACHE[fpath] = fmap
++        cand = fmap.get(layer_idx)
++        if cand is not None and len(cand) == num_experts:
++            orig_to_phys = cand
++
++    if orig_to_phys is None and mode.lower() == "bias_snake" and model_dir:
++        biases = _w42_load_all_biases(model_dir).get(layer_idx)
++        if biases is not None and len(biases) == num_experts:
++            # Stable sort by (bias, orig_idx) ascending so hottest (lowest bias) & coldest
++            # (highest bias) experts both snake-distribute identically across all EP ranks!
++            order = sorted(range(num_experts), key=lambda e: (biases[e], e))
++            orig_to_phys = [0] * num_experts
++            for pos, e in enumerate(order):
++                blk = pos // ep_size
++                lane = pos % ep_size
++                rk = lane if (blk & 1) == 0 else (ep_size - 1 - lane)
++                orig_to_phys[e] = rk * loc + blk
++
++    if orig_to_phys is None and mode.lower() in ("interleave", "bias_snake"):
++        orig_to_phys = [(e % ep_size) * loc + (e // ep_size) for e in range(num_experts)]
++
++    if orig_to_phys is None:
++        return None
++
++    # Strict bijection verification before trusting the map!
++    phys_to_orig = [-1] * num_experts
++    for e, p in enumerate(orig_to_phys):
++        if not (0 <= p < num_experts) or phys_to_orig[p] != -1:
++            raise RuntimeError(f"[wave42] invalid non-bijective EP permutation on layer {layer_idx}")
++        phys_to_orig[p] = e
++    return orig_to_phys, phys_to_orig
++
++
++def w42_apply_router_perms(model) -> int:
++    """Permute every MoE layer's router gate.weight & e_score_correction_bias to match loaded experts."""
++    applied = 0
++    rank = int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
++    with torch.no_grad():
++        for _name, mod in model.named_modules():
++            experts = getattr(mod, "experts", None)
++            p2o = getattr(experts, "_w42_phys_to_orig", None)
++            if p2o is None or getattr(mod, "_w42_router_permuted", False):
++                continue
++            gate = getattr(mod, "gate", None)
++            if gate is None or not hasattr(gate, "weight"):
++                continue
++            w = gate.weight
++            if w.shape[0] != len(p2o):
++                continue
++            idx = torch.tensor(p2o, dtype=torch.long, device=w.device)
++            w.data.copy_(w.data.index_select(0, idx))
++            bias = getattr(gate, "e_score_correction_bias", None)
++            if isinstance(bias, torch.Tensor) and bias.shape[0] == len(p2o):
++                idx_b = idx if bias.device == w.device else idx.to(bias.device)
++                bias.data.copy_(bias.data.index_select(0, idx_b))
++            mod._w42_router_permuted = True
++            applied += 1
++    if applied > 0 and rank == 0:
++        mode = _w42_os.environ.get("VLLM_KIMI_K3_W42_EP8_PERM", "bias_snake")
++        print(
++            f"[wave42][ep8_perm] applied zero-overhead bijective EP8 permutation "
++            f"(mode={mode}, layers={applied}, 0.0us runtime overhead, 100% exact math)",
++            flush=True,
++        )
++    return applied
++
++
+ class DeepGemmMegaMoEExperts(nn.Module):
+     """Routed experts, and optionally the shared expert, as one MegaMoE launch.
+ 
+@@ -323,6 +473,15 @@ class DeepGemmMegaMoEExperts(nn.Module):
+         self.fast_math = fast_math
+         self._kernel_kwargs = activation.kernel_kwargs()
+         self.eplb_state = EplbLayerState()
++        self._w42_orig_to_phys = None
++        self._w42_phys_to_orig = None
++        _w42_ep = (self.num_experts // self.num_local_experts) if self.num_local_experts > 0 else 1
++        if self.num_experts == self.num_logical_experts and _w42_ep > 1:
++            _w42_li = _w42_parse_layer_idx(self.prefix)
++            _w42_mdir = str(getattr(getattr(vllm_config, 'model_config', None), 'model', ''))
++            _w42_res = _w42_build_perm(_w42_li, self.num_logical_experts, _w42_ep, _w42_mdir)
++            if _w42_res is not None:
++                self._w42_orig_to_phys, self._w42_phys_to_orig = _w42_res
+         # L2 input scale of every logical expert; the NVFP4 kernel takes the max.
+         self._w2_input_scales = torch.zeros(self.num_logical_experts, device="cpu")
+         self.l2_activation_scale = 1.0
+@@ -480,9 +639,11 @@ class DeepGemmMegaMoEExperts(nn.Module):
+ 
+     def _map_global_expert_id(self, expert_id: int) -> list[int]:
+         """Local slots that logical expert ``expert_id`` occupies on this rank."""
++        _o2p = getattr(self, '_w42_orig_to_phys', None)
++        _target = _o2p[expert_id] if _o2p is not None else expert_id
+         physical_ids: list[int] = []
+         for p in range(self.experts_start_idx, self.experts_end_idx):
+-            if p % self.num_logical_experts == expert_id:
++            if p % self.num_logical_experts == _target:
+                 physical_ids.append(p - self.experts_start_idx)
+         return physical_ids
+ 
+@@ -826,6 +987,43 @@ class DeepGemmMegaMoEExperts(nn.Module):
+             if is_padding is not None:
+                 is_padding = is_padding[:num_tokens]
+ 
++        # MOON_W42_REAL_HIST_V2: 1-shot real-token topk_ids EP8 skew collector (active ONLY when VLLM_KIMI_K3_W42_DUMP_HIST is set)
++        _w42_hpath = _w42_os.environ.get('VLLM_KIMI_K3_W42_DUMP_HIST', '')
++        if _w42_hpath and not torch.cuda.is_current_stream_capturing() and torch.cuda.current_device() == 0:
++            _w42_hs = getattr(DeepGemmMegaMoEExperts, '_w42_hist_state', None)
++            if _w42_hs is None:
++                _w42_hs = {'done': False, 'steps': 0, 'counts': {}}
++                DeepGemmMegaMoEExperts._w42_hist_state = _w42_hs
++            if not _w42_hs['done'] and topk_ids.shape[0] >= 16:
++                _li = _w42_parse_layer_idx(self.prefix)
++                _c = _w42_hs['counts'].get(_li)
++                if _c is None:
++                    _c = torch.zeros((self.num_experts,), dtype=torch.int64, device=topk_ids.device)
++                    _w42_hs['counts'][_li] = _c
++                _flat = topk_ids.reshape(-1)
++                _valid = (_flat >= 0) & (_flat < self.num_experts)
++                _c.index_add_(0, _flat[_valid].to(torch.int64), torch.ones((int(_valid.sum().item()),), dtype=torch.int64, device=topk_ids.device))
++                if _li == 92:
++                    _w42_hs['steps'] += 1
++                    if _w42_hs['steps'] >= 40:
++                        _w42_hs['done'] = True
++                        _out = {str(k): v.cpu().tolist() for k, v in sorted(_w42_hs['counts'].items())}
++                        _w42_Path(_w42_hpath).write_text(_w42_json.dumps(_out))
++                        import base64 as _b64, gzip as _gz
++                        _skews = []
++                        for _lk, _cnts in _out.items():
++                            _ep = 8; _loc = len(_cnts) // _ep
++                            _rloads = [sum(_cnts[r*_loc:(r+1)*_loc]) for r in range(_ep)]
++                            _avg = sum(_rloads) / _ep
++                            if _avg > 0:
++                                _skews.append((max(_rloads) / _avg, int(_lk)))
++                        _skews.sort(reverse=True)
++                        _avg_sk = sum(s[0] for s in _skews) / max(len(_skews), 1)
++                        print(f'[wave42][hist] dumped {len(_out)}L x 40 steps -> {_w42_hpath} | avg_ep8_skew={_avg_sk:.3f}x worst={_skews[0][0]:.3f}x(L{_skews[0][1]}) top5={[(s[1], round(s[0],3)) for s in _skews[:5]]}', flush=True)
++                        _gz_b64 = _b64.b64encode(_gz.compress(_w42_json.dumps(_out).encode())).decode()
++                        for _ci in range(0, len(_gz_b64), 2000):
++                            print(f'[wave42][hist_b64] {_ci//2000}:{_gz_b64[_ci:_ci+2000]}', flush=True)
++                        print('[wave42][hist_b64] END', flush=True)
+         if self.capture_fn is not None:
+             self.capture_fn(topk_ids)
+ 
+diff --git a/vllm/models/kimi_k3/nvidia/model.py b/vllm/models/kimi_k3/nvidia/model.py
+index 847a36b..216beaf 100644
+--- a/vllm/models/kimi_k3/nvidia/model.py
++++ b/vllm/models/kimi_k3/nvidia/model.py
+@@ -1735,6 +1735,9 @@ class KimiLinearForCausalLM(
+         w34_stage_weights_to_cpu(self.model)
+ 
+     def process_weights_after_loading(self) -> None:
++        # MOON_W42_EP8_PERM_MODEL_V1: permute router weights to match balanced physical experts
++        from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import w42_apply_router_perms
++        w42_apply_router_perms(getattr(self, 'model', self))
+         # MOON_W34_POST_LOAD_APPLY_V34: convert after fastsafetensors frees ~20 GiB nogds staging!
+         from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import w34_apply_to_model
+         w34_apply_to_model(self.model)

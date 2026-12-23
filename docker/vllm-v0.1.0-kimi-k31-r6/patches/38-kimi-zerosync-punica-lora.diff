@@ -1,0 +1,62 @@
+--- a/vllm/lora/punica_wrapper/punica_gpu.py
++++ b/vllm/lora/punica_wrapper/punica_gpu.py
+@@ -82,11 +82,54 @@
+         self.is_prefill = mapping.is_prefill
+         self._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
+ 
+-        # TODO avoid gpu<->cpu sync here
+-        with gpu_sync_allowed():
+-            # Prepare cuda kernel metadata tensors
+-            self.token_mapping_meta.prepare_tensors(self.token_lora_indices)
+-            self.prompt_mapping_meta.prepare_tensors(self.sampler_indices)
++        # KIMI_EXP81_GOODPUT_ZEROSYNC_V1: eliminate 4x cudaStreamSynchronize() stalls per step via CPU-derived unique slots
++        import bisect as _exp81_bisect
++        import os as _exp81_os
++        if _exp81_os.environ.get('VLLM_KIMI_EXP81_ZEROSYNC_PUNICA', '0') == '1':
++            _id_to_slot = {
++                lid: slot
++                for slot, lid in enumerate(lora_index_to_id)
++                if lid is not None
++            }
++            if not hasattr(self, '_exp81_pg_ring'):
++                _max_u = max(8, int(max_loras) + 2)
++                self._exp81_pg_ring = 0
++                self._exp81_pg_u_cpu = torch.empty((8, _max_u), dtype=torch.int32, pin_memory=True)
++            def _prep_zerosync(_meta, _gpu_map, _cpu_ids):
++                _meta._reset()
++                _u_slots = sorted({_id_to_slot[x] if x > 0 else -1 for x in _cpu_ids})
++                _nu = len(_u_slots)
++                _no_lora = (_nu == 0) or (_nu == 1 and _u_slots[0] == -1)
++                _meta.no_lora_flag_cpu[0] = _no_lora
++                if _no_lora:
++                    return
++                _n = int(_gpu_map.size(0))
++                _meta.token_lora_mapping[:_n].copy_(_gpu_map, non_blocking=True)
++                _, _sidx = torch.sort(_gpu_map, stable=True)
++                _meta.token_indices_sorted_by_lora_ids[:_n].copy_(_sidx, non_blocking=True)
++                _r = self._exp81_pg_ring & 7
++                self._exp81_pg_ring += 1
++                _u_cpu = self._exp81_pg_u_cpu[_r, :_nu]
++                for _i, _s in enumerate(_u_slots):
++                    _u_cpu[_i] = _s
++                _meta.active_lora_ids[:_nu].copy_(_u_cpu, non_blocking=True)
++                _cnt = (_gpu_map.unsqueeze(0) == _meta.active_lora_ids[:_nu].unsqueeze(1)).sum(dim=1, dtype=torch.int32)
++                _meta.num_tokens_per_lora[:_nu].copy_(_cnt, non_blocking=True)
++                torch.cumsum(_meta.num_tokens_per_lora[:_nu], dim=0, out=_meta.lora_token_start_loc[1 : 1 + _nu])
++                _rnd = _nu
++                if _meta.captured_lora_counts and _rnd > 0:
++                    _idx = _exp81_bisect.bisect_left(_meta.captured_lora_counts, _rnd)
++                    if _idx < len(_meta.captured_lora_counts):
++                        _rnd = _meta.captured_lora_counts[_idx]
++                _meta.num_active_loras_cpu[0] = _rnd
++            _prep_zerosync(self.token_mapping_meta, self.token_lora_indices, mapping.index_mapping)
++            _prep_zerosync(self.prompt_mapping_meta, self.sampler_indices, mapping.prompt_mapping)
++        else:
++            # TODO avoid gpu<->cpu sync here
++            with gpu_sync_allowed():
++                # Prepare cuda kernel metadata tensors
++                self.token_mapping_meta.prepare_tensors(self.token_lora_indices)
++                self.prompt_mapping_meta.prepare_tensors(self.sampler_indices)
+ 
+     def add_shrink(
+         self,

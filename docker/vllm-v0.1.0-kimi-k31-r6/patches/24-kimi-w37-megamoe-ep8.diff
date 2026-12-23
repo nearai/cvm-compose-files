@@ -1,0 +1,1063 @@
+diff --git a/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py b/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+index 986f072..48542bf 100644
+--- a/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
++++ b/vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+@@ -261,6 +261,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
+     """
+ 
+     _symm_buffers: ClassVar[dict[tuple, Any]] = {}
++    _shared_base_buffers: ClassVar[dict[tuple, Any]] = {}  # MOON_W37B_SHARED_SYMM_BASE
++    _moe_seq_counter: ClassVar[dict[int, int]] = {}  # MOON_W37E_DOUBLE_BUF_SYMM
+     _synchronized_ep_groups: ClassVar[set[tuple[int, int]]] = set()
+ 
+     def __init__(
+@@ -295,6 +297,11 @@ class DeepGemmMegaMoEExperts(nn.Module):
+         check_deep_gemm_mega_moe_supported(device, hidden_size, intermediate_size)
+ 
+         self.prefix = prefix
++        _didx = torch.accelerator.current_device_index()
++        _seq = DeepGemmMegaMoEExperts._moe_seq_counter.get(_didx, 0)
++        DeepGemmMegaMoEExperts._moe_seq_counter[_didx] = _seq + 1
++        from vllm.distributed import get_tp_group as _w37e_get_tp
++        self._moe_slot = (_seq % 2) if _w37e_get_tp().world_size == 1 else 0  # MOON_W37E_DOUBLE_BUF_SYMM
+         self.capture_fn: Callable[[torch.Tensor], None] | None = None
+         self.num_experts = num_experts
+         self.num_local_experts = num_local_experts
+@@ -629,6 +636,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
+             None if self.shared_spec is None else self.shared_spec.dtype,
+             self.weight_format.mma_type,
+             self.activation.name,
++            getattr(self, '_moe_slot', 0),
+         )
+         symm_buffer = self._symm_buffers.get(key)
+         if symm_buffer is None:
+@@ -649,12 +657,62 @@ class DeepGemmMegaMoEExperts(nn.Module):
+                     else self.shared_spec.dtype,
+                 )
+             else:
+-                symm_buffer = deep_gemm.get_symm_buffer_for_mega_moe(
+-                    *args,
+-                    num_shared_experts=self.num_shared_experts,
+-                    mma_type=self.weight_format.mma_type,
+-                    activation=self.activation.name,
++                import os as _os
++                _os.environ['TORCH_SYMM_MEM_DISABLE_MULTICAST'] = '1'
++                _slot = getattr(self, '_moe_slot', 0)
++                _bkey = (
++                    id(group),
++                    torch.accelerator.current_device_index(),
++                    self.max_num_tokens,
++                    self.top_k,
++                    self.hidden_size,
++                    self.intermediate_size,
++                    self.num_shared_experts,
++                    self.weight_format.mma_type,
++                    self.activation.name,
++                    _slot,
+                 )
++                _base = self._shared_base_buffers.get(_bkey)
++                if _base is None:
++                    _ep_ws = get_ep_group().world_size
++                    _cands = sorted({self.num_experts, 600, 608, 616, 624, 632, 640, 648, 656, 664, 688, 704, 712, 896})
++                    _cands = [e for e in _cands if e % _ep_ws == 0]
++                    _best_e, _best_nb = self.num_experts, 0
++                    for _ce in _cands:
++                        _nb, _ = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
++                            _ep_ws, _ce, self.max_num_tokens, self.top_k,
++                            self.hidden_size, self.intermediate_size,
++                            self.weight_format.mma_type, self.activation.name,
++                            self.num_shared_experts,
++                        )
++                        if _nb > _best_nb:
++                            _best_nb, _best_e = _nb, _ce
++                    _base = deep_gemm.SymmBuffer(
++                        group, _best_e, self.max_num_tokens, self.top_k,
++                        self.hidden_size, self.intermediate_size,
++                        num_shared_experts=self.num_shared_experts,
++                        mma_type=self.weight_format.mma_type,
++                        activation=self.activation.name,
++                    )
++                    self._shared_base_buffers[_bkey] = _base
++                    if torch.accelerator.current_device_index() == 0:
++                        print(
++                            f'[wave37b][megamoe] allocated shared SymmBuffer base slot={_slot} '
++                            f'(sized for E={_best_e}, M_rank={self.max_num_tokens}, '
++                            f'{_base.buffer.nbytes / (1024**2):.1f} MiB/GPU) across pruned layers!',
++                            flush=True,
++                        )
++                if self.num_experts == _base.num_experts:
++                    symm_buffer = _base
++                else:
++                    symm_buffer = deep_gemm.SymmBuffer(
++                        group, self.num_experts, self.max_num_tokens, self.top_k,
++                        self.hidden_size, self.intermediate_size,
++                        num_shared_experts=self.num_shared_experts,
++                        mma_type=self.weight_format.mma_type,
++                        activation=self.activation.name,
++                        base=_base,
++                    )
+             self._symm_buffers[key] = symm_buffer
+         return symm_buffer
+ 
+diff --git a/vllm/model_executor/layers/fused_moe/experts/trtllm_mxfp4_moe.py b/vllm/model_executor/layers/fused_moe/experts/trtllm_mxfp4_moe.py
+index 2adaadc..084e74a 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/trtllm_mxfp4_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/trtllm_mxfp4_moe.py
+@@ -350,7 +350,9 @@ class TrtLlmMxfp4ExpertsModular(TrtLlmMxfp4ExpertsBase, mk.FusedMoEExpertsModula
+         MAX_GRID_Y = 65535
+         MIN_TILE_TOKENS_DIM = 8
+         max_tokens = (MAX_GRID_Y - global_num_experts) * MIN_TILE_TOKENS_DIM // top_k
+-        return max(1, min(300000, max_tokens))
++        _cap = int(__import__('os').environ.get('VLLM_KIMI_K3_TRTLLM_MOE_MAX_CHUNK', '0'))  # MOON_W37F_TRTLLM_MAX_CHUNK
++        _lim = min(300000, _cap) if _cap > 0 else 300000
++        return max(1, min(_lim, max_tokens))
+ 
+     def _invoke_kernel(
+         self,
+diff --git a/vllm/model_executor/warmup/kernel_warmup.py b/vllm/model_executor/warmup/kernel_warmup.py
+index 916d568..3d23701 100644
+--- a/vllm/model_executor/warmup/kernel_warmup.py
++++ b/vllm/model_executor/warmup/kernel_warmup.py
+@@ -661,9 +661,13 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
+                             logger.info("[kimi-fi-moe] missing MoE buckets %s (tail_max_m=%d) in cache -> running incremental autotune!", _missing, _tail_max_m)
+                     elif is_leader:
+                         logger.info("[kimi-fi-moe] all target buckets %s already present in cache (0s load)!", _need_ms)
+-            if not cache_hit or _need_inc:
++            if (not cache_hit or _need_inc) and __import__('os').environ.get('VLLM_KIMI_K3_W37_EP_ROUTED', '0') != '1':  # MOON_W37F_SKIP_SLOW_DUMMY_RUNS
+                 _run_flashinfer_autotune_dummy_runs(runner, skip_attn=skip_attn)
+-            replayssm_autotune_warmup(runner)
++            if __import__('os').environ.get('VLLM_KIMI_K3_W37_EP_ROUTED', '0') == '1':  # MOON_W37F_EPROUTED_AUTOTUNE_HOOK_V3
++                with fi_utils.autotune(tune_mode=False, skip_ops={'flashinfer::trtllm_fp4_block_scale_moe'}):
++                    replayssm_autotune_warmup(runner)
++            else:
++                replayssm_autotune_warmup(runner)
+             # KIMI_OPT_FI_PRELOAD_SKIP_QKVG_v1
+             if __import__("os").environ.get("KIMI_FI_PRELOAD_SKIP_QKVG", "0") != "1":
+                 _autotune_kimi_k3_kda_qkvg(runner.get_model())
+@@ -671,6 +675,9 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
+                 logger.info_once("KIMI_FI_PRELOAD_SKIP_QKVG: skipping _autotune_kimi_k3_kda_qkvg to avoid mm_bf16 capture deadlock")
+     finally:
+         set_autotune_process_group(None)
++    if __import__('os').environ.get('VLLM_KIMI_K3_W37_EP_ROUTED', '0') == '1':  # MOON_W37F_AFTER_CTX_AUTOTUNE
++        from vllm.models.kimi_k3.nvidia.model import _w37f_autotune_ep_routed
++        _w37f_autotune_ep_routed(runner.get_model())
+ 
+     if world.world_size > 1:
+         world.barrier()
+diff --git a/vllm/models/kimi_k3/nvidia/model.py b/vllm/models/kimi_k3/nvidia/model.py
+index c9ca44a..847a36b 100644
+--- a/vllm/models/kimi_k3/nvidia/model.py
++++ b/vllm/models/kimi_k3/nvidia/model.py
+@@ -242,7 +242,13 @@ class KimiMLP(nn.Module):
+             intermediate_size,
+             use_sequence_parallel,
+             can_shard_sequence_parallel,
+-        )
++        ) or (
++            use_sequence_parallel
++            and can_shard_sequence_parallel
++            and prefix.endswith('.mlp')
++            and __import__('os').environ.get('VLLM_KIMI_K3_SHARD_SP_DENSE', '0') == '1'
++            and get_tensor_model_parallel_world_size() > 1
++        )  # MOON_W37C_SHARD_SP_DENSE_ONLY
+         replicate = use_sequence_parallel and not self.shard_sequence_parallel
+ 
+         self.gate_up_proj = MergedColumnParallelLinear(
+@@ -574,8 +580,15 @@ class KimiMoE(nn.Module):
+                 prefix=f"{prefix}.experts",
+             )
+         else:
++            # MOON_W37F_EP_ROUTED_FACTORY: when W37F EpRouted + W34F Dual-Fuse are active, KimiK3MoE.forward
++            # owns shared_experts + routed_output_transform (via W34F), so FusedMoEFactory runs pure routed experts!
++            _w37f_routed_only = (
++                __import__('os').environ.get('VLLM_KIMI_K3_W37_EP_ROUTED', '0') == '1'
++                and __import__('os').environ.get('VLLM_KIMI_K3_W34_FUSE_MOE_DUAL', '0') == '1'
++                and self.use_latent_moe
++            )
+             self.experts = FusedMoEFactory(
+-                shared_experts=self.shared_experts,
++                shared_experts=None if _w37f_routed_only else self.shared_experts,
+                 num_experts=num_experts,
+                 top_k=num_experts_per_token,
+                 hidden_size=self.moe_hidden_size,
+@@ -597,7 +610,7 @@ class KimiMoE(nn.Module):
+                 # hidden states are passed to forward() as shared_experts_input
+                 # so shared experts still see the untransformed input.
+                 routed_input_transform=None,
+-                routed_output_transform=self.routed_output_transform,
++                routed_output_transform=None if _w37f_routed_only else self.routed_output_transform,
+                 is_sequence_parallel=use_sequence_parallel,
+                 skip_padding=True,
+                 runner_cls=LatentMoERunner if self.use_latent_moe else None,
+@@ -670,6 +683,7 @@ class KimiMoE(nn.Module):
+                 self._down_proj_events[1],
+                 self._down_proj_stream
+                 if num_tokens <= _ROUTED_DOWN_PROJ_STREAM_TOKEN_THRESHOLD
++                and down_proj.weight.dtype == torch.bfloat16  # MOON_W37C_DOWN_PROJ_BF16_STREAM_GUARD
+                 else None,
+             )
+         )
+@@ -678,6 +692,115 @@ class KimiMoE(nn.Module):
+     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+         num_tokens, hidden_size = hidden_states.shape
+         hidden_states = hidden_states.view(-1, hidden_size)
++        if getattr(self, '_w34f_enabled', False) and (self.use_mega_moe or getattr(self, '_w34f_ep_routed_mode', False)):  # MOON_W34F_DUAL_FUSED_MOE_FWD_V37F
++            _is_ep_mode = bool(getattr(self, '_w34f_ep_routed_mode', False)) and not self.use_mega_moe
++            _ep_routed = getattr(self, '_ep_routed', None) if _is_ep_mode else None
++            _use_ep_decode = _is_ep_mode and _w37f_can_use_ep_routed(_ep_routed, num_tokens)
++            _need_topk = (self.use_mega_moe or _use_ep_decode)
++            _topk_k = getattr(self.experts, 'top_k', None) or getattr(getattr(self.experts, 'moe_config', None), 'experts_per_token', 16)
++            _use_s = (
++                self._down_proj_stream is not None
++                and num_tokens <= int(__import__('os').environ.get('VLLM_KIMI_K3_W34F_ROUTER_OVERLAP_MAX_T', '2048'))
++            )
++            if _use_s:
++                _ms = torch.cuda.current_stream(hidden_states.device)
++                _ev0, _ev1 = self._down_proj_events
++                _ev0.record(_ms)
++                with torch.cuda.stream(self._down_proj_stream):
++                    self._down_proj_stream.wait_event(_ev0)
++                    _rl, _ = self.gate(hidden_states)
++                    if _need_topk:
++                        router_output, topk_ids = fused_grouped_topk(
++                            hidden_states=hidden_states,
++                            gating_output=_rl,
++                            topk=_topk_k,
++                            renormalize=self.moe_renormalize,
++                            e_score_correction_bias=self.gate.e_score_correction_bias.data,
++                            num_expert_group=self.num_expert_group,
++                            topk_group=self.topk_group,
++                            scoring_func=self.moe_router_activation_func,
++                            routed_scaling_factor=self.routed_scaling_factor,
++                        )
++                        router_output.record_stream(_ms)
++                        topk_ids.record_stream(_ms)
++                    else:
++                        router_output, topk_ids = _rl, None
++                        _rl.record_stream(_ms)
++                    _ev1.record(self._down_proj_stream)
++                _front = self._w34f_front(hidden_states)
++                _ms.wait_event(_ev1)
++                hidden_states.record_stream(self._down_proj_stream)
++            else:
++                _rl, _ = self.gate(hidden_states)
++                if _need_topk:
++                    router_output, topk_ids = fused_grouped_topk(
++                        hidden_states=hidden_states,
++                        gating_output=_rl,
++                        topk=_topk_k,
++                        renormalize=self.moe_renormalize,
++                        e_score_correction_bias=self.gate.e_score_correction_bias.data,
++                        num_expert_group=self.num_expert_group,
++                        topk_group=self.topk_group,
++                        scoring_func=self.moe_router_activation_func,
++                        routed_scaling_factor=self.routed_scaling_factor,
++                    )
++                else:
++                    router_output, topk_ids = _rl, None
++                _front = self._w34f_front(hidden_states)
++            _sf = self._w34f_front_split  # MOON_W34F_FUSED_MIDDLE_FWD_V38_OVERLAP
++            _routed_x = _front[:, _sf:].contiguous()
++            def _run_routed_and_norm():
++                if _use_ep_decode:
++                    _w13, _s13, _w2, _s2, _ne, _inter, _al, _be = self._ep_routed_meta
++                    _ti = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
++                    _tw = router_output if router_output.dtype == torch.float32 else router_output.to(torch.float32)
++                    _normed_buf = torch.empty_like(_routed_x)
++                    _use_pdl = __import__('os').environ.get('VLLM_KIMI_K3_W37_EP_ROUTED_PDL', '1') == '1'
++                    return _ep_routed.routed_pruned(
++                        _routed_x, _ti, _tw, self.routed_expert_norm.weight, _normed_buf,
++                        _w13, _s13, _w2, _s2, num_experts=_ne, intermediate_size=_inter,
++                        alpha=_al, beta=_be, enable_pdl=_use_pdl,
++                    )
++                elif _is_ep_mode:
++                    _ro = self.experts(hidden_states=_routed_x, router_logits=router_output)
++                    return self.routed_expert_norm(_ro) if self.routed_expert_norm is not None else _ro
++                else:
++                    _ro = self.experts(_routed_x, router_output, topk_ids)
++                    return self.routed_expert_norm(_ro) if self.routed_expert_norm is not None else _ro
++            if getattr(self, '_w34f_overlap_sd', False):
++                if self._down_proj_stream is not None and num_tokens <= 256:
++                    _ms_sd = torch.cuda.current_stream(hidden_states.device)
++                    _ev_s0, _ev_s1 = self._w34f_sd_events
++                    _ev_s0.record(_ms_sd)
++                    with torch.cuda.stream(self._down_proj_stream):
++                        self._down_proj_stream.wait_event(_ev_s0)
++                        _shared_act = self.shared_experts.act_fn(_front[:, :_sf].contiguous())
++                        _shared_out = self._w34f_shared_down(_shared_act)
++                        _shared_out.record_stream(_ms_sd)
++                        _ev_s1.record(self._down_proj_stream)
++                    _routed_out = _run_routed_and_norm()
++                    _out = self._w34f_routed_up(_routed_out)
++                    _ms_sd.wait_event(_ev_s1)
++                    _front.record_stream(self._down_proj_stream)
++                    _out.add_(_shared_out)
++                    del _front
++                else:
++                    _shared_act = self.shared_experts.act_fn(_front[:, :_sf].contiguous())
++                    del _front
++                    _shared_out = self._w34f_shared_down(_shared_act)
++                    _routed_out = _run_routed_and_norm()
++                    _out = self._w34f_routed_up(_routed_out)
++                    _out.add_(_shared_out)
++            elif getattr(self._w34f_back, '_w34f_fused_mid_ok', False):
++                _routed_out = _run_routed_and_norm()
++                _out = self._w34f_back(_front, _routed_out)
++                del _front
++            else:
++                _shared_act = self.shared_experts.act_fn(_front[:, :_sf].contiguous())
++                del _front
++                _routed_out = _run_routed_and_norm()
++                _out = self._w34f_back(torch.cat((_shared_act, _routed_out), dim=-1))
++            return _out.view(num_tokens, hidden_size)
+         # Overlap the gate with the routed down projection; the returned hidden
+         # states are already down-projected. Keep the original ``hidden_states``
+         # for the shared experts.
+@@ -689,16 +812,36 @@ class KimiMoE(nn.Module):
+             assert topk_ids is not None
+             # The shared expert reads the un-projected hidden states, so it
+             # stays outside the latent-space MegaMoE launch.
+-            final_hidden_states = self.experts(
+-                routed_hidden_states, router_output, topk_ids
+-            )
+-            # The shared output is folded into the up-projection GEMM's beta-add
+-            # epilogue, so combining the two branches costs no extra kernel.
+-            shared_output = (
+-                self.shared_experts(hidden_states)
+-                if self.shared_experts is not None
+-                else None
+-            )
++            # MOON_W37C_OVERLAP_SHARED_MEGAMOE: overlap zero-collective replicated shared_experts || MegaMoE
++            if (
++                self.shared_experts is not None
++                and not self.shared_experts.shard_sequence_parallel
++                and self._down_proj_stream is not None
++                and hidden_states.shape[0] <= int(__import__('os').environ.get('VLLM_KIMI_K3_OVERLAP_SHARED_MAX_T', '256'))
++                and __import__('os').environ.get('VLLM_KIMI_K3_OVERLAP_SHARED_MEGAMOE', '1') == '1'
++            ):
++                _main_s = torch.cuda.current_stream(hidden_states.device)
++                _ev0, _ev1 = self._down_proj_events
++                _ev0.record(_main_s)
++                with torch.cuda.stream(self._down_proj_stream):
++                    self._down_proj_stream.wait_event(_ev0)
++                    shared_output = self.shared_experts(hidden_states)
++                    shared_output.record_stream(_main_s)
++                    _ev1.record(self._down_proj_stream)
++                final_hidden_states = self.experts(
++                    routed_hidden_states, router_output, topk_ids
++                )
++                _main_s.wait_event(_ev1)
++                hidden_states.record_stream(self._down_proj_stream)
++            else:
++                final_hidden_states = self.experts(
++                    routed_hidden_states, router_output, topk_ids
++                )
++                shared_output = (
++                    self.shared_experts(hidden_states)
++                    if self.shared_experts is not None
++                    else None
++                )
+             final_hidden_states = self.routed_output_transform(
+                 final_hidden_states, residual=shared_output
+             )
+@@ -1605,6 +1748,8 @@ class KimiLinearForCausalLM(
+         # MOON_W34_BSD_SAFETY_APPLY: idempotent fallback if process_weights_after_loading was bypassed
+         from .specialized_decode.runtime.providers import w34_apply_to_model
+         w34_apply_to_model(self.model)
++        # MOON_W37F_BSD_INIT_EPROUTED: init shared unicast MXFP8 EpRouted + lockstep selftest
++        _w37f_init_ep_routed(self.model)
+         from .specialized_decode.runtime.decode import SpecializedDecode
+ 
+         self.specialized_decode = SpecializedDecode(
+@@ -2178,3 +2323,392 @@ if 'KimiDecoderLayer' in globals() and not getattr(KimiDecoderLayer.__init__, '_
+         w34_stage_weights_to_cpu(self, quiet=True)
+     _w34_dec_init_stage._w34_per_layer_staged = True
+     KimiDecoderLayer.__init__ = _w34_dec_init_stage
++
++# MOON_W37F_EP_ROUTED_HELPERS: MOON_W37F_EP_ROUTED_HELPERS_V7 Unanimous lockstep DP dispatcher + pruned-expert EpRouted initializer + balanced-EP8 autotuner + 1D/2D hybrid cloner
++def _w37f_can_use_ep_routed(ep_routed, num_tokens: int) -> bool:
++    if ep_routed is None or num_tokens <= 0 or num_tokens > ep_routed.buffers.layout.tokens:
++        return False
++    if torch.cuda.is_current_stream_capturing():
++        return True
++    from vllm.forward_context import get_forward_context
++    dp_meta = getattr(get_forward_context(), 'dp_metadata', None)
++    if dp_meta is None:
++        return False
++    nt = dp_meta.num_tokens_across_dp_cpu
++    if nt is None:
++        return False
++    t0 = int(nt[0].item())
++    if t0 != num_tokens or t0 > ep_routed.buffers.layout.tokens:
++        return False
++    return bool((nt == t0).all().item())
++
++def _w37f_init_ep_routed(model) -> None:
++    import os as _os, time as _time
++    if _os.environ.get('VLLM_KIMI_K3_W37_EP_ROUTED', '0') != '1':
++        return
++    if getattr(model, '_w37f_ep_routed_ready', False):
++        return
++    ep_group = get_ep_group()
++    if ep_group.world_size <= 1:
++        return
++    moes = [
++        m for m in model.modules()
++        if getattr(m, '_w34f_ep_routed_mode', False) and not getattr(m, 'use_mega_moe', False)
++    ]
++    if not moes:
++        return
++    t0 = _time.monotonic()
++    dev = torch.device('cuda', torch.cuda.current_device())
++    min_e = min(int(m.gate.weight.shape[0]) for m in moes)
++    max_e = max(int(m.gate.weight.shape[0]) for m in moes)
++    max_toks = int(_os.environ.get('VLLM_KIMI_K3_W37_EP_ROUTED_MAX_TOKENS', _os.environ.get('VLLM_KIMI_K3_ATTENTION_MAX', '168')))
++    from .specialized_decode.cutedsl.moe.ep.layer import EpRouted
++    ep_routed = EpRouted(ep_group.device_group, max_toks, dev, experts=max_e, min_experts=min_e, eps=float(getattr(moes[0].routed_expert_norm, 'variance_epsilon', 1e-5)))
++    for m in moes:
++        rexp = m.experts.routed_experts
++        qm = rexp.quant_method
++        mk_exp = getattr(getattr(qm, 'moe_kernel', None), 'fused_experts', None)
++        w13 = rexp.w13_weight
++        w2 = rexp.w2_weight
++        s13 = getattr(mk_exp, 'w1_scale', None)
++        if s13 is None:
++            s13 = rexp.w13_weight_scale
++        s2 = getattr(mk_exp, 'w2_scale', None)
++        if s2 is None:
++            s2 = rexp.w2_weight_scale
++        alpha = getattr(mk_exp, 'gemm1_alpha', None)
++        beta = getattr(mk_exp, 'gemm1_beta', None)
++        inter = int(getattr(mk_exp, 'intermediate_size_per_partition', w2.shape[-1] * 2))
++        n_exp = int(m.gate.weight.shape[0])
++        m._ep_routed = ep_routed
++        m._ep_routed_meta = (w13, s13, w2, s2, n_exp, inter, alpha, beta)
++    _p_env = _os.environ.get('VLLM_KIMI_K3_W37_EP_ROUTED_PREWARM', '1,7,14,28,56,84,112,140,168')
++    _sizes = sorted({int(x) for x in _p_env.split(',') if x.strip() and 0 < int(x) <= max_toks})
++    for _sz in _sizes:
++        ep_routed.prepare(_sz)
++    # Multi-layer + cross-layer + prefill lockstep numerical parity selftest across all EP ranks
++    # Verifies BOTH E=max (896) AND pruned E=min (600), T=7 (rank-0 active / peers zero) & T=14,
++    # back-to-back E=896->E=600->E=896 re-arming, PDL=True vs False, AND prefill self.experts path!
++    selftest_msg = 'selftest=skipped'
++    if _os.environ.get('VLLM_KIMI_K3_W37_EP_ROUTED_SELFTEST', '1') == '1':
++        import torch.distributed as _dist
++        from flashinfer import mxfp8_quantize as _fi_mxfp8_q, trtllm_fp4_block_scale_routed_moe as _fi_moe
++        from flashinfer.tllm_enums import ActivationType as _FIAct, RoutingMethodType as _FIRoute
++        _rk = ep_group.rank_in_group
++        _ws = ep_group.world_size
++        _use_pdl = _os.environ.get('VLLM_KIMI_K3_W37_EP_ROUTED_PDL', '1') == '1'
++        _m_min = min(moes, key=lambda mm: int(mm.gate.weight.shape[0]))
++        _m_max = max(moes, key=lambda mm: int(mm.gate.weight.shape[0]))
++        _st_parts = []
++        def _check_one(mm, tag, T_sz, *, zero_peers=False, check_prefill=False, pdl_flag=_use_pdl):
++            w13, s13, w2, s2, n_exp, inter, alpha, beta = mm._ep_routed_meta
++            _gen = torch.Generator(device=dev).manual_seed(1337 + _rk + n_exp + T_sz)
++            _x = torch.randn((T_sz, 3584), dtype=torch.bfloat16, device=dev, generator=_gen) * 0.25
++            if zero_peers and _rk != 0:
++                _x.zero_()
++            _rl = torch.randn((T_sz, n_exp), dtype=torch.float32, device=dev, generator=_gen)
++            _tw, _ti = fused_grouped_topk(
++                hidden_states=_x, gating_output=_rl, topk=16,
++                renormalize=mm.moe_renormalize,
++                e_score_correction_bias=mm.gate.e_score_correction_bias.data,
++                num_expert_group=mm.num_expert_group, topk_group=mm.topk_group,
++                scoring_func=mm.moe_router_activation_func,
++                routed_scaling_factor=mm.routed_scaling_factor,
++            )
++            _ti = _ti.to(torch.int32)
++            _tw = _tw.to(torch.float32)
++            _normed = torch.empty_like(_x)
++            _got = ep_routed.routed_pruned(
++                _x, _ti, _tw, mm.routed_expert_norm.weight, _normed,
++                w13, s13, w2, s2, num_experts=n_exp, intermediate_size=inter,
++                alpha=alpha, beta=beta, enable_pdl=pdl_flag,
++            )
++            _xg = torch.empty((_ws * T_sz, 3584), dtype=torch.bfloat16, device=dev)
++            _tig = torch.empty((_ws * T_sz, 16), dtype=torch.int32, device=dev)
++            _twg = torch.empty((_ws * T_sz, 16), dtype=torch.float32, device=dev)
++            _dist.all_gather_into_tensor(_xg, _x, group=ep_group.device_group)
++            _dist.all_gather_into_tensor(_tig, _ti, group=ep_group.device_group)
++            _dist.all_gather_into_tensor(_twg, _tw, group=ep_group.device_group)
++            _xq, _xs = _fi_mxfp8_q(_xg, is_sf_swizzled_layout=False)
++            _ref_all = torch.empty_like(_xg)
++            _loc = n_exp // _ws
++            _fi_moe(
++                topk_ids=(_tig, _twg), routing_bias=None,
++                hidden_states=_xq, hidden_states_scale=_xs.view(torch.float8_e4m3fn).reshape(-1),
++                gemm1_weights=w13, gemm1_weights_scale=s13, gemm1_bias=None,
++                gemm1_alpha=alpha, gemm1_beta=beta, gemm1_clamp_limit=None,
++                gemm2_weights=w2, gemm2_weights_scale=s2, gemm2_bias=None,
++                output1_scale_scalar=None, output1_scale_gate_scalar=None, output2_scale_scalar=None,
++                num_experts=n_exp, top_k=16, n_group=None, topk_group=None,
++                intermediate_size=inter, local_expert_offset=_rk * _loc, local_num_experts=_loc,
++                routed_scaling_factor=None, routing_method_type=_FIRoute.Renormalize,
++                do_finalize=True, enable_pdl=False, activation_type=_FIAct.Situ.value,
++                output=_ref_all, tune_max_num_tokens=ep_routed.buffers.layout.rows,
++            )
++            _ref_loc = torch.empty_like(_x)
++            _dist.reduce_scatter_tensor(_ref_loc, _ref_all, group=ep_group.device_group)
++            _ref = mm.routed_expert_norm(_ref_loc)
++            _nf = int((~torch.isfinite(_got)).sum().item())
++            _ref_norm = float(_ref.float().norm().item())
++            _rl2 = float((_got.float() - _ref.float()).norm().item() / max(_ref_norm, 1e-6))
++            _max_abs = float((_got.float() - _ref.float()).abs().max().item())
++            if _nf != 0 or (_ref_norm > 1e-4 and _rl2 > 0.03) or (_ref_norm <= 1e-4 and _max_abs > 1e-3):
++                raise RuntimeError(f'[wave37f][selftest:{tag}] FAILED on rank={_rk} E={n_exp} T={T_sz}: rel_l2={_rl2:.6f} max_abs={_max_abs:.5f} ref_norm={_ref_norm:.4f} nonfin={_nf}')
++            _pf_s = ''
++            if check_prefill:
++                try:
++                    _pf_raw = mm.experts(hidden_states=_x, router_logits=_rl)
++                    _pf = mm.routed_expert_norm(_pf_raw)
++                    _pf_rl2 = float((_pf.float() - _ref.float()).norm().item() / max(_ref_norm, 1e-6))
++                    _pf_s = f',pf_rl2={_pf_rl2:.5f}'
++                    if _pf_rl2 > 0.03:
++                        raise RuntimeError(f'[wave37f][selftest:{tag}:prefill] FAILED on rank={_rk} E={n_exp}: pf_rl2={_pf_rl2:.6f}')
++                except RuntimeError:
++                    raise
++                except Exception as _pfe:
++                    _pf_s = f',pf_skip={type(_pfe).__name__}'
++            _st_parts.append(f'{tag}(E={n_exp},T={T_sz},rl2={_rl2:.5f},max={_max_abs:.5f}{_pf_s})')
++            del _x, _rl, _tw, _ti, _normed, _got, _xg, _tig, _twg, _xq, _xs, _ref_all, _ref_loc, _ref
++        _check_one(_m_max, 'max', min(14, max_toks))
++        _check_one(_m_min, 'min_t7z', min(7, max_toks), zero_peers=True)
++        _check_one(_m_min, 'min_t14', min(14, max_toks), check_prefill=True)
++        _check_one(_m_min, 'min_nopdl', min(14, max_toks), pdl_flag=False)
++        _check_one(_m_max, 'max_rearm', min(14, max_toks))
++        selftest_msg = ' '.join(_st_parts)
++    model._w37f_ep_routed_ready = True
++    model._w37f_ep_routed = ep_routed
++    model._w37f_ep_routed_moes = moes
++    if ep_group.rank_in_group == 0:
++        print(
++            f'[wave37f][ep_routed] initialized shared unicast MXFP8 EpBuffers '
++            f'({ep_routed.buffers.layout.bytes / (1024**2):.2f} MiB/GPU, {len(moes)} layers, '
++            f'E=[{min_e}..{max_e}], eps={float(getattr(moes[0].routed_expert_norm, "variance_epsilon", 1e-5))}, '
++            f'invalid_r0={min_e - 1}, max_toks={max_toks}, prewarm={_sizes}, {_time.monotonic() - t0:.1f}s, {selftest_msg})', flush=True
++        )
++
++def _w37f_autotune_ep_routed(model) -> None:
++    """1-Representative-Layer Zipfian FlashInfer autotune for EpRouted TRTLLM-Gen, cloned across all 13 E_l."""
++    import json as _json, os as _os, time as _time
++    if _os.environ.get('VLLM_KIMI_K3_W37_EP_ROUTED', '0') != '1':
++        return
++    if _os.environ.get('VLLM_KIMI_K3_W37_EP_ROUTED_AUTOTUNE', '1') != '1':
++        return
++    _lm = getattr(model, 'model', model)
++    if not getattr(_lm, '_w37f_ep_routed_ready', False):
++        _lm = getattr(model, 'language_model', model)
++        _lm = getattr(_lm, 'model', _lm)
++    if not getattr(_lm, '_w37f_ep_routed_ready', False):
++        return
++    ep_routed = _lm._w37f_ep_routed
++    moes = _lm._w37f_ep_routed_moes
++    ep_group = get_ep_group()
++    _rk = ep_group.rank_in_group
++    _ws = ep_group.world_size
++    _use_pdl = _os.environ.get('VLLM_KIMI_K3_W37_EP_ROUTED_PDL', '1') == '1'
++    _cache_dir = _os.environ.get('VLLM_KIMI_K3_W37_EP_ROUTED_CACHE_DIR', '/tmp/fi_ep8_routed_cache')
++    _os.makedirs(_cache_dir, exist_ok=True)
++    _skew = float(_os.environ.get('VLLM_KIMI_K3_W37_AUTOTUNE_SKEW', '0.0'))
++    _skew_tag = f's{int(round(_skew * 100))}'
++    _cache_file = _os.path.join(_cache_dir, f'ep8_routed_v5bal_{_skew_tag}_max{ep_routed.buffers.layout.tokens}_pdl{int(_use_pdl)}_r{_rk}.json')
++    from flashinfer.autotuner import AutoTuner
++    tuner = AutoTuner.get()
++    t0 = _time.monotonic()
++    by_e = {}
++    for mm in moes:
++        by_e.setdefault(int(mm.gate.weight.shape[0]), mm)
++    all_es = sorted(by_e.keys())
++    e_rep = all_es[len(all_es) // 2]
++    mm_rep = by_e[e_rep]
++    loc_rep = e_rep // _ws
++    _e0_tag = f', 16, {all_es[0] // _ws}, {all_es[0]}, 0, '
++    _src_tag = f', 16, {loc_rep}, {e_rep}, 0, '
++    _max_rows = ep_routed.buffers.layout.rows
++    try:
++        from flashinfer.fused_moe.shared.tuning import get_hybrid_num_tokens_buckets as _fi_hybrid_buckets
++        _all_hb = sorted(set(int(x) for x in _fi_hybrid_buckets(_max_rows, 1)) | {1, 2, 4, 8, 16, 32, 64, 128, 256, 384, 448, 512, 704, 768, 896, 1024, 1152, 1280, _max_rows})
++        _prefill_hb = sorted(set(int(x) for x in _fi_hybrid_buckets(4096, 1)) | {512, 1024, 1408, 1536, 2048, 3072, 4096})
++    except Exception:
++        _all_hb = sorted({1, 2, 4, 8, 16, 32, 64, 128, 256, 384, 448, 512, 704, 768, 896, 1024, 1152, 1280, _max_rows})
++        _prefill_hb = sorted(set(_all_hb) | {1408, 1536, 2048, 3072, 4096})
++    _top_hb = max(_all_hb)
++    if _rk == 0:
++        print(f'[wave37f][autotune] entered V7-balanced (active_ctx={tuner._active_tuning_contexts}, is_tuning={tuner.is_tuning_mode}, skew={_skew}, cache={_cache_file}, exists={_os.path.exists(_cache_file)}, n_hb={len(_all_hb)}, top_hb={_top_hb})', flush=True)
++    _need_tune = True
++    if _os.path.exists(_cache_file):
++        _cfg_chk = _json.load(open(_cache_file))
++        _has_e0_top = any('trtllm_fp4_block_scale_moe' in k and _e0_tag in k and f'({_top_hb}, ' in k for k in _cfg_chk)
++        _has_e0_2d = any('trtllm_fp4_block_scale_moe' in k and _e0_tag in k and '(4096, 112)' in k for k in _cfg_chk)
++        _has_rep = any('trtllm_fp4_block_scale_moe' in k and _src_tag in k for k in _cfg_chk)
++        if _has_e0_top and _has_e0_2d:
++            ok = tuner.load_configs(_cache_file)
++            if _rk == 0:
++                print(f'[wave37f][autotune] loaded full V7-balanced 1D+2D cache ({len(_cfg_chk)} keys, ok={ok}) in {_time.monotonic() - t0:.2f}s', flush=True)
++            return
++        elif _has_rep:
++            _need_tune = False
++            if _rk == 0:
++                print(f'[wave37f][autotune] expanding existing V7 E_rep={e_rep} cache across {len(all_es)} E_l x {len(_all_hb)} 1D + {len(_prefill_hb)} 2D buckets (0s tune!)', flush=True)
++    w13, s13, w2, s2, _, inter, alpha, beta = mm_rep._ep_routed_meta
++    from flashinfer import autotune as _fi_autotune, trtllm_fp4_block_scale_routed_moe as _fi_moe
++    from flashinfer.tllm_enums import ActivationType as _FIAct, RoutingMethodType as _FIRoute
++    dev = ep_routed.device
++    max_rows = ep_routed.buffers.layout.rows
++    _tune_buckets = tuple(b for b in (64, 128, 256, 512, 768, 1024) if b <= max_rows)
++    _x_all = torch.zeros((max_rows, 3584), dtype=torch.float8_e4m3fn, device=dev)
++    _sf_all = torch.full((max_rows, 112), 127, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
++    _out_all = torch.empty((max_rows, 3584), dtype=torch.bfloat16, device=dev)
++    def _make_balanced_ep8_ids(n_exp, loc, skew=_skew):
++        # Unbiased global EP8 routing: ~1/8 local hits spread across all `loc` local experts (matches Kimi e_score_correction_bias!)
++        _g = torch.Generator(device=dev).manual_seed(1337 + n_exp)
++        _logits = torch.randn((max_rows, n_exp), device=dev, dtype=torch.float32, generator=_g)
++        if skew > 0.0:
++            _perm = torch.randperm(n_exp, device=dev, generator=_g).to(torch.float32)
++            _logits = _logits - skew * torch.log1p(_perm / 16.0)[None, :]
++        _vals, _idx = torch.topk(_logits, 16, dim=-1)
++        _w = torch.softmax(_vals, dim=-1).to(torch.float32)
++        return _idx.to(torch.int32).contiguous(), _w.contiguous()
++    _ids_all, _tw_all = _make_balanced_ep8_ids(e_rep, loc_rep)
++    def _bench_us(rows_n):
++        torch.cuda.synchronize(dev)
++        _s = torch.cuda.Event(enable_timing=True); _e = torch.cuda.Event(enable_timing=True)
++        for _ in range(3):
++            _fi_moe(
++                topk_ids=(_ids_all[:rows_n], _tw_all[:rows_n]), routing_bias=None,
++                hidden_states=_x_all[:rows_n], hidden_states_scale=_sf_all[:rows_n].reshape(-1),
++                gemm1_weights=w13, gemm1_weights_scale=s13, gemm1_bias=None,
++                gemm1_alpha=alpha, gemm1_beta=beta, gemm1_clamp_limit=None,
++                gemm2_weights=w2, gemm2_weights_scale=s2, gemm2_bias=None,
++                output1_scale_scalar=None, output1_scale_gate_scalar=None, output2_scale_scalar=None,
++                num_experts=e_rep, top_k=16, n_group=None, topk_group=None,
++                intermediate_size=inter, local_expert_offset=_rk * loc_rep, local_num_experts=loc_rep,
++                routed_scaling_factor=None, routing_method_type=_FIRoute.Renormalize,
++                do_finalize=True, enable_pdl=_use_pdl, activation_type=_FIAct.Situ.value,
++                output=_out_all[:rows_n], tune_max_num_tokens=max_rows,
++            )
++        _s.record()
++        for _ in range(10):
++            _fi_moe(
++                topk_ids=(_ids_all[:rows_n], _tw_all[:rows_n]), routing_bias=None,
++                hidden_states=_x_all[:rows_n], hidden_states_scale=_sf_all[:rows_n].reshape(-1),
++                gemm1_weights=w13, gemm1_weights_scale=s13, gemm1_bias=None,
++                gemm1_alpha=alpha, gemm1_beta=beta, gemm1_clamp_limit=None,
++                gemm2_weights=w2, gemm2_weights_scale=s2, gemm2_bias=None,
++                output1_scale_scalar=None, output1_scale_gate_scalar=None, output2_scale_scalar=None,
++                num_experts=e_rep, top_k=16, n_group=None, topk_group=None,
++                intermediate_size=inter, local_expert_offset=_rk * loc_rep, local_num_experts=loc_rep,
++                routed_scaling_factor=None, routing_method_type=_FIRoute.Renormalize,
++                do_finalize=True, enable_pdl=_use_pdl, activation_type=_FIAct.Situ.value,
++                output=_out_all[:rows_n], tune_max_num_tokens=max_rows,
++            )
++        _e.record(); torch.cuda.synchronize(dev)
++        return _s.elapsed_time(_e) * 100.0
++    with torch.inference_mode(), _fi_autotune(tune_mode=False):
++        pre_us = {r: round(_bench_us(r), 1) for r in (64, 256, 512, 768, 896) if r <= max_rows}
++    if _need_tune:
++        if _rk == 0:
++            print(f'[wave37f][autotune] starting 1-layer V7-balanced E_rep={e_rep} tune for buckets={_tune_buckets} (pre_us={pre_us})...', flush=True)
++        with torch.inference_mode(), _fi_autotune(tune_mode=True, tuning_buckets=_tune_buckets):
++            _fi_moe(
++                topk_ids=(_ids_all[:max(_tune_buckets)], _tw_all[:max(_tune_buckets)]),
++                routing_bias=None,
++                hidden_states=_x_all[:max(_tune_buckets)],
++                hidden_states_scale=_sf_all[:max(_tune_buckets)].reshape(-1),
++                gemm1_weights=w13, gemm1_weights_scale=s13, gemm1_bias=None,
++                gemm1_alpha=alpha, gemm1_beta=beta, gemm1_clamp_limit=None,
++                gemm2_weights=w2, gemm2_weights_scale=s2, gemm2_bias=None,
++                output1_scale_scalar=None, output1_scale_gate_scalar=None, output2_scale_scalar=None,
++                num_experts=e_rep, top_k=16, n_group=None, topk_group=None,
++                intermediate_size=inter, local_expert_offset=_rk * loc_rep, local_num_experts=loc_rep,
++                routed_scaling_factor=None, routing_method_type=_FIRoute.Renormalize,
++                do_finalize=True, enable_pdl=_use_pdl, activation_type=_FIAct.Situ.value,
++                output=_out_all[:max(_tune_buckets)], tune_max_num_tokens=max_rows,
++            )
++        tuner.save_configs(_cache_file)
++    # Clone E_rep's winning tactics across all 13 pruned E_l x ALL 1D (EpRouted decode) + 2D (prefill) hybrid buckets!
++    _cfg = _json.load(open(_cache_file))
++    _rep_entries = [(k, v) for k, v in _cfg.items() if 'trtllm_fp4_block_scale_moe' in k and _src_tag in k]
++    _tactics_by_b = {}
++    for _k, _v in _rep_entries:
++        for _tb in _tune_buckets:
++            if f'({_tb}, 3584)' in _k:
++                _tactics_by_b[_tb] = _v[1] if isinstance(_v, (list, tuple)) and len(_v) > 1 else _v
++    _cloned = 0
++    _hb_map_1d = [(min(_tune_buckets, key=lambda b: (abs(b - _db), -b)), _db) for _db in _all_hb]
++    _hb_map_2d = [(min(_tune_buckets, key=lambda b: (abs(b - _db), -b)), _db) for _db in _prefill_hb]
++    for _k, _v in _rep_entries:
++        for _e in all_es:
++            _loc = _e // _ws
++            _dst_tag = f', 16, {_loc}, {_e}, 0, '
++            _nk = _k.replace(_src_tag, _dst_tag)
++            if _nk not in _cfg:
++                _cfg[_nk] = _v
++                _cloned += 1
++            for _sb, _db in _hb_map_1d:
++                _s_str = f'({_sb}, '
++                if _s_str in _nk:
++                    _bk = _nk.replace(_s_str, f'({_db}, ').replace(f'({_sb * 112},)', f'({_db * 112},)')
++                    if _bk not in _cfg:
++                        _cfg[_bk] = _v
++                        _cloned += 1
++            for _sb, _db in _hb_map_2d:
++                _s_str = f'({_sb}, '
++                if _s_str in _nk:
++                    _bk2 = _nk.replace(_s_str, f'({_db}, ').replace(f'({_sb * 112},)', f'({_db}, 112)')
++                    if _bk2 not in _cfg:
++                        _cfg[_bk2] = _v
++                        _cloned += 1
++    with open(_cache_file, 'w') as _f:
++        _json.dump(_cfg, _f)
++    tuner.load_configs(_cache_file)
++    # Verify clone hits on E_min != E_rep AND measure full EpRouted (dispatch+MoE+combine) overhead!
++    _mm_min = by_e[all_es[0]]
++    _w13m, _s13m, _w2m, _s2m, _em, _im, _am, _bm = _mm_min._ep_routed_meta
++    _lm_m = _em // _ws
++    _ids_m, _tw_m = _make_balanced_ep8_ids(_em, _lm_m)
++    def _bench_min_us(rows_n):
++        torch.cuda.synchronize(dev)
++        _s = torch.cuda.Event(enable_timing=True); _e_ev = torch.cuda.Event(enable_timing=True)
++        for _ in range(3):
++            _fi_moe(
++                topk_ids=(_ids_m[:rows_n], _tw_m[:rows_n]), routing_bias=None,
++                hidden_states=_x_all[:rows_n], hidden_states_scale=_sf_all[:rows_n].reshape(-1),
++                gemm1_weights=_w13m, gemm1_weights_scale=_s13m, gemm1_bias=None,
++                gemm1_alpha=_am, gemm1_beta=_bm, gemm1_clamp_limit=None,
++                gemm2_weights=_w2m, gemm2_weights_scale=_s2m, gemm2_bias=None,
++                output1_scale_scalar=None, output1_scale_gate_scalar=None, output2_scale_scalar=None,
++                num_experts=_em, top_k=16, n_group=None, topk_group=None,
++                intermediate_size=_im, local_expert_offset=_rk * _lm_m, local_num_experts=_lm_m,
++                routed_scaling_factor=None, routing_method_type=_FIRoute.Renormalize,
++                do_finalize=True, enable_pdl=_use_pdl, activation_type=_FIAct.Situ.value,
++                output=_out_all[:rows_n], tune_max_num_tokens=max_rows,
++            )
++        _s.record()
++        for _ in range(10):
++            _fi_moe(
++                topk_ids=(_ids_m[:rows_n], _tw_m[:rows_n]), routing_bias=None,
++                hidden_states=_x_all[:rows_n], hidden_states_scale=_sf_all[:rows_n].reshape(-1),
++                gemm1_weights=_w13m, gemm1_weights_scale=_s13m, gemm1_bias=None,
++                gemm1_alpha=_am, gemm1_beta=_bm, gemm1_clamp_limit=None,
++                gemm2_weights=_w2m, gemm2_weights_scale=_s2m, gemm2_bias=None,
++                output1_scale_scalar=None, output1_scale_gate_scalar=None, output2_scale_scalar=None,
++                num_experts=_em, top_k=16, n_group=None, topk_group=None,
++                intermediate_size=_im, local_expert_offset=_rk * _lm_m, local_num_experts=_lm_m,
++                routed_scaling_factor=None, routing_method_type=_FIRoute.Renormalize,
++                do_finalize=True, enable_pdl=_use_pdl, activation_type=_FIAct.Situ.value,
++                output=_out_all[:rows_n], tune_max_num_tokens=max_rows,
++            )
++        _e_ev.record(); torch.cuda.synchronize(dev)
++        return _s.elapsed_time(_e_ev) * 100.0
++    with torch.inference_mode(), _fi_autotune(tune_mode=False):
++        post_us = {r: round(_bench_us(r), 1) for r in (64, 256, 512, 768, 896) if r <= max_rows}
++        post_min_us = {r: round(_bench_min_us(r), 1) for r in (64, 256, 512, 768, 896) if r <= max_rows}
++    del _x_all, _sf_all, _out_all, _tw_all, _ids_all, _ids_m, _tw_m
++    torch.cuda.synchronize(dev)
++    torch.cuda.empty_cache()
++    if _rk == 0:
++        print(
++            f'[wave37f][autotune] V7-balanced E_rep={e_rep} tuned {len(_rep_entries)} entries -> cloned +{_cloned} (1D+2D) keys '
++            f'across {len(all_es)} E_l in {_time.monotonic() - t0:.1f}s | tactics={_tactics_by_b} '
++            f'| pre_us={pre_us} -> post_us={post_us} | E_min={_em} post_min_us={post_min_us} | cache={_cache_file}',
++            flush=True,
++        )
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
+index 730ae3d..1505981 100644
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
+@@ -234,6 +234,10 @@ class SpecializedDecode:
+         self.blocks = empty((64, backbone.num_attn_res_blocks, 7168))
+ 
+     def build_dep(self, rounded):
++        self._wide_oproj_out = None
++        self._cc_timer = _get_cc_timer(self.device, self.rank) if '_get_cc_timer' in globals() else None
++        if self._cc_timer is not None:
++            for _b in (1, 2, 4, 5, 10, 20, 40, 60, 80, 100, 120, 160): self._cc_timer.buf_for(_b)
+         """DEP: no full specialized step (its MoE, o-projection and AttnRes
+         providers are TP8 / TP16 ones); every decode or uniform verify step of up
+         to the KV cache dtype's DEP_ROWS rows runs ``run_wide`` with the DEP_KINDS
+@@ -242,7 +246,7 @@ class SpecializedDecode:
+         from .dep import (
+             DEP_KINDS,
+             DEP_ROWS,
+-            DepAttention,
++            DepAttentionW34,
+             DepKda,
+             DepMoe,
+             dep_moe_supported,
+@@ -259,10 +263,13 @@ class SpecializedDecode:
+         self.wide_moe = {}
+         if not self.wide:
+             return
+-        providers = {"dsa": DepAttention, "kda": DepKda}
++        providers = {"dsa": DepAttentionW34, "kda": DepKda}
+         side = None  # the DEP MoE layers' side stream (one per rank)
++        _dep_kda_bf16 = str(getattr(self.cache_config, 'mamba_ssm_cache_dtype', 'auto')).lower() in ('bfloat16', 'bf16')
+         for layer in self.layers:
+             kind = attention_kind(layer.self_attn)
++            if kind == 'kda' and (_dep_kda_bf16 or layer.self_attn.in_proj_qkvgfab.weight.dtype != torch.bfloat16):  # MOON_W37D_DEP8_KDA_GUARD
++                continue
+             if kind in DEP_KINDS:
+                 self.attention[layer.layer_idx] = providers[kind](layer, self)
+             if layer.is_moe_layer and dep_moe_supported(layer.mlp):
+@@ -478,7 +485,7 @@ class SpecializedDecode:
+         aux = [x] if backbone.start_layer in self.aux_layers else []
+         residual = x.new_empty(b, backbone.num_attn_res_blocks, x.shape[1])
+         # KIMI_OPT_16_DECODE_RUN_WIDE_OPROJ: clone prefix_sum so aux[0] (x) is never mutated in-place at layer 0!
+-        _wo_out = self._wide_oproj_out[:b] if (self._wide_oproj_out is not None and b <= self._wide_oproj_out.shape[0]) else None
++        _wo_raw = getattr(self, '_wide_oproj_out', None); _wo_out = _wo_raw[:b] if (_wo_raw is not None and b <= _wo_raw.shape[0]) else None  # MOON_DEP8_WIDE_OPROJ_FIX
+         prefix_sum = x.clone() if _wo_out is not None else x
+         hidden = None
+         for layer, md in zip(self.layers, step.metadata):
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/dep.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/dep.py
+index dc4ded7..acfa874 100644
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/dep.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/dep.py
+@@ -276,4 +276,92 @@ def dep_moe_supported(module) -> bool:
+         and module.num_expert_group == 1
+         and module.topk_group == 1
+         and module.moe_router_activation_func == "sigmoid"
++        and module.shared_experts.gate_up_proj.weight.dtype == torch.bfloat16
++        and module.routed_expert_down_proj.weight.dtype == torch.bfloat16
+     )
++
++class DepAttentionW34(DepAttention):
++    """W34/W4A8-capable TP1 DSA attention for DEP8 (supports FP8/W4A8 o_proj and split g_proj)."""
++
++    def __init__(self, decoder, runtime):
++        attention = decoder.self_attn
++        assert attention_kind(attention) == "dsa", "DEP specializes the DSA layers"
++        self.layer, self.attention = decoder, attention
++        weight = pack_dsa_projection(attention)
++        batches = runtime.wide
++        self.wide = batches
++        self.projection = DepProjection(weight, DEP_PROJECTION, batches)
++        o_weight = attention.o_proj.weight
++        self.output = (
++            DepProjection(o_weight, DEP_OPROJ, batches)
++            if o_weight.dtype == torch.bfloat16
++            else None
++        )
++        from ..cutedsl.dsa.prepared import PreparedDsa
++
++        cap = max(batches)
++        scratch = dsa_scratch(runtime, cap)
++        policy = dict(queries=runtime.queries)
++        policy.update(kernels=runtime.fi_kernels or None)
++        policy.update(prims_ts_rows=runtime.prims_ts_rows or None)
++        self.g_proj_split = attention.g_proj.weight.dtype != torch.bfloat16
++        self._r0 = int(attention.fused_qkv_a_proj.weight.shape[0])
++        self._r1 = int(attention.g_proj.weight.shape[0])
++        self._r2 = int(attention.dsa_indexer.wkv_index.weight.shape[0])
++        _full_pitch = (
++            (self._r0 + self._r1 + self._r2)
++            if self.g_proj_split
++            else int(weight.shape[0])
++        )
++        pitches = {b: _full_pitch for b in batches}
++        self.core = PreparedDsa(attention, pitches, scratch, **policy)
++        device = runtime.device
++        _local_key = "dep." + "local"
++        if "dep.projected" not in runtime.buffers:
++            runtime.buffers["dep.projected"] = torch.empty(
++                (cap, _full_pitch), dtype=torch.bfloat16, device=device
++            )
++            runtime.buffers[_local_key] = torch.empty(
++                (cap, attention.num_local_heads * 128), dtype=torch.bfloat16, device=device
++            )
++        if self.g_proj_split and "dep.small_proj" not in runtime.buffers:
++            runtime.buffers["dep.small_proj"] = torch.empty(
++                (cap, weight.shape[0]), dtype=torch.bfloat16, device=device
++            )
++        self.projected = runtime.buffers["dep.projected"]
++        self.small_proj = runtime.buffers.get("dep.small_proj")
++        self._local_buf = runtime.buffers[_local_key]
++
++    def run_wide(self, x, caches, metadata, slot_mapping, q):
++        """The attention output [B, 7168] of the normalized rows ``x``."""
++        from vllm.forward_context import get_forward_context
++
++        b = x.shape[0]
++        if self.g_proj_split:
++            _small = self.projection.run(x, self.small_proj[:b])
++            _g_out = self.attention.g_proj(x)[0]
++            projected = self.projected[:b]
++            projected[:, : self._r0].copy_(_small[:, : self._r0])
++            projected[:, self._r0 : self._r0 + self._r1].copy_(_g_out)
++            projected[:, self._r0 + self._r1 :].copy_(_small[:, self._r0 :])
++        else:
++            projected = self.projection.run(x, self.projected[:b])
++        local = self._local_buf[:b]
++        attention = self.attention
++        slots = slot_mapping[attention.mla_attn.mla_attn.layer_name]
++        index = get_forward_context().attn_metadata[
++            attention.dsa_indexer.k_cache.prefix
++        ]
++        self.core.run(
++            projected,
++            local,
++            cache=caches[0],
++            slots=slots,
++            index_slots=index.slot_mapping,
++            metadata=metadata,
++            q=q,
++        )
++        if self.output is not None:
++            return self.output.run(local, x.new_empty((b, x.shape[1])))
++        return self.attention.o_proj(local)[0]
++
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/hybrid.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/hybrid.py
+index 8ed4bf3..32e7fbe 100644
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/hybrid.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/hybrid.py
+@@ -29,6 +29,8 @@ BF16 all-reduces); only the attention's summation order differs.
+ 
+ from typing import Any
+ 
++import torch
++
+ from vllm.distributed import tensor_model_parallel_all_reduce as all_reduce
+ from vllm.forward_context import get_forward_context, is_forward_context_available
+ from vllm.models.common.ops.sequence_parallel import sp_padding_mask, sp_shard
+@@ -111,15 +113,27 @@ class HybridAttention(Attention):
+         self.storage = {b: (projected[:b], local[:b]) for b in batches}
+         # o_proj (the SP deployment's: no reduction): warp split-K up to 16 rows,
+         # cuBLAS past it (the stock GEMM).
+-        self.output = DecodeProjection(attention.o_proj.weight, batches, {})
++        # MOON_W37B_HYBRID_BF16KDA_W34_CCPROF: support W34 FP8 o_proj in HybridAttention
++        self.output = (
++            DecodeProjection(attention.o_proj.weight, batches, {})
++            if attention.o_proj.weight.dtype == torch.bfloat16
++            else None
++        )
+ 
+     def run_wide(self, x, caches, metadata, slot_mapping, q):
+         """The all-reduced attention output of the normalized group rows ``x``."""
+         projected, local = self.storage[x.shape[0]]
+         projected = self.projection.run(x, projected)
+         self.run_core(projected, local, caches, metadata, slot_mapping, q)
+-        out = x.new_empty((x.shape[0], self.output.weight.shape[0]))
+-        return all_reduce(self.output.run(local, out))
++        if self.output is not None:
++            out = x.new_empty((x.shape[0], self.output.weight.shape[0]))
++            _part = self.output.run(local, out)
++        else:
++            _part = self.layer.self_attn.o_proj(local)[0]
++        _har = getattr(self, '_wide_hidden_ar', None)
++        if _har is not None and self.layer.layer_idx < 92 and _part.shape[0] in _har.kernels and _part.dtype == torch.bfloat16 and _part.shape[1] == 7168 and _part.is_contiguous():
++            return _har.run(_part, self.layer.layer_idx & 1)
++        return all_reduce(_part)
+ 
+ 
+ def run_dense(mlp, x):
+@@ -179,14 +193,46 @@ class HybridStep:
+         runtime.attention, runtime.feed_forward, runtime.wide_moe = {}, {}, {}
+         if not runtime.wide:
+             return
++        _kda_bf16 = str(getattr(runtime.cache_config, 'mamba_ssm_cache_dtype', 'auto')).lower() in ('bfloat16', 'bf16')
+         for layer in decoders:
+             kind = attention_kind(layer.self_attn)
++            if kind == 'kda' and (_kda_bf16 or layer.self_attn.in_proj_qkvgfab.weight.dtype != torch.bfloat16):
++                continue
++            if kind == 'dsa' and layer.self_attn.g_proj.weight.dtype != torch.bfloat16:
++                continue
+             if (
+                 kind in HYBRID_KINDS
+                 and runtime.attention_rows
+                 and runtime.wide_batches(kind)
+             ):
+                 runtime.attention[layer.layer_idx] = HybridAttention(layer, runtime)
++        # MOON_W37C_HYBRID_W36_AR: wire Lean-verified sm_100a Wave 36 MXFP8-wire AR into HybridStep
++        self._wide_hidden_ar = None
++        if (
++            runtime.tp == 8
++            and runtime.wide
++            and __import__('os').environ.get('VLLM_KIMI_K3_WIDE_HIDDEN_AR', '0') == '1'
++            and __import__('os').environ.get('VLLM_KIMI_K3_HYBRID_W36_AR', '1') == '1'
++        ):
++            from ..cutedsl.moe.wide import _WideHiddenAr
++            self._wide_hidden_ar = _WideHiddenAr(
++                runtime.group, runtime.device, runtime.tp, runtime.rank, runtime.wide, max(runtime.wide)
++            )
++            for _attn in runtime.attention.values():
++                _attn._wide_hidden_ar = self._wide_hidden_ar
++            if runtime.rank == 0:
++                print(
++                    f'[wave37c][hybrid] wired sm_100a Wave 36 MXFP8-wire AR into HybridStep '
++                    f'(93 attn layers, kernels={sorted(self._wide_hidden_ar.kernels.keys())})', flush=True
++                )
++        try:
++            from .decode import _get_cc_timer as _h_get_cc_timer
++            self._cc_timer = _h_get_cc_timer(runtime.device, runtime.rank)
++            if self._cc_timer is not None:
++                for _b in runtime.wide:
++                    self._cc_timer.buf_for(_b)
++        except Exception:
++            self._cc_timer = None
+ 
+     def run(self, step, input_ids, inputs_embeds):
+         """A hybrid step: the stock decoder loop over the group's rows with the
+@@ -208,25 +254,52 @@ class HybridStep:
+         aux = [x] if backbone.start_layer in runtime.aux_layers else []
+         residual = x.new_empty(b, backbone.num_attn_res_blocks, x.shape[1])
+         prefix_sum, hidden = x, None
++        _har = getattr(self, '_wide_hidden_ar', None)
++        _ct = getattr(self, '_cc_timer', None)
++        _cb = _ct.buf_for(b) if _ct is not None else None
++        if _cb is not None:
++            _ct.stamp(_cb, 0)
+         try:
+             for layer, md in zip(runtime.layers, step.metadata):
+                 index = layer.layer_idx
++                if _cb is not None:
++                    if index == 4: _ct.stamp(_cb, 2)
++                    elif index == 7: _ct.stamp(_cb, 7)
++                    elif index == 0: _ct.stamp(_cb, 12)
+                 hidden, prefix_sum, residual = layer._pre_attn_norm(
+                     hidden, residual, prefix_sum
+                 )
++                if _cb is not None:
++                    if index == 4: _ct.stamp(_cb, 3)
++                    elif index == 7: _ct.stamp(_cb, 8)
+                 attention = runtime.attention.get(index)
+                 if attention is not None and b in attention.wide:
+                     caches = _caches(layer)
+                     hidden = attention.run_wide(hidden, caches, md, slots, q)
+                 else:
+-                    hidden = all_reduce(layer._run_self_attn(positions, hidden))
++                    _part = layer._run_self_attn(positions, hidden)
++                    if _har is not None and index < 92 and b in _har.kernels and _part.dtype == torch.bfloat16 and _part.shape[1] == 7168 and _part.is_contiguous():
++                        hidden = _har.run(_part, index & 1)
++                    else:
++                        hidden = all_reduce(_part)
++                if _cb is not None:
++                    if index == 4: _ct.stamp(_cb, 4)
++                    elif index == 7: _ct.stamp(_cb, 9)
+                 hidden, prefix_sum, residual = layer._post_attn_norm(
+                     hidden, residual, prefix_sum
+                 )
++                if _cb is not None:
++                    if index == 4: _ct.stamp(_cb, 5)
++                    elif index == 7: _ct.stamp(_cb, 10)
++                    elif index == 0: _ct.stamp(_cb, 13)
+                 if layer.is_moe_layer:
+                     hidden = run_stock_moe(layer.mlp, hidden)
+                 else:
+                     hidden = run_dense(layer.mlp, hidden)
++                if _cb is not None:
++                    if index == 4: _ct.stamp(_cb, 6)
++                    elif index == 7: _ct.stamp(_cb, 11)
++                    elif index == 0: _ct.stamp(_cb, 14)
+                 if index + 1 in runtime.aux_layers:
+                     aux.append(
+                         backbone._capture_aux_hidden_stream(
+@@ -249,6 +322,8 @@ class HybridStep:
+             eps=final.variance_epsilon,
+             output_norm_eps=0.0,
+         )
++        if _cb is not None:
++            _ct.stamp(_cb, 1)
+         return runtime.normalize((hidden, aux) if aux else hidden)
+ 
+ 

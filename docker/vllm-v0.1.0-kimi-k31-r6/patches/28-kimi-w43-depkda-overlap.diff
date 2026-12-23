@@ -1,0 +1,899 @@
+diff --git a/vllm/models/kimi_k3/nvidia/kda_metadata.py b/vllm/models/kimi_k3/nvidia/kda_metadata.py
+index 5ccdef0..74ddf2e 100644
+--- a/vllm/models/kimi_k3/nvidia/kda_metadata.py
++++ b/vllm/models/kimi_k3/nvidia/kda_metadata.py
+@@ -11,7 +11,7 @@ For Kimi-K3 speculative decoding, ``--use-replayssm`` selects the simplified
+ RecoverSSM path implemented here instead of the Mamba2 ReplaySSM kernel.
+ """
+ 
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
+ from functools import cache
+ from typing import TYPE_CHECKING
+ 
+@@ -335,6 +335,15 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
+                 dtype=torch.int32,
+                 device=device,
+             )
++        # MOON_W44A_KDA_UPDATE_BLOCK_TABLE_V1: reuse group-0 KDA metadata across all 14 KDA groups!
++        _w44_kda_bf16 = str(getattr(vllm_config.cache_config, 'mamba_ssm_cache_dtype', 'auto')).lower() in ('bfloat16', 'bf16')
++        self.supports_update_block_table = (
++            vllm_config.use_v2_model_runner
++            and device.type == 'cuda'
++            and self.use_recoverssm
++            and _w44_kda_bf16
++            and __import__('os').environ.get('VLLM_KIMI_K3_W44_KDA_REUSE_META', '1') == '1'
++        )
+ 
+     def _get_recoverssm_context(self) -> "KDARecoverSSMCommitContext":
+         context = self.recoverssm_context
+@@ -725,7 +734,7 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
+                 request_rows = active_non_spec_mask_cpu.nonzero().flatten().tolist()
+             checkpoint = self.checkpoint_builder.build(m, request_rows)
+ 
+-        return KimiK3KDAMetadata(
++        _w44_meta = KimiK3KDAMetadata(
+             num_prefills=num_prefills,
+             num_prefill_tokens=num_prefill_tokens,
+             num_decodes=num_decodes,
+@@ -757,6 +766,96 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
+             token_chunk_offset_ptr=token_chunk_offset_ptr,
+             checkpoint=checkpoint,
+         )
++        _w44_meta._w44_spec_mask = spec_sequence_masks_cpu if num_spec_decodes > 0 and (num_prefills > 0 or num_decodes > 0) else None
++        _w44_meta._w44_non_spec_mask = active_non_spec_mask_cpu if num_spec_decodes > 0 and (num_prefills > 0 or num_decodes > 0) else None
++        _w44_meta._w44_batch_size = m.num_reqs
++        return _w44_meta
++
++    def update_block_table(
++        self,
++        metadata: KimiK3KDAMetadata,
++        blk_table: torch.Tensor,
++        slot_mapping: torch.Tensor,
++    ) -> KimiK3KDAMetadata:
++        """Wave 44A: re-gather only this KDA KV-group's state indices & RecoverSSM context."""
++        m = metadata
++        checkpoint = (
++            m.checkpoint.regather_state_indices(blk_table)
++            if m.checkpoint is not None
++            else None
++        )
++        raw_blk_table = blk_table
++        batch_size = getattr(m, '_w44_batch_size', raw_blk_table.shape[0])
++        if self.vllm_config.cache_config.mamba_cache_mode == 'align' and self.mamba_aligned_state_indices is not None:
++            blk_table = self.mamba_aligned_state_indices[:batch_size]
++        spec_indices = None
++        non_spec_indices = None
++        if m.num_spec_decodes == 0:
++            non_spec_src = blk_table[:, 0]
++            if (
++                self.use_full_cuda_graph
++                and m.num_prefills == 0
++                and m.num_decodes <= self.decode_cudagraph_max_bs
++            ):
++                self.non_spec_state_indices_tensor[: m.num_decodes].copy_(
++                    non_spec_src[: m.num_decodes], non_blocking=True
++                )
++                if batch_size > m.num_decodes:
++                    self.non_spec_state_indices_tensor[m.num_decodes : batch_size].fill_(NULL_BLOCK_ID)
++                non_spec_indices = self.non_spec_state_indices_tensor[:batch_size]
++            else:
++                non_spec_indices = non_spec_src
++        elif m.num_prefills == 0 and m.num_decodes == 0:
++            spec_src = blk_table[: m.num_spec_decodes, : self.spec_state_slots]
++            if (
++                self.use_full_cuda_graph
++                and batch_size <= self.spec_state_indices_tensor.shape[0]
++                and m.num_spec_decode_tokens <= self.decode_cudagraph_max_bs
++            ):
++                self.spec_state_indices_tensor[: m.num_spec_decodes].copy_(
++                    spec_src, non_blocking=True
++                )
++                if batch_size > m.num_spec_decodes:
++                    self.spec_state_indices_tensor[m.num_spec_decodes : batch_size].fill_(NULL_BLOCK_ID)
++                spec_indices = self.spec_state_indices_tensor[:batch_size]
++            else:
++                spec_indices = spec_src
++        else:
++            _sm = getattr(m, '_w44_spec_mask', None)
++            _nsm = getattr(m, '_w44_non_spec_mask', None)
++            assert _sm is not None and _nsm is not None
++            spec_indices = blk_table[_sm, : self.spec_state_slots]
++            non_spec_indices = blk_table[_nsm, 0]
++        recoverssm_commit = None
++        recoverssm_context = None
++        if m.recoverssm_commit is not None:
++            _ca = m.recoverssm_commit.align
++            _align = (
++                KDARecoverSSMAlignMetadata(
++                    block_table=raw_blk_table,
++                    num_computed_tokens=_ca.num_computed_tokens,
++                    block_size=_ca.block_size,
++                )
++                if _ca is not None
++                else None
++            )
++            recoverssm_commit = KDARecoverSSMCommitMetadata(
++                state_indices=spec_indices,
++                query_start_loc=m.recoverssm_commit.query_start_loc,
++                request_indices=m.recoverssm_commit.request_indices,
++                align=_align,
++            )
++            recoverssm_context = self._get_recoverssm_context()
++        _out = replace(
++            m,
++            spec_state_indices_tensor=spec_indices,
++            non_spec_state_indices_tensor=non_spec_indices,
++            recoverssm_commit=recoverssm_commit,
++            recoverssm_context=recoverssm_context,
++            checkpoint=checkpoint,
++        )
++        _out.recoverssm_deferred = getattr(m, 'recoverssm_deferred', None)
++        return _out
+ 
+ 
+ class KimiK3KDAAttentionBackend(GDNAttentionBackend):
+diff --git a/vllm/models/kimi_k3/nvidia/ops/recoverssm.py b/vllm/models/kimi_k3/nvidia/ops/recoverssm.py
+index 38cba0b..95bb5ce 100644
+--- a/vllm/models/kimi_k3/nvidia/ops/recoverssm.py
++++ b/vllm/models/kimi_k3/nvidia/ops/recoverssm.py
+@@ -1049,4 +1049,212 @@ class KDARecoverSSMCommitContext:
+         )
+ 
+ 
+-__all__ = ["KDARecoverSSMCommitContext", "kda_recoverssm_verify"]
++# MOON_W44B_KDA_COMMIT_FUSED_OPS_V1: 42 -> 3 kernel launches across all 14 KDA KV-groups (69 layers)
++@triton.heuristics(
++    {"HAS_REQUEST_INDICES": lambda args: args["request_indices_ptr"] is not None}
++)
++@triton.jit
++def _w44b_prepare_plan_and_gather_kernel(
++    num_accepted_ptr,
++    request_indices_ptr,
++    query_start_loc_ptr,
++    group_state_addrs_ptr,
++    group_state_strides_ptr,
++    commit_lens_ptr,
++    sources_flat_ptr,
++    stride_num_accepted,
++    stride_request_indices,
++    stride_query_start_loc,
++    src_stride,
++    NUM_GROUPS: tl.constexpr,
++    SPEC_QUERY_LEN: tl.constexpr,
++    HAS_REQUEST_INDICES: tl.constexpr,
++):
++    spec_idx = tl.program_id(0)
++    request_idx = spec_idx
++    if HAS_REQUEST_INDICES:
++        request_idx = tl.load(
++            request_indices_ptr + spec_idx * stride_request_indices
++        ).to(tl.int64)
++    num_accepted = tl.load(num_accepted_ptr + request_idx * stride_num_accepted).to(
++        tl.int32
++    )
++    bos = tl.load(query_start_loc_ptr + spec_idx * stride_query_start_loc).to(tl.int64)
++    eos = tl.load(query_start_loc_ptr + (spec_idx + 1) * stride_query_start_loc).to(
++        tl.int64
++    )
++    query_len = (eos - bos).to(tl.int32)
++    commit_len = tl.minimum(tl.maximum(num_accepted, 0), query_len)
++    commit_len = tl.minimum(commit_len, SPEC_QUERY_LEN)
++    tl.store(commit_lens_ptr + spec_idx, commit_len)
++
++    for g in tl.static_range(NUM_GROUPS):
++        g_addr = tl.load(group_state_addrs_ptr + g)
++        g_stride = tl.load(group_state_strides_ptr + g)
++        g_ptr = g_addr.to(tl.pointer_type(tl.int32))
++        slot = tl.load(g_ptr + spec_idx * g_stride)
++        tl.store(sources_flat_ptr + g * src_stride + spec_idx, slot)
++
++
++@triton.jit
++def _w44b_compact_conv_state_fused_kernel(
++    conv_state_ref_ptr,
++    conv_state_base_addrs_ptr,
++    conv_state_block_strides_ptr,
++    conv_state_dim_strides_ptr,
++    conv_state_token_strides_ptr,
++    sources_flat_ptr,
++    layer_group_ptr,
++    commit_lens_ptr,
++    null_block_id,
++    conv_dim,
++    conv_history_len,
++    src_stride,
++    BLOCK_D: tl.constexpr,
++    BLOCK_HISTORY: tl.constexpr,
++):
++    pid_d = tl.program_id(0)
++    pid_b = tl.program_id(1)
++    pid_l = tl.program_id(2)
++    commit_len = tl.load(commit_lens_ptr + pid_b)
++    if commit_len <= 0:
++        return
++    gid = tl.load(layer_group_ptr + pid_l)
++    source_state_idx = tl.load(sources_flat_ptr + gid * src_stride + pid_b).to(tl.int64)
++    if source_state_idx <= null_block_id:
++        return
++    base_addr = tl.load(conv_state_base_addrs_ptr + pid_l)
++    block_stride = tl.load(conv_state_block_strides_ptr + pid_l)
++    dim_stride = tl.load(conv_state_dim_strides_ptr + pid_l)
++    token_stride = tl.load(conv_state_token_strides_ptr + pid_l)
++    conv_state_ptr = base_addr.to(tl.pointer_type(conv_state_ref_ptr.dtype.element_ty))
++    source_ptr = conv_state_ptr + source_state_idx * block_stride
++
++    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
++    offs_h = tl.arange(0, BLOCK_HISTORY)
++    mask = (offs_d[:, None] < conv_dim) & (offs_h[None, :] < conv_history_len)
++    final_values = tl.load(
++        source_ptr
++        + offs_d[:, None] * dim_stride
++        + (commit_len - 1 + offs_h[None, :]) * token_stride,
++        mask=mask,
++    )
++    tl.store(
++        source_ptr + offs_d[:, None] * dim_stride + offs_h[None, :] * token_stride,
++        final_values,
++        mask=mask,
++    )
++
++
++class KDARecoverSSMFusedCommitContext:
++    """Fuses all 14 KDA KV-group commit contexts (69 layers) into 3 launches total (align=False)."""
++
++    def __init__(self, contexts: Sequence[KDARecoverSSMCommitContext]) -> None:
++        self.contexts = tuple(contexts)
++        self.num_groups = len(self.contexts)
++        c0 = self.contexts[0]
++        self.device = c0.checkpoints[0].device
++        self.conv_ref = c0.conv_states[0]
++        self.conv_dim = int(self.conv_ref.shape[1])
++        self.conv_history_len = int(c0.conv_history_len)
++        self.num_heads = int(c0.checkpoints[0].shape[1])
++        self.spec_query_len = int(c0.spec_query_len)
++        self.lower_bound = float(c0.lower_bound)
++        self.max_num_reqs = int(c0.commit_lens.shape[0])
++        self.src_stride = max(64, ((self.max_num_reqs + 63) // 64) * 64)
++
++        layer_group_list: list[int] = []
++        for g, c in enumerate(self.contexts):
++            layer_group_list.extend([g] * len(c.checkpoints))
++        self.num_layers = len(layer_group_list)
++        self.layer_group = torch.tensor(layer_group_list, dtype=torch.int32, device=self.device)
++
++        self.conv_state_base_addrs = torch.cat([c.conv_state_base_addrs for c in self.contexts], dim=0).contiguous()
++        self.conv_state_block_strides = torch.cat([c.conv_state_block_strides for c in self.contexts], dim=0).contiguous()
++        self.conv_state_dim_strides = torch.cat([c.conv_state_dim_strides for c in self.contexts], dim=0).contiguous()
++        self.conv_state_token_strides = torch.cat([c.conv_state_token_strides for c in self.contexts], dim=0).contiguous()
++
++        self.state_base_addrs = torch.cat([c.state_base_addrs for c in self.contexts], dim=0).contiguous()
++        self.state_block_strides = torch.cat([c.state_block_strides for c in self.contexts], dim=0).contiguous()
++        self.correction_cache_base_addrs = torch.cat([c.correction_cache_base_addrs for c in self.contexts], dim=0).contiguous()
++        self.correction_cache_block_strides = torch.cat([c.correction_cache_block_strides for c in self.contexts], dim=0).contiguous()
++        self.kg_cache_base_addrs = torch.cat([c.kg_cache_base_addrs for c in self.contexts], dim=0).contiguous()
++        self.kg_cache_block_strides = torch.cat([c.kg_cache_block_strides for c in self.contexts], dim=0).contiguous()
++        self.A_log = torch.cat([c.A_log for c in self.contexts], dim=0).contiguous()
++        self.dt_bias = torch.cat([c.dt_bias for c in self.contexts], dim=0).contiguous()
++
++        self.commit_lens = torch.empty(self.max_num_reqs, dtype=torch.int32, device=self.device)
++        self.sources_flat = torch.empty(self.num_groups * self.src_stride, dtype=torch.int32, device=self.device)
++        self._cached_ptr_key: tuple[tuple[int, int], ...] | None = None
++        self._group_state_addrs: torch.Tensor | None = None
++        self._group_state_strides: torch.Tensor | None = None
++
++    def commit_all(
++        self,
++        num_accepted_tokens: torch.Tensor,
++        state_indices_list: Sequence[torch.Tensor],
++        query_start_loc: torch.Tensor,
++        request_indices: torch.Tensor | None,
++    ) -> None:
++        from vllm.models.kimi_k3.nvidia.recoverssm.kernels import cute_recoverssm_commit_fused
++
++        batch = int(state_indices_list[0].shape[0])
++        if batch == 0:
++            return
++        if self.device.type == "cuda" and not torch.cuda.is_current_stream_capturing():
++            _cs = torch.cuda.current_stream(self.device)
++            num_accepted_tokens.record_stream(_cs)
++            query_start_loc.record_stream(_cs)
++            if request_indices is not None:
++                request_indices.record_stream(_cs)
++            for _si in state_indices_list:
++                _si.record_stream(_cs)
++        ptr_key = tuple((int(t.data_ptr()), int(t.stride(0))) for t in state_indices_list)
++        if ptr_key != self._cached_ptr_key:
++            self._group_state_addrs = torch.tensor(
++                [p for p, _ in ptr_key], dtype=torch.int64, device=self.device
++            )
++            self._group_state_strides = torch.tensor(
++                [s for _, s in ptr_key], dtype=torch.int64, device=self.device
++            )
++            self._cached_ptr_key = ptr_key
++
++        _w44b_prepare_plan_and_gather_kernel[(batch,)](
++            num_accepted_tokens,
++            request_indices,
++            query_start_loc,
++            self._group_state_addrs,
++            self._group_state_strides,
++            self.commit_lens,
++            self.sources_flat,
++            num_accepted_tokens.stride(0),
++            request_indices.stride(0) if request_indices is not None else 0,
++            query_start_loc.stride(0),
++            self.src_stride,
++            NUM_GROUPS=self.num_groups,
++            SPEC_QUERY_LEN=self.spec_query_len,
++            num_warps=1,
++        )
++        block_history = triton.next_power_of_2(self.conv_history_len)
++        _w44b_compact_conv_state_fused_kernel[
++            (triton.cdiv(self.conv_dim, 256), batch, self.num_layers)
++        ](
++            self.conv_ref,
++            self.conv_state_base_addrs,
++            self.conv_state_block_strides,
++            self.conv_state_dim_strides,
++            self.conv_state_token_strides,
++            self.sources_flat,
++            self.layer_group,
++            self.commit_lens,
++            NULL_BLOCK_ID,
++            self.conv_dim,
++            self.conv_history_len,
++            self.src_stride,
++            BLOCK_D=256,
++            BLOCK_HISTORY=block_history,
++            num_warps=4,
++        )
++        cute_recoverssm_commit_fused(self, batch)
++
++__all__ = ["KDARecoverSSMCommitContext", "KDARecoverSSMFusedCommitContext", "kda_recoverssm_verify"]
+diff --git a/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/commit.py b/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/commit.py
+index 80dddec..4de7558 100644
+--- a/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/commit.py
++++ b/vllm/models/kimi_k3/nvidia/recoverssm/cutedsl/commit.py
+@@ -337,3 +337,221 @@ class KdaCommit:
+             if tid == 0:
+                 bulk_done()
+         cute.arch.griddepcontrol_launch_dependents()
++# MOON_W44B_KDA_COMMIT_FUSED_CUTE_V1: single-launch 69-layer non-align KdaCommit (42->3 launches, 256-thread 2x occ, n<=4 fast branch!)
++class KdaCommitFused:
++    """Fused multi-group KDA RecoverSSM state commit across all 69 layers in ONE launch (align=False).
++
++    Wave 44C upgrade: 256 threads/CTA (16 warps/SM, PASSES=8, ZERO extra SMEM) + CTA-uniform
++    `n <= 4` fast branch skipping dead zero-padded FMAs for 80% of real speculative steps.
++
++    Args: state / correction / key-gate base addresses [L], their slot / row strides [L] (elements),
++    a_log [L, H], dt_bias [L, H, K], sources_flat [G * src_stride] (int32), layer_group [L] (int32),
++    commit_lens [B] (int32), src_stride (Int32), lower_bound (Float32), null_slot (Int32), stream.
++    """
++
++    def __init__(self, heads: int, window: int, max_heads_per_cta: int = MAX_HEADS_PER_CTA):
++        assert 1 <= window <= 8
++        self.heads, self.window = heads, window
++        self.heads_per_cta = math.gcd(heads, max_heads_per_cta)
++
++    @cute.jit
++    def __call__(self, *args):
++        grid = (self.heads // self.heads_per_cta, args[10].shape[0], args[0].shape[0])
++        launch(self.kernel, args, grid, 256)
++
++    @cute.kernel
++    def kernel(self, args):
++        state_addrs, corr_addrs, kg_addrs = args[:3]
++        state_strides, corr_strides, kg_strides, a_log, dt_bias = args[3:8]
++        sources_flat, layer_group, commit_lens = args[8:11]
++        src_stride, lower_bound, null_slot = args[11:14]
++        Q: cutlass.Constexpr = self.window
++        HEADS_PER_CTA: cutlass.Constexpr = self.heads_per_cta
++        FUSED_ROWS_PER_PASS: cutlass.Constexpr = 256 // LANES_PER_ROW  # 16
++        FUSED_PASSES: cutlass.Constexpr = K // FUSED_ROWS_PER_PASS  # 8
++        tid, _, _ = cute.arch.thread_idx()
++        chunk_id, request, layer = cute.arch.block_idx()
++        warp, lane = tid // 32, tid % 32
++        group, sub = tid // LANES_PER_ROW, tid % LANES_PER_ROW
++        col = sub * KEYS_PER_LANE
++        smem = cutlass.utils.SmemAllocator()
++        tiles = alloc(smem, cutlass.BFloat16, (2, PAGE), align=128)
++        bars = alloc(smem, Uint64, (2,), align=8)
++        scaled = alloc(smem, Float32, (Q + 1, K))
++        norms = alloc(smem, Float32, (4, Q))
++        corrections = alloc(smem, Float32, (Q, K))
++        kv = cute.make_rmem_tensor((Q,), Float32)
++        logs = cute.make_rmem_tensor((Q,), Float32)
++        coef = cute.make_rmem_tensor((Q + 1, KEYS_PER_LANE), Float32)
++        kn = cute.make_rmem_tensor((Q,), Float32)
++        u = cute.make_rmem_tensor((Q,), Float32)
++
++        if tid == 0:
++            init_barriers(bars.iterator, 2, async_proxy=True)
++        cute.arch.barrier()
++        cute.arch.griddepcontrol_wait()
++        n = commit_lens[request]
++        gid = Int32(layer_group[layer])
++        source = Int64(sources_flat[gid * src_stride + request])
++        live = (n > 0) & (source > Int64(null_slot))
++        if live:
++            V: cutlass.Constexpr = K
++            first_head = chunk_id * HEADS_PER_CTA
++            state_base = Int64(state_addrs[layer])
++            stride = Int64(state_strides[layer]) * 2  # bytes per slot
++            src_base = state_base + source * stride
++            dst_base = src_base
++            corr_ptr = cute.make_ptr(
++                Float32, corr_addrs[layer], cute.AddressSpace.gmem, assumed_align=16
++            )
++            kg_ptr = cute.make_ptr(
++                cutlass.BFloat16,
++                kg_addrs[layer],
++                cute.AddressSpace.gmem,
++                assumed_align=16,
++            )
++            corr_slot = corr_ptr + Int64(request) * Int64(corr_strides[layer])
++            kg_slot = kg_ptr + Int64(request) * Int64(kg_strides[layer])
++
++            if tid == 0:
++                cute.arch.mbarrier_arrive_and_expect_tx(bars.iterator, PAGE_BYTES)
++                page0 = cute.make_ptr(
++                    cutlass.BFloat16,
++                    src_base + Int64(first_head) * PAGE_BYTES,
++                    cute.AddressSpace.gmem,
++                    assumed_align=16,
++                )
++                copy_g2s(tiles.iterator, page0, size=PAGE_BYTES, barrier=bars.iterator)
++
++            for h in cutlass.range(HEADS_PER_CTA):
++                head = first_head + h
++                buf = h % 2
++                tile = tiles.iterator + buf * PAGE
++                if tid == 0:
++                    if h + 1 < HEADS_PER_CTA:
++                        bulk_read_done()
++                        nxt = (h + 1) % 2
++                        cute.arch.mbarrier_arrive_and_expect_tx(
++                            bars.iterator + nxt, PAGE_BYTES
++                        )
++                        page = cute.make_ptr(
++                            cutlass.BFloat16,
++                            src_base + Int64(head + 1) * PAGE_BYTES,
++                            cute.AddressSpace.gmem,
++                            assumed_align=16,
++                        )
++                        copy_g2s(
++                            tiles.iterator + nxt * PAGE,
++                            page,
++                            size=PAGE_BYTES,
++                            barrier=bars.iterator + nxt,
++                        )
++
++                # Warps 0..3 (tid < 128) compute K=128 corrections, norms, and decayed keys (zero warp divergence)
++                cum = Float32(0)
++                if tid < K:
++                    corr = cute.make_tensor(
++                        corr_slot + head * Q * V, cute.make_layout((Q, V), stride=(V, 1))
++                    )
++                    kg = cute.make_tensor(
++                        kg_slot + head * Q * 2 * K,
++                        cute.make_layout((Q, 2 * K), stride=(2 * K, 1)),
++                    )
++                    for t in cutlass.range_constexpr(Q):
++                        value = Float32(0)
++                        if t < n:
++                            value = corr[t, tid]
++                        corrections[t, tid] = value
++
++                    bias = dt_bias[layer, head, tid].to(Float32)
++                    a = cute.math.exp(a_log[layer, head].to(Float32))
++                    for t in cutlass.range_constexpr(Q):
++                        kv[t] = Float32(0)
++                        if t < n:
++                            kv[t] = kg[t, tid].to(Float32)
++                            cum = cum + lower_bound * sigmoid(
++                                a * (kg[t, K + tid].to(Float32) + bias), True
++                            )
++                        logs[t] = cum
++                    for t in cutlass.range_constexpr(Q):
++                        s = warp_sum(kv[t] * kv[t])
++                        if lane == 0:
++                            norms[warp, t] = s
++                cute.arch.barrier()
++                if tid < K:
++                    for t in cutlass.range_constexpr(Q):
++                        total = norms[0, t] + norms[1, t] + norms[2, t] + norms[3, t]
++                        kn[t] = kv[t] * cute.math.rsqrt(total + Float32(1e-6))
++                        scaled[t, tid] = kn[t] * cute.math.exp(cum - logs[t])
++                    scaled[Q, tid] = cute.math.exp(cum)
++                cute.arch.barrier()
++                for t in cutlass.range_constexpr(Q + 1):
++                    for j in cutlass.range_constexpr(KEYS_PER_LANE):
++                        coef[t, j] = scaled[t, col + j]
++
++                wait(bars.iterator + buf, (h // 2) % 2, scope="cta")
++                if cutlass.const_expr(Q > 4):
++                    if n <= 4:
++                        for it in cutlass.range_constexpr(FUSED_PASSES):
++                            r = it * FUSED_ROWS_PER_PASS + group
++                            for t in cutlass.range_constexpr(4):
++                                u[t] = corrections[t, r]
++                            pointer = tile + r * K + col
++                            words = load_words(pointer, count=4, shared=True, mutable=True)
++                            out = []
++                            for w in cutlass.range_constexpr(4):
++                                pair = []
++                                for half in cutlass.range_constexpr(2):
++                                    j = 2 * w + half
++                                    initial = bf16(words[w], half == 1)
++                                    value = initial * coef[Q, j]
++                                    for t in cutlass.range_constexpr(4):
++                                        value = value + u[t] * coef[t, j]
++                                    pair.append(value)
++                                out.append(bf16x2(pair[0], pair[1]))
++                            store_words(pointer, tuple(out), shared=True)
++                    else:
++                        for it in cutlass.range_constexpr(FUSED_PASSES):
++                            r = it * FUSED_ROWS_PER_PASS + group
++                            for t in cutlass.range_constexpr(Q):
++                                u[t] = corrections[t, r]
++                            pointer = tile + r * K + col
++                            words = load_words(pointer, count=4, shared=True, mutable=True)
++                            out = []
++                            for w in cutlass.range_constexpr(4):
++                                pair = []
++                                for half in cutlass.range_constexpr(2):
++                                    j = 2 * w + half
++                                    initial = bf16(words[w], half == 1)
++                                    value = initial * coef[Q, j]
++                                    for t in cutlass.range_constexpr(Q):
++                                        value = value + u[t] * coef[t, j]
++                                    pair.append(value)
++                                out.append(bf16x2(pair[0], pair[1]))
++                            store_words(pointer, tuple(out), shared=True)
++                else:
++                    for it in cutlass.range_constexpr(FUSED_PASSES):
++                        r = it * FUSED_ROWS_PER_PASS + group
++                        for t in cutlass.range_constexpr(Q):
++                            u[t] = corrections[t, r]
++                        pointer = tile + r * K + col
++                        words = load_words(pointer, count=4, shared=True, mutable=True)
++                        out = []
++                        for w in cutlass.range_constexpr(4):
++                            pair = []
++                            for half in cutlass.range_constexpr(2):
++                                j = 2 * w + half
++                                initial = bf16(words[w], half == 1)
++                                value = initial * coef[Q, j]
++                                for t in cutlass.range_constexpr(Q):
++                                    value = value + u[t] * coef[t, j]
++                                pair.append(value)
++                            out.append(bf16x2(pair[0], pair[1]))
++                        store_words(pointer, tuple(out), shared=True)
++                proxy_fence()
++                cute.arch.barrier()
++                if tid == 0:
++                    store_bulk(dst_base + Int64(head) * PAGE_BYTES, tile, PAGE_BYTES)
++            if tid == 0:
++                bulk_done()
++        cute.arch.griddepcontrol_launch_dependents()
+diff --git a/vllm/models/kimi_k3/nvidia/recoverssm/kernels.py b/vllm/models/kimi_k3/nvidia/recoverssm/kernels.py
+index 77db1e4..5d4c5fa 100644
+--- a/vllm/models/kimi_k3/nvidia/recoverssm/kernels.py
++++ b/vllm/models/kimi_k3/nvidia/recoverssm/kernels.py
+@@ -354,6 +354,9 @@ def compile_state_commit(
+     num_heads: int, window: int, device: torch.device, align: bool
+ ) -> None:
+     """Compile the CuTe state commit (before serving: it runs eagerly)."""
++    if not align and __import__('os').environ.get('VLLM_KIMI_K3_W44B_FUSED_SSM_COMMIT', '1') == '1':
++        _max_h = int(__import__('os').environ.get('VLLM_KIMI_K3_W44B_HEADS_PER_CTA', '8'))
++        _compile_commit_fused(num_heads, window, _architecture(device), torch.float32, _max_h)
+     arch = _architecture(device)
+     _compile_commit(num_heads, window, arch, torch.float32, align)
+     # KIMI_OPT_15_PRECOMPILE_ADAPTIVE_COMMIT KIMI_OPT_15_PRECOMPILE_ADAPTIVE_V2: pre-compile adaptive heads_per_cta variants eagerly at boot
+@@ -398,3 +401,72 @@ def cute_recoverssm_commit(
+         context.lower_bound,
+         NULL_BLOCK_ID,
+     )
++# MOON_W44B_KDA_COMMIT_FUSED_KERN_V1: single-launch 69-layer KdaCommitFused compiler & launcher
++@cache
++def _compile_commit_fused(
++    heads: int, window: int, arch: str, param_dtype: torch.dtype, max_heads_per_cta: int = 8
++):
++    import cutlass
++    import cutlass.cute as cute
++    from cutlass.cute.runtime import make_fake_stream
++
++    from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.common.host import (
++        dynamic_fake,
++    )
++
++    from .cutedsl.commit import KdaCommitFused
++
++    i32, i64 = torch.int32, torch.int64
++    fakes = (
++        dynamic_fake(1, i64),  # state base addresses [L]
++        dynamic_fake(1, i64),  # correction base addresses [L]
++        dynamic_fake(1, i64),  # key / gate base addresses [L]
++        dynamic_fake(1, i64),  # state slot strides [L]
++        dynamic_fake(1, i64),  # correction row strides [L]
++        dynamic_fake(1, i64),  # key / gate row strides [L]
++        dynamic_fake(2, param_dtype),  # A_log [L, H]
++        dynamic_fake(3, param_dtype),  # dt_bias [L, H, K]
++        dynamic_fake(1, i32),  # sources_flat [G * src_stride]
++        dynamic_fake(1, i32),  # layer_group [L]
++        dynamic_fake(1, i32),  # commit_lens [B]
++    )
++    return cute.compile(
++        KdaCommitFused(heads, window, max_heads_per_cta),
++        *fakes,
++        cutlass.Int32(0),
++        cutlass.Float32(0),
++        cutlass.Int32(0),
++        make_fake_stream(use_tvm_ffi_env_stream=True),
++        options=f"--gpu-arch={arch} --enable-tvm-ffi",
++    )
++
++
++def cute_recoverssm_commit_fused(
++    fused_ctx,
++    batch: int,
++) -> None:
++    """Fold accepted tokens into ALL 69 KDA layers across all groups in ONE launch (align=False)."""
++    max_h = int(__import__("os").environ.get("VLLM_KIMI_K3_W44B_HEADS_PER_CTA", "8"))
++    compiled = _compile_commit_fused(
++        fused_ctx.num_heads,
++        fused_ctx.spec_query_len,
++        _architecture(fused_ctx.device),
++        torch.float32,
++        max_h,
++    )
++    compiled(
++        fused_ctx.state_base_addrs,
++        fused_ctx.correction_cache_base_addrs,
++        fused_ctx.kg_cache_base_addrs,
++        fused_ctx.state_block_strides,
++        fused_ctx.correction_cache_block_strides,
++        fused_ctx.kg_cache_block_strides,
++        fused_ctx.A_log,
++        fused_ctx.dt_bias,
++        fused_ctx.sources_flat,
++        fused_ctx.layer_group,
++        fused_ctx.commit_lens[:batch],
++        fused_ctx.src_stride,
++        fused_ctx.lower_bound,
++        NULL_BLOCK_ID,
++    )
+diff --git a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
+index 1505981..bb9a41c 100644
+--- a/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
++++ b/vllm/models/kimi_k3/nvidia/specialized_decode/runtime/decode.py
+@@ -265,10 +265,15 @@ class SpecializedDecode:
+             return
+         providers = {"dsa": DepAttentionW34, "kda": DepKda}
+         side = None  # the DEP MoE layers' side stream (one per rank)
++        # MOON_W43A_DEPKDA_ENABLE_V1: opt-in DepKda (STRICTLY forbidden on BF16 SSM — cutedsl/kda kernels are FP32-only!)
+         _dep_kda_bf16 = str(getattr(self.cache_config, 'mamba_ssm_cache_dtype', 'auto')).lower() in ('bfloat16', 'bf16')
++        _w43_dep_kda = (
++            __import__('os').environ.get('VLLM_KIMI_K3_W43_DEP_KDA', '0') == '1'
++            and not _dep_kda_bf16
++        )
+         for layer in self.layers:
+             kind = attention_kind(layer.self_attn)
+-            if kind == 'kda' and (_dep_kda_bf16 or layer.self_attn.in_proj_qkvgfab.weight.dtype != torch.bfloat16):  # MOON_W37D_DEP8_KDA_GUARD
++            if kind == 'kda' and not _w43_dep_kda and (_dep_kda_bf16 or layer.self_attn.in_proj_qkvgfab.weight.dtype != torch.bfloat16):  # MOON_W37D_DEP8_KDA_GUARD
+                 continue
+             if kind in DEP_KINDS:
+                 self.attention[layer.layer_idx] = providers[kind](layer, self)
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index fdb7373..557445d 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -200,6 +200,70 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
+ logger = init_logger(__name__)
+ 
+ 
++# MOON_W43B_CC_EXT_STREAM_V3 + MOON_W43C_VCPU_PIN_V3: CC-safe external stream, zero-lock Event.record, & 16-vCPU worker pinning
++_W43_ORIG_EV_REC = None
++
++
++def _w43_ev_record(ev, stream) -> None:
++    global _W43_ORIG_EV_REC
++    rec = _W43_ORIG_EV_REC
++    if rec is None:
++        try:
++            from vllm.v1 import conf_compute_utils as _w43_cc
++            rec = getattr(_w43_cc, "_orig_cuda_event_record", None)
++            if rec is not None:
++                _W43_ORIG_EV_REC = rec
++        except Exception:
++            rec = None
++    if rec is not None:
++        rec(ev, stream)
++    else:
++        ev.record(stream)
++
++
++def _w43_make_ext_stream(device):
++    """Allocate a non-blocking external CUDA stream outside PyTorch's 32-stream round-robin pool."""
++    try:
++        from vllm.v1.conf_compute_utils import _new_external_stream
++        return _new_external_stream(device)
++    except Exception:
++        return torch.cuda.Stream(device=device)
++
++
++def _w43_pin_worker_vcpus(device, parallel_config) -> None:
++    import os as _w43_os
++    if _w43_os.environ.get("VLLM_KIMI_K3_PIN_VCPUS", "1") != "1":
++        return
++    if not hasattr(_w43_os, "sched_setaffinity"):
++        return
++    try:
++        dp_sz = int(getattr(parallel_config, "data_parallel_size", 1) or 1)
++        tp_sz = int(getattr(parallel_config, "tensor_parallel_size", 1) or 1)
++        dp_rk = int(getattr(parallel_config, "data_parallel_rank_local", None) if getattr(parallel_config, "data_parallel_rank_local", None) is not None else (getattr(parallel_config, "data_parallel_rank", 0) or 0))
++        dev_idx = int(getattr(device, "index", None) if getattr(device, "index", None) is not None else 0)
++        rank_idx = dp_rk * tp_sz + (dev_idx % max(tp_sz, 1))
++        world = max(dp_sz * tp_sz, 1)
++        cores = int(_w43_os.environ.get("VLLM_KIMI_K3_VCPUS_PER_RANK", "16"))
++        avail = sorted(_w43_os.sched_getaffinity(0))
++        if world <= 1 or cores <= 0 or not (0 <= rank_idx < world) or len(avail) < world * cores:
++            print(
++                f"[wave43c][vcpu_pin] skip rank={rank_idx}/{world} (dp={dp_rk}/{dp_sz} tp={tp_sz} dev={dev_idx} "
++                f"cores={cores} avail={len(avail)} [{avail[0] if avail else -1}..{avail[-1] if avail else -1}])",
++                flush=True,
++            )
++            return
++        lo = rank_idx * cores
++        pinned = avail[lo : lo + cores]
++        _w43_os.sched_setaffinity(0, set(pinned))
++        print(
++            f"[wave43c][vcpu_pin] pinned rank {rank_idx}/{world} (dp={dp_rk} dev={dev_idx}) -> "
++            f"vCPUs {pinned[0]}-{pinned[-1]} ({cores}/rank, {len(avail) - world * cores} spare of {len(avail)})",
++            flush=True,
++        )
++    except Exception as _w43_e:
++        print(f"[wave43c][vcpu_pin] failed ({type(_w43_e).__name__}: {_w43_e})", flush=True)
++
++
+ class GPUModelRunner(LoRAModelRunnerMixin):
+     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+         self.vllm_config = vllm_config
+@@ -218,6 +282,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         self.jit_warmup_registry = JitWarmupRegistry(vllm_config)
+ 
+         self.device = device
++        _w43_pin_worker_vcpus(self.device, self.parallel_config)
+         self.dtype = self.model_config.dtype
+         self.kv_cache_dtype = self.dtype
+         if self.cache_config.cache_dtype != "auto":
+@@ -1764,6 +1829,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         query_start_loc: torch.Tensor | None = None,
+         # Drafts received from the last PP rank (non-last ranks only).
+         draft_tokens: torch.Tensor | None = None,
++        skip_model_state: bool = False,
+     ) -> None:
+         # Update the number of computed tokens.
+         output_bin_counts = None
+@@ -1785,9 +1851,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             self.req_states.draft_tokens,
+         )
+ 
+-        self.model_state.postprocess_state(
+-            idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
+-        )
++        if not skip_model_state:
++            self.model_state.postprocess_state(
++                idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
++            )
+ 
+     def _merge_ec_connector_no_forward(
+         self, scheduler_output: SchedulerOutput, output: ModelRunnerOutput
+@@ -2323,13 +2390,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         # ensuring that `copy_event` is recorded before calling postprocess.
+         # This sequencing may slightly reduce latency as async D2H copy does not
+         # need to wait for the postprocess to finish.
++        # MOON_W43B_OVERLAP_SSM_COMMIT_V2: launch DSpark FIRST on main_stream, then enqueue
++        # 14x RecoverSSM commit on _w43_ssm_stream while GPU executes DSpark (hides CPU+GPU!)
++        _w43_ov_ssm = (
++            self.speculator is not None
++            and __import__('os').environ.get('VLLM_KIMI_K3_W43_OVERLAP_SSM_COMMIT', '1') == '1'
++        )
+         self.postprocess_sampled(
+             input_batch.idx_mapping,
+             sampler_output.sampled_token_ids,
+             num_sampled,
+             num_rejected,
+             input_batch.query_start_loc,
++            skip_model_state=_w43_ov_ssm,
+         )
++        _w43_post_upd_ev = None
++        if _w43_ov_ssm:
++            _w43_post_upd_ev = getattr(self, '_w43_post_upd_ev', None)
++            if _w43_post_upd_ev is None:
++                _w43_post_upd_ev = torch.cuda.Event(enable_timing=False)
++                self._w43_post_upd_ev = _w43_post_upd_ev
++            _w43_ev_record(_w43_post_upd_ev, torch.cuda.current_stream(self.device))
+ 
+         if self.speculator is not None:
+             assert self.sampler is not None
+@@ -2369,6 +2450,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     self.speculator.draft_token_confidence_probs, input_batch
+                 )
+ 
++        if _w43_post_upd_ev is not None:
++            _w43_ssm_stream = getattr(self, '_w43_ssm_stream', None)
++            if _w43_ssm_stream is None:
++                _w43_ssm_stream = _w43_make_ext_stream(self.device)
++                self._w43_ssm_stream = _w43_ssm_stream
++            _w43_ssm_stream.wait_event(_w43_post_upd_ev)
++            with torch.cuda.stream(_w43_ssm_stream):
++                self.model_state.postprocess_state(
++                    input_batch.idx_mapping,
++                    num_sampled,
++                    self.req_states.num_computed_tokens.gpu,
++                )
++            torch.cuda.current_stream(self.device).wait_stream(_w43_ssm_stream)
+         if self.num_speculative_steps > 0:
+             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
+             # not have a speculator (i.e. self.speculator is None)
+diff --git a/vllm/v1/worker/gpu/model_states/recoverssm.py b/vllm/v1/worker/gpu/model_states/recoverssm.py
+index 985f290..5e6af81 100644
+--- a/vllm/v1/worker/gpu/model_states/recoverssm.py
++++ b/vllm/v1/worker/gpu/model_states/recoverssm.py
+@@ -48,6 +48,54 @@ class RecoverSSMState:
+         if isinstance(num_sampled, int) or step is None:
+             return
+ 
++        # MOON_W44B_KDA_COMMIT_FUSED_STATE_V1: fuse all 14 KDA groups (42 launches) -> 1x 69-layer commit (3 launches)!
++        if (
++            len(step) > 1
++            and __import__('os').environ.get('VLLM_KIMI_K3_W44B_FUSED_SSM_COMMIT', '1') == '1'
++        ):
++            _m0 = step[0]
++            _c0 = getattr(_m0, 'recoverssm_commit', None)
++            _x0 = getattr(_m0, 'recoverssm_context', None)
++            _b0 = getattr(_m0, 'num_spec_decodes', 0)
++            if (
++                _c0 is not None
++                and _x0 is not None
++                and _c0.align is None
++                and _b0 > 0
++                and getattr(_x0, 'backend', None) == 'cute'
++                and getattr(_x0, 'lower_bound', None) is not None
++                and all(
++                    getattr(m, 'num_spec_decodes', 0) == _b0
++                    and getattr(m, 'recoverssm_commit', None) is not None
++                    and m.recoverssm_commit.align is None
++                    and m.recoverssm_commit.query_start_loc is _c0.query_start_loc
++                    and m.recoverssm_commit.request_indices is _c0.request_indices
++                    and getattr(m, 'recoverssm_context', None) is not None
++                    and m.recoverssm_context.backend == 'cute'
++                    and m.recoverssm_context.spec_query_len == _x0.spec_query_len
++                    and m.recoverssm_context.lower_bound == _x0.lower_bound
++                    and m.recoverssm_context.conv_history_len == _x0.conv_history_len
++                    for m in step[1:]
++                )
++            ):
++                _ctx_key = tuple(id(m.recoverssm_context) for m in step)
++                _cache = getattr(self, '_w44b_fused_cache', None)
++                if _cache is None:
++                    _cache = {}
++                    self._w44b_fused_cache = _cache
++                _fused = _cache.get(_ctx_key)
++                if _fused is None:
++                    from vllm.models.kimi_k3.nvidia.ops.recoverssm import KDARecoverSSMFusedCommitContext
++                    _fused = KDARecoverSSMFusedCommitContext([m.recoverssm_context for m in step])
++                    _cache[_ctx_key] = _fused
++                _fused.commit_all(
++                    num_sampled,
++                    [m.recoverssm_commit.state_indices[:_b0, 0] for m in step],
++                    _c0.query_start_loc[: _b0 + 1],
++                    _c0.request_indices,
++                )
++                return
++
+         for metadata in step:
+             postprocess_meta = metadata.commit_recoverssm_state(num_sampled)
+             if postprocess_meta is None:

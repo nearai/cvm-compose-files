@@ -1,0 +1,150 @@
+--- a/vllm/models/deepseek_v41/common/engram.py
++++ b/vllm/models/deepseek_v41/common/engram.py
+@@ -1849,13 +1849,17 @@
+     ) -> ParallelEngramEmbedding:
+         engram_config = get_current_vllm_config().engram_config
+         assert engram_config is not None
++        # DS41F_SPLIT_ENGRAM_HBM: optional per-layer HBM placement via DS41F_ENGRAM_HBM_HASH_IDX
++        _hbm_raw = os.environ.get('DS41F_ENGRAM_HBM_HASH_IDX', '')
++        _hbm_idxs = {int(x) for x in _hbm_raw.split(',') if x.strip().isdigit()}
++        _force_hbm = layer_hash_index in _hbm_idxs
+         return ParallelEngramEmbedding(
+             layout.num_embeddings[layer_hash_index],
+             layout.head_dim,
+             tuple(size for order in layout.primes[layer_hash_index] for size in order),
+-            cpu_offload=engram_config.cpu_offload,
+-            dp_shared_memory=bool(engram_config.dp_shared_memory),
+-            use_thp=engram_config.use_thp,
++            cpu_offload=False if _force_hbm else engram_config.cpu_offload,
++            dp_shared_memory=False if _force_hbm else bool(engram_config.dp_shared_memory),
++            use_thp=False if _force_hbm else engram_config.use_thp,
+         )
+ 
+     def _init_staging(self, max_tokens: int, head_dim: int) -> None:
+--- a/vllm/models/deepseek_v41/nvidia/model.py
++++ b/vllm/models/deepseek_v41/nvidia/model.py
+@@ -1025,10 +1025,11 @@
+ 
+     def _near_prestage_engrams(self) -> list[Engram]:
+         """Engram layers whose rows the FAST host gather stages."""
++        # DS41F_SPLIT_ENGRAM_HBM: keep CPU prestage active for non-HBM layers in split-layer mode
+         if (
+             self.engram_hash is None
+             or self.engram_batch is not None
+-            or not self.engram_dp_shared_memory
++            or not (self.engram_dp_shared_memory or os.environ.get('DS41F_ENGRAM_HBM_HASH_IDX', '').strip())
+         ):
+             return []
+         engrams = []
+@@ -1222,7 +1223,9 @@
+                     os.environ.get('VLLM_NEAR_PRESTAGE_OPT', '0') == '1'
+                     and _near_engram_mod._NEAR_PRESTAGE
+                     and getattr(self, '_near_prestage_enabled', False)
++                    # DS41F_SPLIT_ENGRAM_HBM: do not skip engram_hash if any layer is in HBM
+                     and bool(self._near_prestage_engrams())
++                    and len(self._near_prestage_engrams()) == len(self.engram_layout.layer_ids)
+                     and _near_engram_mod.near_in_full_graph_capture()
+                     and self._near_check_hashes is None
+                 ):
+@@ -1253,8 +1256,18 @@
+                 if self.engram_batch is not None:
+                     self.engram_batch.prepare_embeddings(engram_hashes)
+                 else:
+-                    gathered_hashes = gather_engram_hashes(
+-                        engram_hashes, dp_shared_memory=self.engram_dp_shared_memory
++                    _split_hbm = bool(os.environ.get('DS41F_ENGRAM_HBM_HASH_IDX', '').strip())
++                    gathered_hashes = (
++                        engram_hashes
++                        if _split_hbm
++                        else gather_engram_hashes(
++                            engram_hashes, dp_shared_memory=self.engram_dp_shared_memory
++                        )
++                    )
++                    hbm_hashes = (
++                        gather_engram_hashes(engram_hashes, dp_shared_memory=False)
++                        if _split_hbm
++                        else gathered_hashes
+                     )
+                     near_engrams = []
+                     for layer in islice(self.layers, self.start_layer, self.end_layer):
+@@ -1263,8 +1276,9 @@
+                             if _NEAR_FAST_GATHER and engram.embed_tokens.cpu_offload:
+                                 near_engrams.append(engram)
+                                 continue
++                            _hsrc = hbm_hashes if not engram.embed_tokens.cpu_offload else gathered_hashes
+                             engram.prepare_embeddings(
+-                                gathered_hashes[:, engram.layer_hash_index]
++                                _hsrc[:, engram.layer_hash_index]
+                             )
+                     if near_engrams:
+                         _near_engram_mod._NEAR_STAGE_ENGRAMS[:] = near_engrams
+--- a/vllm_near_async_engram.py
++++ b/vllm_near_async_engram.py
+@@ -461,7 +461,9 @@
+                 hashes_cpu, e0, e1, use_dedup, pf_dist = self.job
+                 t0 = time.perf_counter()
+                 try:
+-                    self._run_one(0, hashes_cpu, e0, use_dedup, pf_dist)
++                    # DS41F_SPLIT_ENGRAM_HBM: allow e0=None when only one layer is async CPU
++                    if e0 is not None:
++                        self._run_one(0, hashes_cpu, e0, use_dedup, pf_dist)
+                     self.done_ev[0].set()
+                     self._run_one(1, hashes_cpu, e1, use_dedup, pf_dist)
+                     self.stats["bg_total_s"] += (time.perf_counter() - t0)
+@@ -478,9 +480,10 @@
+         _plain_event_record(self.prev_main_ev, torch.cuda.current_stream())
+         self.done_ev[0].clear()
+         self.done_ev[1].clear()
+-        e0._near_async_slot = 0
++        if e0 is not None:
++            e0._near_async_slot = 0
++            e0._near_async_worker = self
+         e1._near_async_slot = 1
+-        e0._near_async_worker = self
+         e1._near_async_worker = self
+         self.job = (hashes_cpu, e0, e1, use_dedup, pf_dist)
+         self.job_ev.set()
+@@ -546,14 +549,14 @@
+ 
+ 
+ def _check_engram_layout(engrams: list, nt: int) -> bool:
+-    if len(engrams) != 2:
++    if len(engrams) not in (1, 2):
+         return False
+-    e0, e1 = engrams[0], engrams[1]
+-    t0_, t1_ = e0.embed_tokens, e1.embed_tokens
++    t0_ = engrams[0].embed_tokens
+     dim0, blk0 = int(t0_.dim), int(t0_.block_size)
+     if dim0 <= 0 or (dim0 & (dim0 - 1)) != 0 or blk0 <= 0 or dim0 % blk0 != 0:
+         return False
+-    for e, t_ in ((e0, t0_), (e1, t1_)):
++    for e in engrams:
++        t_ = e.embed_tokens
+         heads = min(int(t_.head_start) + int(t_.part_n_hash_cols), int(t_.n_hash_cols)) - int(t_.head_start)
+         if heads != int(t_.part_n_hash_cols) or heads <= 0 or heads > 64:
+             return False
+@@ -592,8 +595,13 @@
+         if w is not None:
+             w.drain_to_main(engrams, capturing=False)
+         return False
+-    e0, e1 = engrams[0], engrams[1]
+-    t0_ = e0.embed_tokens
++    if len(engrams) == 2:
++        e0, e1 = engrams[0], engrams[1]
++        _probe_e = e0
++    else:
++        e0, e1 = None, engrams[0]
++        _probe_e = e1
++    t0_ = _probe_e.embed_tokens
+     if hashes_cpu.dtype != torch.int32 or not hashes_cpu.is_contiguous():
+         hashes_cpu = hashes_cpu.to(dtype=torch.int32).contiguous()
+     use_dedup = False
+@@ -603,7 +611,7 @@
+             max_pct = int(os.environ.get("VLLM_NEAR_ENGRAM_DEDUP_MAX_PCT", "88"))
+             pct = _fe.get_lib().probe_unique_pct(
+                 hashes_cpu.data_ptr(), nt, int(hashes_cpu.shape[1]), int(hashes_cpu.shape[2]),
+-                int(e0.layer_hash_index), int(t0_.head_start), int(t0_.vocab_start_idx), int(t0_.part_num_embeddings),
++                int(_probe_e.layer_hash_index), int(t0_.head_start), int(t0_.vocab_start_idx), int(t0_.part_num_embeddings),
+             )
+             use_dedup = (pct <= max_pct)
+         except Exception:
