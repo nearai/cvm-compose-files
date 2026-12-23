@@ -6,6 +6,7 @@ markers and `$$` escapes stay as written.
 
 import copy
 import json
+import os
 import re
 import shlex
 
@@ -77,6 +78,11 @@ SERVING_SWITCHES = [
     ("sglang", "--enable-metrics", False, True, "stack.engine-metrics", "metrics", "must set --enable-metrics"),
 ]
 TRUE_WORDS, FALSE_WORDS = ("true", "1", "yes"), ("false", "0", "no")
+# Services on an engine image that do not serve a model.
+ROUTER_FLAGS = {"--prefill", "--decode"}
+ROUTER_PROGRAM = re.compile(r"(^|[/.\s])(vllm[-_]router|sglang[-_]router|launch_router)\b")
+HELPER_PROGRAMS = ("sh", "bash", "python", "python3", "hf", "huggingface-cli")
+ENGINE_SERVER = re.compile(r"\b(vllm serve|sglang serve|sglang\.launch_server|vllm\.entrypoints)\b")
 POOLING_FLAGS = ("--is-embedding",)
 POOLING_VALUES = {"--runner": ("pooling",), "--task": ("embed", "embedding", "score", "classify", "reward")}
 USAGE_TOKEN_ENV = "${CLOUD_API_USAGE_TOKEN}"
@@ -725,9 +731,34 @@ def check_node_exporter(path, services, out):
 
 # ---------------------------------------------------------------- serving engines
 
+def engine_image(svc):
+    """The engine image a service runs, pulled by digest or the base of an inline build; "" otherwise."""
+    if ENGINE_IMAGE.match(image_of(svc)):
+        return image_of(svc)
+    build = svc.get("build") or {}
+    inline = build.get("dockerfile_inline") if isinstance(build, dict) else None
+    bases = re.findall(r"(?mi)^\s*FROM\s+(?:--\S+\s+)*(\S+)", _s(inline))
+    return next((b for b in bases if ENGINE_IMAGE.match(b)), "")
+
+
+def is_router(toks):
+    """A P/D or load-balancing router: it forwards requests to engines and loads no model."""
+    return bool(set(toks) & ROUTER_FLAGS) or any(ROUTER_PROGRAM.search(t) for t in toks)
+
+
+def is_helper(toks):
+    """A shell, Python or download command that does not start an engine server."""
+    if not toks or os.path.basename(toks[0]) not in HELPER_PROGRAMS:
+        return False
+    return not ENGINE_SERVER.search(" ".join(toks))
+
+
 def is_serving_engine(name, svc):
-    """A model-* service on an engine image: it serves requests, unlike routers and sidecars."""
-    return is_model_name(name) and name != "model-downloader" and bool(ENGINE_IMAGE.match(image_of(svc)))
+    """A service on an engine image that serves a model: not a router, helper or the model downloader."""
+    if name == "model-downloader" or not engine_image(svc):
+        return False
+    toks = service_tokens(svc)
+    return not is_router(toks) and not is_helper(toks)
 
 
 def _has_flag(toks, flags):
@@ -828,7 +859,7 @@ def check_engines(path, services, out):
     info = {}
     for name, svc in engines.items():
         toks = norm_flags(service_tokens(svc))
-        kind = engine_kind(name, svc)
+        kind = engine_kind(name, dict(svc, image=engine_image(svc)))
         info[name] = (kind, toks, served_names(kind, toks))
         env = env_of(svc)
         for skind, flag, default, want, rule, suffix, msg in SERVING_SWITCHES:
@@ -904,13 +935,13 @@ def check_proxy_serving(path, services, info, out):
 def _engine_names(b, services, info, seen=()):
     """Served and LoRA names behind a backend: an engine's own, or those of the engines a router sends to."""
     bsvc = services[b]
-    if not ENGINE_IMAGE.match(image_of(bsvc)):
+    if not engine_image(bsvc):
         return set()
     if b in info:
         return {n for group in info[b][2] for n in group}
     toks = norm_flags(service_tokens(bsvc))
     if "--served-model-name" in toks:
-        return {n for group in served_names(engine_kind(b, bsvc), toks) for n in group}
+        return {n for group in served_names(engine_kind(b, dict(bsvc, image=engine_image(bsvc))), toks) for n in group}
     names = set()
     for t in _router_targets(bsvc, services):
         if t != b and t not in seen:
@@ -1076,6 +1107,7 @@ GOOD = {
     },
     "services": {
         "e": {"image": ENGINE_IMG, "networks": ["eng"], "environment": ["HF_HUB_OFFLINE=1"],
+              "command": ["sglang", "serve", "--model-path", "m", "--enable-cache-report", "--enable-metrics"],
               "labels": {"com.datadoghq.ad.logs": LOG_E, "nearai.otel.scrape": "true",
                          "nearai.otel.service": "sglang", "nearai.otel.source": "sglang",
                          "nearai.otel.container_name": "e", "nearai.otel.model": "m",
@@ -1404,12 +1436,25 @@ CASES = [
                               for v in PROXY_ENV]), SERVING_FILES),
     _case("LoRA name without a proxy", "stack.proxy-model",
           _serving((("services", "proxy-lora"), None)), SERVING_FILES),
+    _case("engine outside the model- names without the cached-token flag", "stack.engine-cache-report",
+          _serving(extra=[(("services", "engine-z"), dict(VLLM_ENGINE, deploy=OTHER_GPU, command=[
+              "z", "--served-model-name", "z", "--kv-cache-memory-bytes", "8589934592"]))]), SERVING_FILES),
+    _case("engine built inline from an engine image without the cached-token flag", "stack.engine-cache-report",
+          _serving(extra=[(("services", "model-z"), dict(
+              VLLM_ENGINE, image="local-z", build={"context": ".", "dockerfile_inline": "FROM " + VLLM_IMG + "\n"},
+              deploy=OTHER_GPU, command=["z", "--kv-cache-memory-bytes", "8589934592"]))]), SERVING_FILES),
+    _case("helper command on an engine image", None,
+          _serving(extra=[(("services", "probe"), {"image": VLLM_IMG, "networks": ["eng"],
+                                                   "command": ["python3", "-c", "print(1)"]})]), SERVING_FILES),
     _case("proxy to an engine outside the model- names", None,
-          _serving(extra=[(("services", "engine-z"), dict(VLLM_ENGINE, command=["z", "--served-model-name", "z"]))],
+          _serving(extra=[(("services", "engine-z"), dict(VLLM_ENGINE, deploy=OTHER_GPU, command=[
+              "z", "--served-model-name", "z", "--enable-prompt-tokens-details",
+              "--kv-cache-memory-bytes", "8589934592"]))],
                    proxy_env=[v.replace("http://e:8000", "http://engine-z:8000").replace("MODEL_NAME=m", "MODEL_NAME=z")
                               for v in PROXY_ENV]), SERVING_FILES),
     _case("proxy behind a router", None,
-          _serving(extra=[(("services", "router"), {"image": VLLM_IMG, "networks": ["eng"]})],
+          _serving(extra=[(("services", "router"), {"image": VLLM_IMG, "networks": ["eng"],
+                                                    "command": ["--prefill", "model-x:8100", "--decode", "model-x:8000"]})],
                    proxy_env=[v.replace("http://e:8000", "http://router:9200") for v in PROXY_ENV]), SERVING_FILES),
     ("engine changed with a new config_variant", None, SERVING_FILES, SERVING_FILES,
      {P: {"services": {"model-x": dict(VLLM_ENGINE, image=ENGINE_IMG, labels={CONFIG_VARIANT: "r2"})}}}, CV_BASE,
@@ -1421,8 +1466,10 @@ CASES = [
      {P: {"services": {"model-x": dict(VLLM_ENGINE, command=VLLM_CMD + ["--max-num-seqs", "8"])}}},
      CV_BASE, {"raw": {P: GOOD}}),
     ("router environment change keeps config_variant", None, SERVING_FILES, SERVING_FILES,
-     {P: {"services": {"router": {"image": VLLM_IMG, "environment": ["B=2"], "labels": CV_LABELS}}}},
-     {P: {"services": {"router": {"image": VLLM_IMG, "environment": ["B=1"], "labels": CV_LABELS}}}},
+     {P: {"services": {"router": {"image": VLLM_IMG, "command": ["--decode", "e:8000"], "environment": ["B=2"],
+                                  "labels": CV_LABELS}}}},
+     {P: {"services": {"router": {"image": VLLM_IMG, "command": ["--decode", "e:8000"], "environment": ["B=1"],
+                                  "labels": CV_LABELS}}}},
      {"raw": {P: GOOD}}),
     ("label-only change keeps config_variant", None, SERVING_FILES, SERVING_FILES,
      {P: {"services": {"model-x": dict(VLLM_ENGINE, labels=dict(CV_LABELS, other="x"))}}}, CV_BASE,
