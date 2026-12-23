@@ -235,8 +235,8 @@ file and the matched value. Counts per rule:
 | `layout.ext`, `layout.size` | 1 each | the adapter weights file in `adapters/` |
 | `pins.digest` | 13 | image references pinned by tag, or defined inline |
 | `pins.raw-key` | 4 | images defined inline in a deployable |
-| `privacy.secret` | 15 | secret variables without a required-value check |
-| `public.domain` | 15 | domain names outside the public allowlist |
+| `privacy.secret` | 14 | secret variables without a required-value check |
+| `public.domain` | 14 | domain names outside the public allowlist |
 | `public.host` | 7 | host names in config values, labels or service names |
 | `stack.engine-backend` | 2 | a proxy backend list set at deploy time |
 | `status.key-set` | 2 | candidates whose services differ from their live files |
