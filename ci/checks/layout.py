@@ -43,7 +43,7 @@ FIXED = {
     "ci/checks/nginx.py",
     "ci/checks/serving.py",
     "ci/data/legacy.txt", "ci/data/images.allow", "ci/data/services.allow.json", "ci/data/public.json",
-    "ci/data/exceptions.json", "ci/data/expected.json", "ci/data/models.json",
+    "ci/data/exceptions.json", "ci/data/expected.json", "ci/data/models.json", "ci/data/registrar.sh",
     "ci/config/yamllint.yaml", "ci/config/gitleaks.toml",
     "ci/templates/sglang.yaml", "ci/templates/vllm.yaml",
 }

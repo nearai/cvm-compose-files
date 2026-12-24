@@ -2,7 +2,8 @@
 
 An instance is one engine set and everything only for it: router, proxy and registrar. The rules apply to every
 service whose script calls register/endpoint, and to every inference proxy of a file that has one. Files under
-`registrar_pending_files` in `ci/data/services.allow.json` are exempt until they follow the rules.
+`registrar_pending_files` in `ci/data/services.allow.json` are exempt until they follow the rules. The script itself is
+`ci/data/registrar.sh`; files under `registrar_own_script_files` follow every rule with a script of their own.
 
 The checks read the render with `interpolate=False` (see stack.py).
 """
@@ -15,10 +16,12 @@ from common import Finding, SERVICES
 from stack import as_list, config_sources, config_text, env_of
 
 RULES = ["registrar.stop", "registrar.health", "registrar.busy", "registrar.instance", "registrar.hash",
-         "registrar.pending"]
+         "registrar.script", "registrar.pending"]
 DIFF_RULES = []
 
 PENDING = "registrar_pending_files"
+OWN = "registrar_own_script_files"
+CANONICAL = "ci/data/registrar.sh"
 MARKER = "/tmp/registrar_registered"
 HASH_LABEL = "config-hash"
 MIN_GRACE_S = 90
@@ -62,7 +65,7 @@ def check_stop(where, name, svc, script, bad):
             break
 
 
-def check_file(path, model, out):
+def check_file(path, model, canonical, out):
     def bad(rule, msg, key):
         out.append(Finding(path, 0, rule, msg, key=key))
 
@@ -74,6 +77,10 @@ def check_file(path, model, out):
             continue
         found = True
         where = f"{path}: services.{name}"
+        # The render keeps `$$`, compose's escape for `$`.
+        if script != canonical:
+            bad("registrar.script", f"{where}: the script must be exactly {CANONICAL}, with `$` written as `$$`",
+                f"{name}:script")
         check_stop(where, name, svc, script, bad)
         if MARKER not in " ".join(str(v) for v in as_list((svc.get("healthcheck") or {}).get("test"))):
             bad("registrar.health", f"{where}.healthcheck must read {MARKER}, the time of the last registration",
@@ -96,15 +103,24 @@ def check_file(path, model, out):
 def check(ctx):
     out = []
     pending = set(ctx.services_allow.get(PENDING, []))
+    own = set(ctx.services_allow.get(OWN, []))
     deployables = ctx.head.deployables()
-    for path in sorted(pending - set(deployables)):
-        out.append(Finding(path, 0, "registrar.pending", f"{path}: listed in {PENDING} but missing", key=path))
+    canonical = ctx.head.text(CANONICAL).replace("$", "$$") if ctx.head.has(CANONICAL) else None
+    for key, listed in ((PENDING, pending), (OWN, own)):
+        for path in sorted(listed - set(deployables)):
+            out.append(Finding(path, 0, "registrar.pending", f"{path}: listed in {key} but missing", key=path))
     for path in deployables:
         model = ctx.raw(path)
         if model is None:
             continue
         found = []
-        check_file(path, model, found)
+        check_file(path, model, canonical, found)
+        if path in own:
+            rest = [f for f in found if f.rule != "registrar.script"]
+            if len(rest) == len(found):
+                out.append(Finding(path, 0, "registrar.pending", f"{path}: has no script of its own; remove it from "
+                                   f"{OWN}", key=path))
+            found = rest
         if path not in pending:
             out += found
         elif not found:
@@ -153,8 +169,12 @@ def _model(script=SCRIPT, proxy="http://pd-router-a:9200", **registrar):
             "services": {"model-proxy-registrar-a": svc, "proxy-a": {"environment": {"VLLM_BACKEND_URLS": proxy}}}}
 
 
-def _case(name, rule, model, pending=()):
-    files = {P: "services: {}\n", SERVICES: json.dumps({"services": [], "env": [], PENDING: list(pending)})}
+def _case(name, rule, model, pending=(), own=(), canonical=None):
+    """The canonical file is the model's own script unless `canonical` is given."""
+    if canonical is None:
+        canonical = model.get("configs", {}).get("s", {}).get("content", SCRIPT)
+    files = {P: "services: {}\n", CANONICAL: canonical.replace("$$", "$"),
+             SERVICES: json.dumps({"services": [], "env": [], PENDING: list(pending), OWN: list(own)})}
     return (name, rule, files, None, None, None, {"raw": {P: model}})
 
 
@@ -189,6 +209,9 @@ CASES = [
           _script("while true; do\n", "for port in 8002 8003; do echo; done\nwhile true; do\n")),
     _case("no hash of the script", "registrar.hash", _model(labels=None)),
     _case("script edited, hash not", "registrar.hash", _model(SCRIPT + "# edited\n", labels={HASH_LABEL: script_hash(SCRIPT)})),
+    _case("a script that is not the canonical one", "registrar.script", _model(), canonical=SCRIPT + "# edited\n"),
+    _case("a listed script of its own", None, _model(), own=[P], canonical=SCRIPT + "# edited\n"),
+    _case("listed for its own script, has the canonical one", "registrar.pending", _model(), own=[P]),
     _case("pending file", None, _model(proxy=TWO), [P]),
     _case("pending file that follows the rules", "registrar.pending", _model(), [P]),
     _case("pending file that is gone", "registrar.pending", _model(), ["prod/gone.yaml"]),
