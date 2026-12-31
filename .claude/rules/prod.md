@@ -40,10 +40,13 @@ again. Each instance has its own registrar, also when a file serves several mode
   successful registration and to 0 when it unregisters. The first registration follows a 2xx answer to a real request.
 - `registrar.busy`: 503, a dropped connection or a timeout counts as busy only when `/healthz` is good.
 - `registrar.instance`: a proxy has one backend, an engine or its router, and a registrar one instance.
+- `registrar.script`: the script is exactly `ci/data/registrar.sh`, with `$` written as `$$`. What differs between
+  registrars goes in `ROUTES`, one `port tls_port model domain` line per route of the instance.
 - `registrar.hash`: the label `config-hash` is the hash of the script; the check prints it. Compose does not restart a
   service when only the content of its config changes.
 
-New files follow the rules. `registrar_pending_files` in `ci/data/services.allow.json` only shrinks.
+New files follow the rules. `registrar_pending_files` and `registrar_own_script_files` (every rule but
+`registrar.script`) in `ci/data/services.allow.json` only shrink.
 
 ## Port-block stacks
 A stack whose external ports are a block starting at `HOST_PORT_BASE` (HTTP at +0, TLS at +44, or the explicit
