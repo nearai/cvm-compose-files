@@ -1,0 +1,115 @@
+diff --git a/python/sglang/multimodal_gen/runtime/entrypoints/openai/utils.py b/python/sglang/multimodal_gen/runtime/entrypoints/openai/utils.py
+index 9208de87eb4e..d99f206fd4a1 100644
+--- a/python/sglang/multimodal_gen/runtime/entrypoints/openai/utils.py
++++ b/python/sglang/multimodal_gen/runtime/entrypoints/openai/utils.py
+@@ -37,6 +37,7 @@ from sglang.multimodal_gen.runtime.scheduler_client import AsyncSchedulerClient
+ from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+ from sglang.multimodal_gen.runtime.utils.common import parse_size
+ from sglang.multimodal_gen.runtime.utils.image_io import (
++    IMAGE_EXTENSIONS,
+     ensure_path_within_root,
+     save_base64_image_to_path,
+     save_image_bytes_to_path,
+@@ -724,17 +725,18 @@ def resolve_sampling_params_cls(server_args: Any) -> type[SamplingParams]:
+     return sampling_params_cls
+ 
+ 
++# Extensions a stored upload may keep; the request id and index name the file.
++_AUDIO_EXTENSIONS = (".wav", ".mp3", ".flac", ".ogg", ".m4a")
++_UPLOAD_VIDEO_EXTENSIONS = (".mp4", ".mov", ".webm", ".avi", ".m4v", ".mkv", ".mpeg", ".mpg")
++_UPLOAD_EXTENSIONS = (*IMAGE_EXTENSIONS, *_UPLOAD_VIDEO_EXTENSIONS, *_AUDIO_EXTENSIONS)
++
++
+ def sanitize_upload_filename(filename: str, fallback: str) -> str:
++    """Name a stored upload: the sanitized fallback stem plus a known media extension."""
++    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", fallback).strip("._") or "upload"
+     name = os.path.basename((filename or "").replace("\\", "/"))
+-    if not name or name in {".", ".."}:
+-        name = fallback
+-
+-    stem, ext = os.path.splitext(name)
+-    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._")
+-    safe_ext = re.sub(r"[^A-Za-z0-9.]+", "", ext)
+-    if not safe_stem:
+-        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", fallback).strip("._") or "upload"
+-    return f"{safe_stem}{safe_ext}"
++    ext = os.path.splitext(name)[1].lower()
++    return f"{stem}{ext if ext in _UPLOAD_EXTENSIONS else ''}"
+ 
+ 
+ async def save_image_to_path(
+diff --git a/python/sglang/multimodal_gen/runtime/utils/image_io.py b/python/sglang/multimodal_gen/runtime/utils/image_io.py
+index a403aad6ecbc..a0aa9d8a8965 100644
+--- a/python/sglang/multimodal_gen/runtime/utils/image_io.py
++++ b/python/sglang/multimodal_gen/runtime/utils/image_io.py
+@@ -7,6 +7,9 @@ from pathlib import Path
+ 
+ from sglang.srt.multimodal.media_budget import charge_base64
+ 
++# Extensions a stored image input may carry.
++IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".tiff")
++
+ 
+ def inline_local_image_paths(image_paths):
+     """inline head-owned files; anything the head cannot stat as a file passes through"""
+@@ -75,6 +78,8 @@ def save_base64_image_to_path(
+         ext = media_type.split("/")[-1].lower()
+         if ext == "jpeg":
+             ext = "jpg"
++        if f".{ext}" not in IMAGE_EXTENSIONS:
++            ext = "jpg"
+     else:
+         ext = "jpg"
+     target_path = f"{target_path}.{ext}"
+diff --git a/python/sglang/multimodal_gen/test/unit/test_openai_security.py b/python/sglang/multimodal_gen/test/unit/test_openai_security.py
+index 774ae0ad5e54..b144e57aeb09 100644
+--- a/python/sglang/multimodal_gen/test/unit/test_openai_security.py
++++ b/python/sglang/multimodal_gen/test/unit/test_openai_security.py
+@@ -128,12 +128,18 @@ def test_openai_video_iterator_stops_at_the_last_nonempty_page(monkeypatch):
+ @pytest.mark.parametrize(
+     "filename,expected",
+     [
+-        ("../../evil.txt", "evil.txt"),
+-        (r"..\..\evil.txt", "evil.txt"),
+-        ("/tmp/evil.txt", "evil.txt"),
++        ("../../evil.txt", "fallback"),
++        (r"..\..\evil.txt", "fallback"),
++        ("/tmp/evil.png", "fallback.png"),
+         ("..", "fallback"),
+         ("", "fallback"),
+-        ("unsafe\x00 name.png", "unsafe_name.png"),
++        ("unsafe\x00 name.png", "fallback.png"),
++        ("photo.JPG", "fallback.jpg"),
++        ("clip.Mp4", "fallback.mp4"),
++        ("scan.tiff", "fallback.tiff"),
++        ("data.png.exe", "fallback"),
++        ("archive.tar.gz", "fallback"),
++        ("name.p$n", "fallback"),
+     ],
+ )
+ def test_sanitize_upload_filename(filename, expected):
+@@ -330,7 +336,7 @@ def test_video_upload_sanitizes_filename_and_preserves_metadata(tmp_path):
+     saved = asyncio.run(
+         utils.save_first_input_image([upload], "request", str(tmp_path))
+     )
+-    assert Path(saved) == tmp_path / "request_evil.png"
++    assert Path(saved) == tmp_path / "request_url_image.png"
+     assert Path(saved).read_bytes() == b"image"
+     assert upload.filename == filename
+ 
+@@ -342,13 +348,13 @@ def test_video_upload_sanitizes_filename_and_preserves_metadata(tmp_path):
+             image_api,
+             "/v1/images/edits",
+             "build_sampling_params",
+-            "uploads/request_0_evil.png",
++            "uploads/request_0_image_0.png",
+         ),
+         (
+             mesh_api,
+             "/v1/meshes",
+             "_build_sampling_params_from_request",
+-            "uploads/request_evil.png",
++            "uploads/request_url_image.png",
+         ),
+     ],
+ )

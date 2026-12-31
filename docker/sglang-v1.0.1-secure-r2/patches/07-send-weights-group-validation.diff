@@ -1,0 +1,100 @@
+diff --git a/python/sglang/srt/model_executor/model_runner_components/weight_exporter.py b/python/sglang/srt/model_executor/model_runner_components/weight_exporter.py
+index 4ae214562083..af8aa84ce1c2 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/weight_exporter.py
++++ b/python/sglang/srt/model_executor/model_runner_components/weight_exporter.py
+@@ -38,6 +38,17 @@ class WeightExporter:
+         if reason is not None:
+             raise RuntimeError(reason)
+ 
++    def _group_port(self, ports, group_name):
++        # Request fields: a bad value fails only this request.
++        if not isinstance(group_name, str) or group_name == "":
++            return None, "Group name cannot be empty"
++        ports_list = ports.split(",") if isinstance(ports, str) else []
++        if len(ports_list) != self.tp_size:
++            return None, (
++                f"Expected {self.tp_size} ports, but got {len(ports_list)} ports."
++            )
++        return ports_list[self.tp_rank], None
++
+     def init_weights_send_group_for_remote_instance(
+         self,
+         master_address,
+@@ -59,13 +70,10 @@ class WeightExporter:
+         assert torch.distributed.is_initialized(), (
+             "Default torch process group must be initialized"
+         )
+-        assert group_name != "", "Group name cannot be empty"
+-
+-        ports_list = ports.split(",")
+-        assert len(ports_list) == self.tp_size, (
+-            f"Expected {self.tp_size} ports, but got {len(ports_list)} ports."
+-        )
+-        group_port = ports_list[self.tp_rank]
++        group_port, error = self._group_port(ports, group_name)
++        if error is not None:
++            logger.error(error)
++            return False, error
+         group_name = f"{group_name}_{group_port}_{self.tp_rank}"
+         backend = "hccl" if backend == "nccl" and is_npu() else backend
+         device_type = "cuda" if not is_npu() else "npu"
+@@ -111,13 +119,10 @@ class WeightExporter:
+         assert torch.distributed.is_initialized(), (
+             "Default torch process group must be initialized"
+         )
+-        assert group_name != "", "Group name cannot be empty"
+-
+-        ports_list = ports.split(",")
+-        assert len(ports_list) == self.tp_size, (
+-            f"Expected {self.tp_size} ports, but got {len(ports_list)} ports."
+-        )
+-        group_port = ports_list[self.tp_rank]
++        group_port, error = self._group_port(ports, group_name)
++        if error is not None:
++            logger.error(error)
++            return False, error
+         group_name = f"{group_name}_{group_port}_{self.tp_rank}"
+ 
+         send_group = self._weights_send_group.get(group_name)
+diff --git a/test/registered/unit/model_executor/model_runner_components/test_weight_exporter.py b/test/registered/unit/model_executor/model_runner_components/test_weight_exporter.py
+index 49399e3b940c..1a1462a50f9d 100644
+--- a/test/registered/unit/model_executor/model_runner_components/test_weight_exporter.py
++++ b/test/registered/unit/model_executor/model_runner_components/test_weight_exporter.py
+@@ -35,6 +35,37 @@ class TestSendWeightsToRemoteInstance(CustomTestCase):
+         self.assertFalse(success)
+         self.assertIn("init_weights_send_group_for_remote_instance", message)
+ 
++    def test_bad_group_name_or_ports_return_error_instead_of_raising(self):
++        model = torch.nn.Linear(2, 2)
++        cases = (
++            ("", "29500,29501", "Group name cannot be empty"),
++            ("g", "29500", "Expected 2 ports, but got 1 ports."),
++            ("g", "29500,29501,29502", "Expected 2 ports, but got 3 ports."),
++        )
++        with patch.object(torch.distributed, "is_initialized", return_value=True):
++            for group_name, ports, expected in cases:
++                exporter = WeightExporter(
++                    tp_rank=1,
++                    tp_size=2,
++                    gpu_id=1,
++                    get_model_path=lambda: "",
++                    get_model=lambda: model,
++                )
++                with self.subTest(group_name=group_name, ports=ports):
++                    self.assertEqual(
++                        exporter.send_weights_to_remote_instance(
++                            "127.0.0.1", ports, group_name
++                        ),
++                        (False, expected),
++                    )
++                    self.assertEqual(
++                        exporter.init_weights_send_group_for_remote_instance(
++                            "127.0.0.1", ports, 0, 2, group_name
++                        ),
++                        (False, expected),
++                    )
++                    self.assertEqual(exporter._weights_send_group, {})
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
