@@ -1,0 +1,66 @@
+diff --git a/python/sglang/srt/entrypoints/openai/serving_embedding.py b/python/sglang/srt/entrypoints/openai/serving_embedding.py
+index abc11cdac77d..dba0ca0d2363 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_embedding.py
++++ b/python/sglang/srt/entrypoints/openai/serving_embedding.py
+@@ -49,6 +49,11 @@ class OpenAIServingEmbedding(OpenAIServingBase):
+                 f"got {request.encoding_format!r}"
+             )
+ 
++        if self.tokenizer_manager.is_generation:
++            from sglang.srt.managers.tokenizer_manager import EMBEDDING_MODEL_ERROR
++
++            return EMBEDDING_MODEL_ERROR
++
+         if not (input := request.input):
+             return "Input cannot be empty"
+ 
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 03577bf12896..c7022c4e8b49 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -284,6 +284,10 @@ from sglang.srt.utils.weight_versions import (
+ asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+ 
+ _REQUEST_STATE_WAIT_TIMEOUT = envs.SGLANG_REQUEST_STATE_WAIT_TIMEOUT.get()
++EMBEDDING_MODEL_ERROR = (
++    "This model does not appear to be an embedding model by default. "
++    "Please add `--is-embedding` when launching the server or try another model."
++)
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -1621,6 +1625,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         obj: Union[GenerateReqInput, EmbeddingReqInput],
+     ):
+         """Tokenize one request."""
++        if isinstance(obj, EmbeddingReqInput) and self.is_generation:
++            raise ValueError(EMBEDDING_MODEL_ERROR)
++
+         # Tokenize
+         input_embeds = None
+         input_text = obj.text
+@@ -2165,10 +2172,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+ 
+         # Validate embedding requests
+         if isinstance(obj, EmbeddingReqInput) and self.is_generation:
+-            raise ValueError(
+-                "This model does not appear to be an embedding model by default. "
+-                "Please add `--is-embedding` when launching the server or try another model."
+-            )
++            raise ValueError(EMBEDDING_MODEL_ERROR)
+ 
+         # Validate Matryoshka embeddings
+         if isinstance(obj, EmbeddingReqInput):
+@@ -2361,7 +2365,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         for modality, limit in get_mm().limit_mm_data_per_request.items():
+             data = getattr(obj, f"{modality}_data", None)
+             if data:
+-                count = len(data) if isinstance(data, list) else 1
++                count = (
++                    sum(item is not None for item in data)
++                    if isinstance(data, list)
++                    else 1
++                )
+                 if count > limit:
+                     raise ValueError(
+                         f"{modality.capitalize()} count {count} exceeds limit {limit} per request."

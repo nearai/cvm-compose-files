@@ -1,0 +1,224 @@
+diff --git a/python/sglang/srt/managers/abort_match.py b/python/sglang/srt/managers/abort_match.py
+new file mode 100644
+index 000000000000..063c44369c4b
+--- /dev/null
++++ b/python/sglang/srt/managers/abort_match.py
+@@ -0,0 +1,46 @@
++"""Which queued/running requests an AbortReq targets.
++
++An AbortReq matches the exact rid. A client can choose its
++own ``rid`` (OpenAI ``rid`` body field, ``x-override-rid`` header, ``/generate``),
++so an abort for a short rid such as ``"a"`` (sent on a client disconnect)
++reaches only the request whose rid is exactly ``"a"``, never a request whose
++server-minted uuid4-hex rid starts with ``a``.
++
++Every in-process abort producer (client disconnect, timeouts, session close,
++the scheduler itself) sends the exact rid of a request it owns, or
++``abort_all``. The only legitimate wider match is the batch expansion in
++``GenerateReqInput._normalize_rid``, which turns a string rid ``X`` for k
++prompts / n samples into children ``X_0 .. X_{k-1}``; an operator aborting
++``X`` through ``POST /abort_request`` on a tokenizer worker that does not own
++``X`` (multi-tokenizer mode) relies on reaching those children. That wider
++match applies only to an AbortReq marked ``from_non_owner``, which the tokenizer
++sets when it forwards an rid it does not own, so a client disconnect can never
++widen its abort beyond its own rid.
++
++Stdlib only, so it can be unit tested without the engine.
++"""
++
++from typing import Optional
++
++
++def rid_matches_abort(
++    req_rid: Optional[str],
++    abort_rid: Optional[str],
++    *,
++    abort_all: bool = False,
++    match_children: bool = False,
++) -> bool:
++    if abort_all:
++        return True
++    if not isinstance(req_rid, str) or not isinstance(abort_rid, str):
++        return False
++    if not abort_rid:
++        # An empty rid must never match (upstream's startswith("") matched all).
++        return False
++    if req_rid == abort_rid:
++        return True
++    if match_children and req_rid.startswith(abort_rid + "_"):
++        suffix = req_rid[len(abort_rid) + 1 :]
++        # Only the `<rid>_<i>` children GenerateReqInput._normalize_rid mints.
++        return suffix.isascii() and suffix.isdigit()
++    return False
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+index 8b32879a1f30..cd1bc4cd2494 100644
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -55,6 +55,7 @@ from pydantic import Discriminator, PlainValidator, StrictInt, Tag
+ from sglang.srt.beam_search.types import BeamSearchSequence
+ from sglang.srt.environ import envs
+ from sglang.srt.lora.lora_registry import LoRARef
++from sglang.srt.managers.abort_match import rid_matches_abort
+ from sglang.srt.managers.embed_types import PositionalEmbeds
+ from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
+ from sglang.srt.managers.kv_hints import KvHintsEnvelope, decode_kv_hints_envelope
+@@ -2730,7 +2731,8 @@ class AbortReq(BaseReq, kw_only=True):
+     abort_message: Optional[str] = None
+     weight_versions: Optional[WeightVersionSpans] = None
+     prefill_weight_versions: Optional[WeightVersionSpans] = None
+-    # The sending tokenizer worker does not hold this rid; read only by the router.
++    # The sending tokenizer worker does not hold this rid; only such an abort
++    # also reaches the `<rid>_<i>` batch children.
+     from_non_owner: bool = False
+ 
+     def __post_init__(self):
+@@ -2740,7 +2742,12 @@ class AbortReq(BaseReq, kw_only=True):
+ 
+     def matches(self, rid: str) -> bool:
+         """Whether this abort targets the request `rid`."""
+-        return self.abort_all or rid.startswith(self.rid)
++        return rid_matches_abort(
++            rid,
++            self.rid,
++            abort_all=self.abort_all,
++            match_children=self.from_non_owner,
++        )
+ 
+ 
+ class EncoderDispatchErrorReq(BaseReq, kw_only=True):
+diff --git a/test/registered/unit/constrained/test_grammar_manager.py b/test/registered/unit/constrained/test_grammar_manager.py
+index f824046c7148..76c792e57e09 100644
+--- a/test/registered/unit/constrained/test_grammar_manager.py
++++ b/test/registered/unit/constrained/test_grammar_manager.py
+@@ -558,17 +558,27 @@ class TestAbortRequests(unittest.TestCase):
+         abort_req = AbortReq(rid="", abort_all=True)
+         mgr.grammar_queue.abort(abort_req)  # Should not raise
+ 
+-    def test_abort_prefix_match(self):
+-        """rid.startswith means prefix matching, not exact matching."""
++    def test_abort_does_not_prefix_match(self):
++        """A short rid must not abort other requests sharing its prefix."""
+         mgr = self._make_mgr_with_queue()
+         req = _make_req(rid="req-123-suffix")
+         req.grammar = MagicMock(spec=Future)
+         move([req], mgr.grammar_queue)
+ 
+-        abort_req = AbortReq(rid="req-123", abort_all=False)
++        mgr.grammar_queue.abort(AbortReq(rid="req-123"))
++        req.set_finish_with_abort.assert_not_called()
+ 
+-        mgr.grammar_queue.abort(abort_req)
+-        req.set_finish_with_abort.assert_called_once()
++    def test_abort_batch_children_only_from_non_owner(self):
++        mgr = self._make_mgr_with_queue()
++        child = _make_req(rid="req-123_0")
++        child.grammar = MagicMock(spec=Future)
++        move([child], mgr.grammar_queue)
++
++        mgr.grammar_queue.abort(AbortReq(rid="req-123"))
++        child.set_finish_with_abort.assert_not_called()
++
++        mgr.grammar_queue.abort(AbortReq(rid="req-123", from_non_owner=True))
++        child.set_finish_with_abort.assert_called_once()
+ 
+ 
+ class TestGetReadyGrammarRequests(unittest.TestCase):
+diff --git a/test/registered/unit/managers/test_abort_rid_match.py b/test/registered/unit/managers/test_abort_rid_match.py
+new file mode 100644
+index 000000000000..fda41d69f647
+--- /dev/null
++++ b/test/registered/unit/managers/test_abort_rid_match.py
+@@ -0,0 +1,54 @@
++"""AbortReq rid matching.
++
++An abort for a short client ``rid`` reaches only the request with exactly that
++rid, not other requests whose rid starts with it.
++Matching is exact, with the
++``<rid>_<i>`` batch children reachable only when the AbortReq opts in.
++"""
++
++import unittest
++
++from sglang.srt.managers.abort_match import rid_matches_abort
++from sglang.srt.managers.io_struct import AbortReq
++from sglang.test.ci.ci_register import register_cpu_ci
++
++register_cpu_ci(est_time=2, suite="base-a-test-cpu")
++
++
++class TestRidMatchesAbort(unittest.TestCase):
++    def test_exact_match(self):
++        self.assertTrue(rid_matches_abort("a1b2", "a1b2"))
++
++    def test_short_client_rid_does_not_match_other_requests(self):
++        # e.g. uuid4().hex rids minted by the server for other requests.
++        for victim in ("a3f9c0de", "ab", "a_x", "a-0", "a_0"):
++            self.assertFalse(rid_matches_abort(victim, "a"), victim)
++
++    def test_empty_rid_matches_nothing(self):
++        self.assertFalse(rid_matches_abort("abc", ""))
++        self.assertFalse(rid_matches_abort("", ""))
++        self.assertFalse(rid_matches_abort("abc", None))
++
++    def test_abort_all(self):
++        self.assertTrue(rid_matches_abort("abc", "", abort_all=True))
++
++    def test_batch_children_only_on_request(self):
++        self.assertTrue(rid_matches_abort("X_0", "X", match_children=True))
++        self.assertTrue(rid_matches_abort("X_17", "X", match_children=True))
++        for other in ("X_", "X_a", "X_0_1", "X_١", "Xa_0", "X0"):
++            self.assertFalse(rid_matches_abort(other, "X", match_children=True), other)
++
++    def test_abort_req_matches(self):
++        exact = AbortReq(rid="X")
++        self.assertTrue(exact.matches("X"))
++        self.assertFalse(exact.matches("X_0"))
++        self.assertFalse(exact.matches("Xyz"))
++        parent = AbortReq(rid="X", from_non_owner=True)
++        self.assertTrue(parent.matches("X_0"))
++        self.assertFalse(parent.matches("Xyz"))
++        self.assertTrue(AbortReq(abort_all=True).matches("anything"))
++        self.assertFalse(AbortReq().matches("anything"))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/test/registered/unit/managers/test_deferred_output.py b/test/registered/unit/managers/test_deferred_output.py
+index 912ae38fba66..fc97db608636 100644
+--- a/test/registered/unit/managers/test_deferred_output.py
++++ b/test/registered/unit/managers/test_deferred_output.py
+@@ -146,7 +146,7 @@ def test_abort_cancels_only_matching_held_responses(abort_all, rust_frontend):
+     for req, completion in zip(reqs, completions):
+         scheduler.defer_response(req, completion)
+ 
+-    scheduler.abort_request(AbortReq(rid="group-", abort_all=abort_all))
++    scheduler.abort_request(AbortReq(rid="group-0", abort_all=abort_all))
+     assert [completion.cancelled() for completion in completions] == [
+         abort_all,
+         abort_all,
+diff --git a/test/registered/unit/managers/test_scheduler_chunked_abort_race.py b/test/registered/unit/managers/test_scheduler_chunked_abort_race.py
+index 385cb2e869ea..8f47a15e24a4 100644
+--- a/test/registered/unit/managers/test_scheduler_chunked_abort_race.py
++++ b/test/registered/unit/managers/test_scheduler_chunked_abort_race.py
+@@ -165,9 +165,8 @@ class TestPendingChunkedAbortRace(CustomTestCase):
+         self.assertEqual(abort_req.finished_reason, req.finished_reason.to_json())
+         self.assertEqual(abort_req.finished_reason["message"], _TIMEOUT_MESSAGE)
+ 
+-    def test_timeout_abort_of_a_prefix_rid_sends_no_reason(self):
+-        """A timeout of `job_1` also matches `job_10` by prefix; `job_10` must not
+-        be told it timed out."""
++    def test_timeout_abort_of_a_prefix_rid_does_not_reach_the_request(self):
++        """A timeout of `job_1` does not abort `job_10`: aborts match the exact rid."""
+         req = _FakeReq("job_10")
+         sched = _make_scheduler(None, chunked_req=req, running_reqs=[])
+ 
+@@ -178,8 +177,7 @@ class TestPendingChunkedAbortRace(CustomTestCase):
+         ):
+             sched.process_pending_chunked_abort()
+ 
+-        (abort_req, _), _ = sched.ipc_channels.send_to_tokenizer.send_output.call_args
+-        self.assertIsNone(abort_req.finished_reason)
++        sched.ipc_channels.send_to_tokenizer.send_output.assert_not_called()
+ 
+     def test_prefix_match_keeps_the_chunked_reqs_own_timeout(self):
+         """`job_10` and `job_1` time out together: `job_10` keeps its own 503
