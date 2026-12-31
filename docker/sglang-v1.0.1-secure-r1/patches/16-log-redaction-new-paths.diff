@@ -1,0 +1,1916 @@
+diff --git a/python/sglang/multimodal_gen/runtime/disaggregation/orchestrator.py b/python/sglang/multimodal_gen/runtime/disaggregation/orchestrator.py
+index b8b483ecdcb6..e3cc535a0d3d 100644
+--- a/python/sglang/multimodal_gen/runtime/disaggregation/orchestrator.py
++++ b/python/sglang/multimodal_gen/runtime/disaggregation/orchestrator.py
+@@ -56,6 +56,7 @@ from sglang.multimodal_gen.runtime.utils.perf_logger import (
+     MemorySnapshot,
+     RequestMetrics,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ if TYPE_CHECKING:
+     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.glm_image import (
+@@ -995,7 +996,7 @@ class DiffusionServer:
+         return request_id if isinstance(request_id, str) and request_id else None
+ 
+     def _complete_with_error(self, request_id: str, error_msg: str) -> None:
+-        logger.error("DiffusionServer: %s — %s", request_id, error_msg)
++        logger.error("DiffusionServer: %s — %s", request_id, redact_value(error_msg))
+ 
+         for role in list(self._assignments.get(request_id, {})):
+             self._release_assignment(request_id, role)
+diff --git a/python/sglang/multimodal_gen/runtime/entrypoints/action/lingbot_vla_v2.py b/python/sglang/multimodal_gen/runtime/entrypoints/action/lingbot_vla_v2.py
+index 5429da40e9b2..a20af3728d9f 100644
+--- a/python/sglang/multimodal_gen/runtime/entrypoints/action/lingbot_vla_v2.py
++++ b/python/sglang/multimodal_gen/runtime/entrypoints/action/lingbot_vla_v2.py
+@@ -13,6 +13,7 @@ from sglang.multimodal_gen.runtime.entrypoints.action.protocol import (
+     unpack_msgpack,
+ )
+ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
++from sglang.srt.utils.log_redaction import redacted_traceback
+ 
+ logger = init_logger(__name__)
+ router = APIRouter()
+@@ -59,6 +60,6 @@ async def robotwin_policy(websocket: WebSocket):
+         await websocket.send_text(str(error))
+         await websocket.close(code=1008)
+     except Exception as error:
+-        logger.exception("RoboTwin policy request failed")
++        logger.error("RoboTwin policy request failed\n%s", redacted_traceback(error))
+         await websocket.send_text(str(error))
+         await websocket.close(code=1011)
+diff --git a/python/sglang/multimodal_gen/runtime/entrypoints/action/motubrain2.py b/python/sglang/multimodal_gen/runtime/entrypoints/action/motubrain2.py
+index ffc3ec4fe72b..c85316035a83 100644
+--- a/python/sglang/multimodal_gen/runtime/entrypoints/action/motubrain2.py
++++ b/python/sglang/multimodal_gen/runtime/entrypoints/action/motubrain2.py
+@@ -34,6 +34,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import temp_dir_if_d
+ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+ from sglang.srt.multimodal.media_budget import check_decoded_bytes
+ from sglang.srt.utils.json_response import orjson_response
++from sglang.srt.utils.log_redaction import redacted_traceback
+ 
+ logger = init_logger(__name__)
+ 
+@@ -388,8 +389,10 @@ async def _serve(websocket: WebSocket, *, raw: bool) -> None:
+                 pass
+             await websocket.close(code=1008, reason="Invalid request")
+             return
+-        except Exception:
+-            logger.exception("Motubrain2 WebSocket inference failed")
++        except Exception as exc:
++            logger.error(
++                "Motubrain2 WebSocket inference failed\n%s", redacted_traceback(exc)
++            )
+             try:
+                 await websocket.send_bytes(
+                     pack_msgpack({"error": "Internal server error"})
+diff --git a/python/sglang/multimodal_gen/runtime/entrypoints/http_server.py b/python/sglang/multimodal_gen/runtime/entrypoints/http_server.py
+index 589cd9e4cf04..f31609d3b088 100644
+--- a/python/sglang/multimodal_gen/runtime/entrypoints/http_server.py
++++ b/python/sglang/multimodal_gen/runtime/entrypoints/http_server.py
+@@ -282,7 +282,7 @@ async def _monitor_backend(app: FastAPI) -> None:
+     while True:
+         error = _backend_failure(app)
+         if error is not None:
+-            logger.error(error)
++            logger.error("Diffusion backend failed (reason len=%d)", len(error))
+             async_scheduler_client.mark_failed(error)
+             return
+         await asyncio.sleep(1)
+diff --git a/python/sglang/multimodal_gen/runtime/entrypoints/openai/realtime/realtime_video_api.py b/python/sglang/multimodal_gen/runtime/entrypoints/openai/realtime/realtime_video_api.py
+index 38b27c4db9da..3d7b4fb9ca28 100644
+--- a/python/sglang/multimodal_gen/runtime/entrypoints/openai/realtime/realtime_video_api.py
++++ b/python/sglang/multimodal_gen/runtime/entrypoints/openai/realtime/realtime_video_api.py
+@@ -226,7 +226,7 @@ async def _generate_loop(ws: WebSocket, session: GenerateSession):
+             break
+         except Exception as e:
+             err_msg = str(e).splitlines()[0]
+-            logger.error("error during generate loop: %s", err_msg)
++            logger.error("error during generate loop: %s", type(e).__name__)
+             try:
+                 # finish any frame header/payload pair before reporting a generation error
+                 if pending_send_task is not None:
+@@ -326,7 +326,7 @@ async def _generate_loop_pipelined(
+         logger.info("generation stopped, session_id=%s", session.id)
+     except Exception as e:
+         err_msg = str(e).splitlines()[0]
+-        logger.error("error during generate loop: %s", err_msg)
++        logger.error("error during generate loop: %s", type(e).__name__)
+         try:
+             if pending_send_task is not None:
+                 await pending_send_task
+diff --git a/python/sglang/multimodal_gen/runtime/managers/scheduler.py b/python/sglang/multimodal_gen/runtime/managers/scheduler.py
+index adf2d5b7f91c..c20c95acc362 100644
+--- a/python/sglang/multimodal_gen/runtime/managers/scheduler.py
++++ b/python/sglang/multimodal_gen/runtime/managers/scheduler.py
+@@ -100,6 +100,7 @@ from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
+ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+ from sglang.multimodal_gen.runtime.utils.profiler import maybe_record_function
+ from sglang.multimodal_gen.runtime.utils.trace_wrapper import DiffStage, trace_slice
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = init_logger(__name__)
+ 
+@@ -488,7 +489,7 @@ class Scheduler(
+                 if output_batch.error:
+                     logger.error(
+                         "Dynamic batch execution returned error. Skipping sequential fallback and returning errors: %s",
+-                        output_batch.error,
++                        redact_value(output_batch.error),
+                     )
+                     return self._build_dynamic_batch_error_outputs(
+                         reqs=reqs,
+@@ -542,7 +543,7 @@ class Scheduler(
+             if output_batch.error:
+                 logger.error(
+                     "Native grouped execution returned error. Returning per-request errors: %s",
+-                    output_batch.error,
++                    redact_value(output_batch.error),
+                 )
+                 return self._build_dynamic_batch_error_outputs(
+                     reqs=reqs,
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines/diffusers_pipeline.py b/python/sglang/multimodal_gen/runtime/pipelines/diffusers_pipeline.py
+index 03479d64c2b5..58c856854fe2 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines/diffusers_pipeline.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines/diffusers_pipeline.py
+@@ -46,6 +46,7 @@ from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import maybe_downloa
+ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+ from sglang.multimodal_gen.runtime.utils.precision import resolve_precision
+ from sglang.multimodal_gen.runtime.utils.vision import load_image as load_vision_image
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = init_logger(__name__)
+ 
+@@ -347,7 +348,7 @@ class DiffusersExecutionStage(PipelineStage):
+             image = load_vision_image(batch.image_path)
+             return image.convert("RGB")
+         except Exception as e:
+-            logger.error("Failed to load image from %s: %s", batch.image_path, e)
++            logger.error("Failed to load image from %s: %s", redact_value(batch.image_path), e)
+             return None
+ 
+ 
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/cosmos3.py b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/cosmos3.py
+index d75f3c8ebd1a..6b1d56347395 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/cosmos3.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/cosmos3.py
+@@ -112,6 +112,7 @@ from sglang.srt.multimodal.media_budget import (
+     check_decoded_bytes,
+ )
+ from sglang.srt.utils.device import get_compiler_backend
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = init_logger(__name__)
+ 
+@@ -770,7 +771,7 @@ class Cosmos3TokenizationStage(PipelineStage):
+             )
+             use_system_prompt = False
+             use_duration_template = False
+-            self.log_info(f"Action prompt: {prompt}")
++            self.log_info(f"Action prompt: {redact_value(prompt)}")
+         else:
+             structured_caption = _inject_caption_metadata(
+                 prompt, num_frames, fps, batch.height, batch.width
+@@ -786,7 +787,7 @@ class Cosmos3TokenizationStage(PipelineStage):
+             duration = num_frames / fps
+             suffix = COSMOS3_DURATION_TEMPLATE.format(duration=duration, fps=fps)
+             prompt = f"{prompt} {suffix}"
+-            self.log_info(f"Prompt with duration: '{prompt}'")
++            self.log_info(f"Prompt with duration: '{redact_value(prompt)}'")
+ 
+         # Tokenize prompts
+         if isinstance(prompt, list) and not isinstance(negative_prompt, list):
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/cosmos3_simulation/dreams.py b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/cosmos3_simulation/dreams.py
+index 6b9e17ff0a36..dfc5360a704a 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/cosmos3_simulation/dreams.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/cosmos3_simulation/dreams.py
+@@ -89,6 +89,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
+ from sglang.multimodal_gen.runtime.server_args import ServerArgs
+ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+ from sglang.multimodal_gen.runtime.utils.vision import load_image
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = init_logger(__name__)
+ 
+@@ -978,7 +979,7 @@ class CosmosDreamsPrepareStage(PipelineStage):
+                 height=geometry.height,
+                 width=geometry.width,
+             )
+-        self.log_info(f"Prompt: {prompt}")
++        self.log_info(f"Prompt: {redact_value(prompt)}")
+         text_ids, text_mask = tokenize_dreams_prompt(
+             self.tokenizer, prompt, device=device
+         )
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/cosmos3_simulation/transfer.py b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/cosmos3_simulation/transfer.py
+index a9179cc24522..1bd0e7b2e6cf 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/cosmos3_simulation/transfer.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/cosmos3_simulation/transfer.py
+@@ -100,6 +100,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
+ )
+ from sglang.multimodal_gen.runtime.server_args import ServerArgs
+ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = init_logger(__name__)
+ 
+@@ -929,7 +930,7 @@ class CosmosDreamsTransferPrepareStage(PipelineStage):
+         # After the encode: the prompt states the clip's length, which a clip
+         # that was still decoding only has now.
+         prompt = self._format_prompt(batch, geometry)
+-        self.log_info(f"Prompt: {prompt}")
++        self.log_info(f"Prompt: {redact_value(prompt)}")
+         text_ids, text_mask = tokenize_dreams_prompt(
+             self.tokenizer, prompt, device=device, system_prompt=TRANSFER_SYSTEM_PROMPT
+         )
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/glm_image.py b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/glm_image.py
+index 438ebfc78b38..e03700fc722d 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/glm_image.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/glm_image.py
+@@ -368,10 +368,10 @@ class GlmImageAR(PipelineStage):
+             response = e.response
+             if response is not None:
+                 logger.error(
+-                    "SGLang encoder at %s returned HTTP %s: %s",
++                    "SGLang encoder at %s returned HTTP %s (body len=%d)",
+                     server_args.srt_encoder_url,
+                     response.status_code,
+-                    response.text[:2000],
++                    len(response.text),
+                 )
+             else:
+                 logger.error(
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/hunyuan_image3/ar_stage.py b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/hunyuan_image3/ar_stage.py
+index 76146c2dbb47..bc8cb55ecf2b 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/hunyuan_image3/ar_stage.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/hunyuan_image3/ar_stage.py
+@@ -51,6 +51,7 @@ from .tokenizer import (
+     JointImageInfo,
+     TokenizerEncodeOutput,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = init_logger(__name__)
+ 
+@@ -81,7 +82,7 @@ def _cond_image_to_pil(raw_img):
+     try:
+         return load_image(raw_img)
+     except ValueError as e:
+-        logger.warning("Failed to load condition image %r: %s", raw_img, e)
++        logger.warning("Failed to load condition image %r: %s", redact_value(raw_img), e)
+         return None
+ 
+ 
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/wan_animate_2/audio.py b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/wan_animate_2/audio.py
+index 5ce030943a23..2b5cac6537c2 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/wan_animate_2/audio.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/wan_animate_2/audio.py
+@@ -10,6 +10,7 @@ import torch
+ 
+ from sglang.multimodal_gen.runtime.utils.vision import open_video_source
+ from sglang.srt.multimodal.audio_from_video import decode_audio_container
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ # Logger callables with the ``PipelineStage.log_*`` signature: ``(msg, *args)``.
+ LogFn = Callable[..., None]
+@@ -46,7 +47,7 @@ def extract_reference_video_audio(
+         log_warning(
+             "Wan-Animate-2: cannot decode the audio track of reference video %s (%s); "
+             "the output is silent.",
+-            reference_video_path,
++            redact_value(reference_video_path),
+             e,
+         )
+         return None, None
+diff --git a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/wan_s2v.py b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/wan_s2v.py
+index edf29ff826ec..b0fadc8cc9e3 100644
+--- a/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/wan_s2v.py
++++ b/python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/wan_s2v.py
+@@ -308,7 +308,9 @@ class WanS2VBeforeDenoisingStage(PipelineStage):
+         except MediaBudgetExceeded:
+             raise
+         except Exception as exc:  # pragma: no cover
+-            logger.warning("Failed to load source audio for output muxing: %s", exc)
++            logger.warning(
++                "Failed to load source audio for output muxing: %s", type(exc).__name__
++            )
+             return None, None
+         if audio_np is None:
+             return None, None
+diff --git a/python/sglang/srt/disaggregation/decode.py b/python/sglang/srt/disaggregation/decode.py
+index 965e9569e3dc..c8df679f0cea 100644
+--- a/python/sglang/srt/disaggregation/decode.py
++++ b/python/sglang/srt/disaggregation/decode.py
+@@ -1550,7 +1550,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
+                 try:
+                     decode_req.kv_receiver.failure_exception()
+                 except Exception as e:
+-                    error_message += f" with exception {e}"
++                    error_message += f" with exception {type(e).__name__}"
+                     is_propagated = getattr(e, "is_from_another_rank", False)
+                 # Mute error message for propagated exceptions to avoid duplicate logging
+                 if is_propagated:
+@@ -3867,7 +3867,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
+                 try:
+                     decode_req.kv_receiver.failure_exception()
+                 except Exception as e:
+-                    error_message += f" with exception {e}"
++                    error_message += f" with exception {type(e).__name__}"
+                     is_propagated = getattr(e, "is_from_another_rank", False)
+                     failure_reason = getattr(e, "failure_reason", str(e))
+                 if decode_req.hicache_restore_status == HiCacheRestoreResult.FAILED:
+diff --git a/python/sglang/srt/disaggregation/encoder/http_server.py b/python/sglang/srt/disaggregation/encoder/http_server.py
+index f3969172cf28..6c0385c5bf1f 100644
+--- a/python/sglang/srt/disaggregation/encoder/http_server.py
++++ b/python/sglang/srt/disaggregation/encoder/http_server.py
+@@ -624,7 +624,7 @@ async def health_generate():
+         _, _, _, error_msg, _ = result
+ 
+         if error_msg:
+-            logger.error(f"Encoder health check failed: {error_msg}")
++            logger.error(f"Encoder health check failed (error len={len(error_msg)})")
+             return Response(status_code=503)
+ 
+         return Response(status_code=200)
+diff --git a/python/sglang/srt/disaggregation/encoder/receiver.py b/python/sglang/srt/disaggregation/encoder/receiver.py
+index ce21f50e086a..a214f690d10b 100644
+--- a/python/sglang/srt/disaggregation/encoder/receiver.py
++++ b/python/sglang/srt/disaggregation/encoder/receiver.py
+@@ -998,7 +998,7 @@ class WaitingMMRequestBase(ABC):
+             if getattr(recv_obj, "error_msg", None) is not None:
+                 logger.warning(
+                     f"Received error signal from encoder for {self.rid}: "
+-                    f"{recv_obj.error_msg} {recv_obj.error_code = }"
++                    f"{recv_obj.error_code = }"
+                 )
+                 self._fail_and_release(recv_obj.error_msg, recv_obj.error_code)
+                 return
+@@ -1674,7 +1674,7 @@ async def _extract_encoder_error(responses, endpoint, context, encode_requests=N
+                 msg = err.get("message", "Unknown error")
+             except Exception:
+                 msg = await resp.text()
+-            logger.error(f"Encoder {endpoint} returned error {resp.status}: {msg}")
++            logger.error(f"Encoder {endpoint} returned error {resp.status}")
+             return msg, int(resp.status)
+     return None
+ 
+@@ -2293,11 +2293,11 @@ class MMReceiverBase(ABC):
+                     continue
+                 if getattr(recv_obj, "error_msg", None) is not None:
+                     logger.warning(
+-                        f"Encoder error for req_id={req_id}: {recv_obj.error_msg} "
++                        f"Encoder error for req_id={req_id}: "
+                         f"error_code={getattr(recv_obj, 'error_code', None)}"
+                     )
+                     return None
+-                logger.debug("recv_obj=%s", recv_obj)
++                logger.debug("recv_obj for req_id=%s", req_id)
+                 if len(parts) < 2:
+                     logger.error(
+                         "zmq_to_tokenizer expected 2-part message, got %d parts",
+@@ -2519,7 +2519,7 @@ class MMReceiverBase(ABC):
+                         f"rank {rank}: {rank_errors[rank]}" for rank in failed_ranks
+                     )
+                     error_msg = f"Failed to start multimodal receive ({details})"
+-                    logger.error(error_msg)
++                    logger.error(f"Failed to start multimodal receive on ranks {failed_ranks}")
+                     if waiting_req is not None:
+                         try:
+                             waiting_req.release_resources()
+@@ -2588,7 +2588,7 @@ class MMReceiverBase(ABC):
+             elif status_value == WaitingMMRequestStatus.FAIL:
+                 self._sync_fail_info_across_tp(waiting_req)
+                 logger.error(
+-                    f"Waiting request {waiting_req.rid} failed: {waiting_req.error_msg} {waiting_req.error_code = }"
++                    f"Waiting request {waiting_req.rid} failed: {waiting_req.error_code = }"
+                 )
+                 # A peer's FAIL can force-abort this locally PENDING/SUCCESS
+                 # rank, so release any buffer/slot it still holds.
+diff --git a/python/sglang/srt/disaggregation/encoder/runtime.py b/python/sglang/srt/disaggregation/encoder/runtime.py
+index 199cb2aaeb26..2a0f807e243e 100644
+--- a/python/sglang/srt/disaggregation/encoder/runtime.py
++++ b/python/sglang/srt/disaggregation/encoder/runtime.py
+@@ -279,7 +279,7 @@ class EncoderScheduler:
+             if err is None:
+                 valid.append(p)
+                 continue
+-            logger.error(f"Dropping req_id={p.request.get('req_id')} from batch: {err}")
++            logger.error(f"Dropping req_id={p.request.get('req_id')} from batch (error len={len(str(err))})")
+             if not p.future.done():
+                 p.future.set_exception(server_module.BadRequestError(err))
+         if not valid:
+diff --git a/python/sglang/srt/disaggregation/encoder/server.py b/python/sglang/srt/disaggregation/encoder/server.py
+index a45aa6213c71..aeee1aa69f4b 100644
+--- a/python/sglang/srt/disaggregation/encoder/server.py
++++ b/python/sglang/srt/disaggregation/encoder/server.py
+@@ -2210,7 +2210,7 @@ class MMEncoder:
+             exc.code if isinstance(exc, MMError) else HTTPStatus.INTERNAL_SERVER_ERROR
+         )
+         msg = str(exc)
+-        logger.error(f"Rank {self.rank} encode failed: {msg} {code = }", exc_info=True)
++        logger.error(f"Rank {self.rank} encode failed: {type(exc).__name__} {code = }", exc_info=exc)
+         if self.rank == 0:
+             for req in requests:
+                 self._stage_embedding(
+@@ -2392,7 +2392,7 @@ class MMEncoder:
+                     # is not an Exception; outer cancellation re-raises out of
+                     # gather rather than landing here.
+                     if isinstance(result, BaseException):
+-                        logger.error(f"Failed to send to {url}: {result!r}")
++                        logger.error(f"Failed to send to {url}: {type(result).__name__}")
+                         failed.append(url)
+                     else:
+                         logger.debug(f"Successfully sent to {url}")
+diff --git a/python/sglang/srt/disaggregation/prefill.py b/python/sglang/srt/disaggregation/prefill.py
+index 25d288dbabbd..58e5d2f8c72c 100644
+--- a/python/sglang/srt/disaggregation/prefill.py
++++ b/python/sglang/srt/disaggregation/prefill.py
+@@ -1881,7 +1881,7 @@ class SchedulerDisaggregationPrefillMixin:
+         try:
+             req.disagg_kv_sender.failure_exception()
+         except Exception as e:
+-            error_message += f" with exception {e}"
++            error_message += f" with exception {type(e).__name__}"
+             if isinstance(e, KVTransferError):
+                 exc = e
+         propagated = exc is not None and exc.is_from_another_rank
+@@ -1931,7 +1931,7 @@ class SchedulerDisaggregationPrefillMixin:
+         try:
+             req.disagg_kv_sender.failure_exception()
+         except Exception as e:
+-            error_message += f" with exception {e}"
++            error_message += f" with exception {type(e).__name__}"
+             is_propagated = getattr(e, "is_from_another_rank", False)
+         # Mute error message for propagated exceptions to avoid duplicate logging
+         if is_propagated:
+diff --git a/python/sglang/srt/entrypoints/anthropic/serving.py b/python/sglang/srt/entrypoints/anthropic/serving.py
+index beb47e847848..ea007f47949b 100644
+--- a/python/sglang/srt/entrypoints/anthropic/serving.py
++++ b/python/sglang/srt/entrypoints/anthropic/serving.py
+@@ -60,6 +60,7 @@ from sglang.srt.entrypoints.openai.protocol import (
+     ToolChoiceFuncName,
+ )
+ from sglang.srt.observability.req_time_stats import monotonic_time
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+@@ -938,8 +939,8 @@ class AnthropicServing:
+                     logger.info(
+                         "Skipping built-in Anthropic server tool %r (type=%r): "
+                         "no native support in the OpenAI-compatible backend",
+-                        tool.name,
+-                        tool.type,
++                        redact_value(tool.name),
++                        redact_value(tool.type),
+                     )
+                     continue
+ 
+@@ -1100,7 +1101,7 @@ class AnthropicServing:
+             )
+         except HTTPException as e:
+             logger.warning(
+-                "Non-streaming request rejected: %s %s", e.status_code, e.detail
++                "Non-streaming request rejected: %s %s", e.status_code, redact_value(e.detail)
+             )
+             return self._error_response(
+                 status_code=e.status_code,
+@@ -1443,8 +1444,8 @@ class AnthropicServing:
+                     error_type, error_message = upstream
+                     logger.warning(
+                         "Forwarding upstream stream error (%s): %s",
+-                        error_type,
+-                        error_message,
++                        redact_value(error_type),
++                        redact_value(error_message),
+                     )
+                     for frame in _flush_on_error(error_type, error_message):
+                         yield frame
+@@ -1453,7 +1454,7 @@ class AnthropicServing:
+                 logger.warning(
+                     "Failed to parse Anthropic stream chunk (%s): %s",
+                     type(e).__name__,
+-                    data_str[:200],
++                    redact_value(data_str),
+                 )
+                 for frame in _flush_on_error("api_error", "Stream processing error"):
+                     yield frame
+@@ -1569,7 +1570,7 @@ class AnthropicServing:
+                             logger.warning(
+                                 "Dropping tool_call argument delta with no "
+                                 "open tool_use block: %r",
+-                                (tc_func.arguments or "")[:100],
++                                redact_value(tc_func.arguments),
+                             )
+                             continue
+                         yield _emit(
+@@ -1636,8 +1637,8 @@ class AnthropicServing:
+                     logger.warning(
+                         "Tool %r emitted invalid JSON arguments: %r — "
+                         "defaulting to empty input",
+-                        tool_call.function.name,
+-                        (raw_args or "")[:200],
++                        redact_value(tool_call.function.name),
++                        redact_value(raw_args),
+                     )
+                     tool_input = {}
+ 
+@@ -1745,7 +1746,7 @@ class AnthropicServing:
+                 "Anthropic error response %s (exception=%s): %s",
+                 error_type,
+                 exception_name,
+-                message,
++                redact_value(message),
+             )
+         error_resp = AnthropicErrorResponse(
+             error=AnthropicError(type=error_type, message=message)
+diff --git a/python/sglang/srt/entrypoints/cohere/serving_embedding.py b/python/sglang/srt/entrypoints/cohere/serving_embedding.py
+index 05aa95d62d67..d4e867852023 100644
+--- a/python/sglang/srt/entrypoints/cohere/serving_embedding.py
++++ b/python/sglang/srt/entrypoints/cohere/serving_embedding.py
+@@ -36,6 +36,7 @@ from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
+ from sglang.srt.managers.io_struct import EmbeddingReqInput
+ from sglang.srt.parser.conversation import generate_chat_conv
+ from sglang.srt.parser.jinja_template_utils import process_content_for_template_format
++from sglang.srt.utils.log_redaction import redacted_traceback
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.managers.tokenizer_manager import TokenizerManager
+@@ -84,8 +85,7 @@ def _http_error_response(
+     if error.status_code >= 500:
+         # The client only sees a generic message, so the detail is kept here.
+         logger.error(
+-            f"Cohere embedding request failed with HTTP {error.status_code}: "
+-            f"{error.detail}, {rid=}"
++            f"Cohere embedding request failed with HTTP {error.status_code}, {rid=}"
+         )
+     return create_error_response(
+         str(error.detail), error.status_code, headers=error.headers
+@@ -112,8 +112,10 @@ def render_request_errors(handler):
+         # FastAPI raises itself when the request body cannot be read.
+         except StarletteHTTPException as error:
+             return _http_error_response(error)
+-        except Exception:
+-            logger.exception("Error handling Cohere embedding request")
++        except Exception as error:
++            logger.error(
++                "Error handling Cohere embedding request\n%s", redacted_traceback(error)
++            )
+             return create_error_response("Internal server error", 500)
+ 
+     return wrapped
+diff --git a/python/sglang/srt/entrypoints/harmony_utils.py b/python/sglang/srt/entrypoints/harmony_utils.py
+index 8f2251a0e220..177f9c09d73c 100644
+--- a/python/sglang/srt/entrypoints/harmony_utils.py
++++ b/python/sglang/srt/entrypoints/harmony_utils.py
+@@ -49,6 +49,7 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
+     encode_custom_tool_input,
+ )
+ from sglang.srt.utils import random_uuid
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -121,7 +122,7 @@ def get_developer_message(
+                 # drop them so the request still runs.
+                 logger.debug(
+                     "harmony: ignoring unsupported response tool type %r",
+-                    tool.type,
++                    redact_value(tool.type),
+                 )
+         if function_tools:
+             function_tool_descriptions = [
+diff --git a/python/sglang/srt/entrypoints/openai/serving_chat.py b/python/sglang/srt/entrypoints/openai/serving_chat.py
+index 1f3431bd1d2a..7cc70a18743a 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_chat.py
++++ b/python/sglang/srt/entrypoints/openai/serving_chat.py
+@@ -166,6 +166,7 @@ from sglang.srt.sampling.sampling_params import (
+ )
+ from sglang.srt.utils.json_response import ORJSONResponse, model_json_response
+ from sglang.srt.utils.weight_versions import build_endpoint_weight_version_metadata
++from sglang.srt.utils.log_redaction import redacted_traceback
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.managers.tokenizer_manager import TokenizerManager
+@@ -3501,13 +3502,12 @@ class OpenAIServingChat(OpenAIServingBase):
+             if wire.errors_end_choices:
+                 logger.warning(
+                     "Stream failed mid-response, ending its open choices: %s",
+-                    e,
+-                    exc_info=not isinstance(e, ValueError),
++                    redacted_traceback(e),
+                 )
+                 for chunk in end_frames(close_open_choices=True):
+                     yield chunk
+             elif isinstance(e, ToolCallParseError):
+-                logger.warning("Request %s: %s", adapted_request.rid, e)
++                logger.warning("Request %s: %s", adapted_request.rid, type(e).__name__)
+                 error = self.create_streaming_error_response(str(e), e.error_type, 500)
+                 yield f"data: {error}\n\n"
+             else:
+@@ -3727,7 +3727,11 @@ class OpenAIServingChat(OpenAIServingBase):
+                         stop_token_ids=request.stop_token_ids,
+                     )
+                 except ToolCallParseError as e:
+-                    logger.warning("Request %s: %s", ret_item["meta_info"]["id"], e)
++                    logger.warning(
++                        "Request %s: %s",
++                        ret_item["meta_info"]["id"],
++                        type(e).__name__,
++                    )
+                     return self.create_error_response(
+                         str(e), err_type=e.error_type, status_code=500
+                     )
+diff --git a/python/sglang/srt/entrypoints/openai/serving_responses.py b/python/sglang/srt/entrypoints/openai/serving_responses.py
+index b6a60b63a088..00927c733c14 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_responses.py
++++ b/python/sglang/srt/entrypoints/openai/serving_responses.py
+@@ -1133,7 +1133,7 @@ class OpenAIServingResponses(OpenAIServingChat):
+                     finish_reason=meta_info.get("finish_reason") if meta_info else None,
+                 )
+             except ToolCallParseError as e:
+-                logger.warning("Request %s: %s", request.request_id, e)
++                logger.warning("Request %s: %s", request.request_id, type(e).__name__)
+                 return self.create_error_response(
+                     str(e), err_type=e.error_type, status_code=500
+                 )
+diff --git a/python/sglang/srt/function_call/apertus2509_detector.py b/python/sglang/srt/function_call/apertus2509_detector.py
+index 4c791af2b053..0871f1fbc2db 100644
+--- a/python/sglang/srt/function_call/apertus2509_detector.py
++++ b/python/sglang/srt/function_call/apertus2509_detector.py
+@@ -11,6 +11,7 @@ from sglang.srt.function_call.core_types import (
+     ToolCallItem,
+     _GetInfoFunc,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -152,7 +153,7 @@ class Apertus2509Detector(BaseFormatDetector):
+                     and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
+                 ):
+                     logger.warning(
+-                        f"Model attempted to call undefined function: {name}"
++                        f"Model attempted to call undefined function: {redact_value(name)}"
+                     )
+                     continue
+ 
+@@ -236,7 +237,7 @@ class Apertus2509Detector(BaseFormatDetector):
+                 name not in self._tool_indices
+                 and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
+             ):
+-                logger.warning(f"Model attempted to call undefined function: {name}")
++                logger.warning(f"Model attempted to call undefined function: {redact_value(name)}")
+                 continue
+ 
+             calls.append(
+diff --git a/python/sglang/srt/function_call/deepseekv32_detector.py b/python/sglang/srt/function_call/deepseekv32_detector.py
+index 7a150ed379bc..49f489ea32d7 100644
+--- a/python/sglang/srt/function_call/deepseekv32_detector.py
++++ b/python/sglang/srt/function_call/deepseekv32_detector.py
+@@ -10,6 +10,7 @@ from sglang.srt.function_call.core_types import (
+     ToolCallItem,
+     _GetInfoFunc,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -224,7 +225,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
+                     )
+                     if not is_complete:
+                         logger.warning(
+-                            f"Dropping unclosed DeepSeek invoke '{func_name}'"
++                            f"Dropping unclosed DeepSeek invoke '{redact_value(func_name)}'"
+                         )
+                         continue
+                     try:
+diff --git a/python/sglang/srt/function_call/ernie55_detector.py b/python/sglang/srt/function_call/ernie55_detector.py
+index ee689a8e0f85..f373b8862479 100644
+--- a/python/sglang/srt/function_call/ernie55_detector.py
++++ b/python/sglang/srt/function_call/ernie55_detector.py
+@@ -40,6 +40,7 @@ from sglang.srt.function_call.utils import (
+     extract_types_from_schema,
+     get_schema_properties,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -271,7 +272,7 @@ class Ernie5_5Detector(BaseFormatDetector):
+         stop = self._first_of((_FUNCTION_END, self.tool_call_end_token), invoke.end())
+         if stop is None:
+             return False
+-        logger.warning(f"Model attempted to call undefined function: {name}")
++        logger.warning(f"Model attempted to call undefined function: {redact_value(name)}")
+         pos, tag = stop
+         self._buf = self._buf[pos + len(tag) if tag == _FUNCTION_END else pos :]
+         return True
+diff --git a/python/sglang/srt/function_call/gigachat35_detector.py b/python/sglang/srt/function_call/gigachat35_detector.py
+index 3f07a3ce8ba4..30fcd70f600f 100644
+--- a/python/sglang/srt/function_call/gigachat35_detector.py
++++ b/python/sglang/srt/function_call/gigachat35_detector.py
+@@ -10,6 +10,7 @@ from sglang.srt.function_call.core_types import (
+     ToolCallItem,
+     _GetInfoFunc,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -119,7 +120,7 @@ class GigaChat35Detector(BaseFormatDetector):
+             m = matches[i]
+             name = m.group("name")
+             if name not in self._tool_indices:
+-                logger.warning(f"[GigaChat35] undefined function call: {name}")
++                logger.warning(f"[GigaChat35] undefined function call: {redact_value(name)}")
+                 continue
+             args = _parse_gcml_invoke_body(m.group("body"))
+             args_json = json.dumps(args, ensure_ascii=False)
+diff --git a/python/sglang/srt/function_call/gigachat3_detector.py b/python/sglang/srt/function_call/gigachat3_detector.py
+index 8e2e2d631ff9..eee1c92f1bb6 100644
+--- a/python/sglang/srt/function_call/gigachat3_detector.py
++++ b/python/sglang/srt/function_call/gigachat3_detector.py
+@@ -10,6 +10,7 @@ from sglang.srt.function_call.core_types import (
+     ToolCallItem,
+     _GetInfoFunc,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -56,7 +57,7 @@ class GigaChat3Detector(BaseFormatDetector):
+         Non-streaming parsing of complete model output.
+         Extracts tool calls and content from the full text.
+         """
+-        logger.debug(f"[GigaChat3] detect_and_parse: {text}")
++        logger.debug(f"[GigaChat3] detect_and_parse: {redact_value(text)}")
+         model_output = text
+         function_call = None
+         content = None
+@@ -104,7 +105,7 @@ class GigaChat3Detector(BaseFormatDetector):
+         """
+         if not new_text:
+             return StreamingParseResult()
+-        logger.debug(f"[GigaChat3] parse_streaming_increment: '{new_text}'")
++        logger.debug(f"[GigaChat3] parse_streaming_increment: '{redact_value(new_text)}'")
+         self._buffer += new_text
+         current_text = self._buffer
+         delta_text = new_text
+@@ -151,7 +152,7 @@ class GigaChat3Detector(BaseFormatDetector):
+                 return StreamingParseResult()
+             self.tool_name_sent = True
+             self.prev_tool_call_arr[0]["name"] = func_name
+-            logger.debug(f"[GigaChat3] Sending tool name: {func_name}")
++            logger.debug(f"[GigaChat3] Sending tool name: {redact_value(func_name)}")
+             calls.append(
+                 ToolCallItem(
+                     tool_index=0,
+@@ -170,7 +171,7 @@ class GigaChat3Detector(BaseFormatDetector):
+         else:
+             logger.warning(
+                 f"[GigaChat3] Arguments overlap mismatch. "
+-                f"prev='{prev_args[:50]}...' cur='{cur_args[:50]}...'"
++                f"prev='{redact_value(prev_args)}...' cur='{redact_value(cur_args)}...'"
+             )
+             return StreamingParseResult()
+         if not delta_args:
+@@ -181,7 +182,7 @@ class GigaChat3Detector(BaseFormatDetector):
+             self.prev_tool_call_arr[0]["arguments"] = args_dict
+         except json.JSONDecodeError:
+             self.prev_tool_call_arr[0]["arguments"] = {}
+-        logger.debug(f"[GigaChat3] Sending args delta: '{delta_args[:100]}...'")
++        logger.debug(f"[GigaChat3] Sending args delta: '{redact_value(delta_args)}...'")
+         calls.append(
+             ToolCallItem(
+                 tool_index=0,
+diff --git a/python/sglang/srt/function_call/gpt_oss_detector.py b/python/sglang/srt/function_call/gpt_oss_detector.py
+index b7234262f7c3..6a68352b936c 100644
+--- a/python/sglang/srt/function_call/gpt_oss_detector.py
++++ b/python/sglang/srt/function_call/gpt_oss_detector.py
+@@ -12,6 +12,7 @@ from sglang.srt.function_call.core_types import (
+     _GetInfoFunc,
+ )
+ from sglang.srt.parser.harmony_parser import HarmonyParser
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -205,7 +206,7 @@ class GptOssDetector(BaseFormatDetector):
+         match = self.tool_extract_pattern.search(content)
+ 
+         if not match:
+-            logger.debug(f"Could not extract tool call from: {content[:100]}")
++            logger.debug(f"Could not extract tool call from: {redact_value(content)}")
+             return None
+ 
+         full_function_name = match.group(1)
+@@ -220,7 +221,7 @@ class GptOssDetector(BaseFormatDetector):
+ 
+         # Check if tool exists
+         if function_name not in tool_indices:
+-            logger.debug(f"Function {function_name} not in available tools")
++            logger.debug(f"Function {redact_value(function_name)} not in available tools")
+             if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
+                 return None  # Skip unknown tools (default legacy behavior)
+ 
+diff --git a/python/sglang/srt/function_call/granite_toolcall_detector.py b/python/sglang/srt/function_call/granite_toolcall_detector.py
+index c4d84ba35c7d..6d188c45cbc5 100644
+--- a/python/sglang/srt/function_call/granite_toolcall_detector.py
++++ b/python/sglang/srt/function_call/granite_toolcall_detector.py
+@@ -32,6 +32,7 @@ from sglang.srt.function_call.utils import (
+     infer_type_from_json_schema,
+     safe_literal_eval,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -105,7 +106,7 @@ class GraniteToolCallDetector(BaseFormatDetector):
+                 if props or "properties" in schema:
+                     return props, schema
+                 return schema, schema
+-        logger.warning(f"Tool '{func_name}' is not defined in the tools list.")
++        logger.warning(f"Tool '{redact_value(func_name)}' is not defined in the tools list.")
+         return {}, {}
+ 
+     @staticmethod
+@@ -130,8 +131,8 @@ class GraniteToolCallDetector(BaseFormatDetector):
+         if name not in schema_map:
+             if schema_map != {}:
+                 logger.warning(
+-                    f"Parsed parameter '{name}' is not defined in the tool "
+-                    f"parameters for tool '{func_name}', directly returning the string value."
++                    f"Parsed parameter '{redact_value(name)}' is not defined in the tool "
++                    f"parameters for tool '{redact_value(func_name)}', directly returning the string value."
+                 )
+             return raw
+ 
+@@ -147,8 +148,8 @@ class GraniteToolCallDetector(BaseFormatDetector):
+                 return int(raw)
+             except Exception:
+                 logger.warning(
+-                    f"Parsed value '{raw}' of parameter '{name}' is not an integer in tool "
+-                    f"'{func_name}', degenerating to string."
++                    f"Parsed value '{redact_value(raw)}' of parameter '{redact_value(name)}' is not an integer in tool "
++                    f"'{redact_value(func_name)}', degenerating to string."
+                 )
+                 return raw
+ 
+@@ -161,8 +162,8 @@ class GraniteToolCallDetector(BaseFormatDetector):
+                 return number
+             except Exception:
+                 logger.warning(
+-                    f"Parsed value '{raw}' of parameter '{name}' is not a float in tool "
+-                    f"'{func_name}', degenerating to string."
++                    f"Parsed value '{redact_value(raw)}' of parameter '{redact_value(name)}' is not a float in tool "
++                    f"'{redact_value(func_name)}', degenerating to string."
+                 )
+                 return raw
+ 
+@@ -170,7 +171,7 @@ class GraniteToolCallDetector(BaseFormatDetector):
+             lowered = raw.lower()
+             if lowered not in ("true", "false"):
+                 logger.warning(
+-                    f"Parsed value '{lowered}' of parameter '{name}' is not a boolean (`true` or `false`) in tool '{func_name}', degenerating to false."
++                    f"Parsed value '{lowered}' of parameter '{redact_value(name)}' is not a boolean (`true` or `false`) in tool '{redact_value(func_name)}', degenerating to false."
+                 )
+             return lowered == "true"
+ 
+@@ -179,14 +180,14 @@ class GraniteToolCallDetector(BaseFormatDetector):
+                 return json.loads(raw)
+             except Exception:
+                 logger.warning(
+-                    f"Parsed value '{raw}' of parameter '{name}' cannot be parsed with json.loads in tool "
+-                    f"'{func_name}', will try other methods to parse it."
++                    f"Parsed value '{redact_value(raw)}' of parameter '{redact_value(name)}' cannot be parsed with json.loads in tool "
++                    f"'{redact_value(func_name)}', will try other methods to parse it."
+                 )
+         try:
+             return safe_literal_eval(raw)
+         except Exception:
+             logger.warning(
+-                f"Parsed value '{raw}' of parameter '{name}' cannot be converted via Python `ast.literal_eval()` in tool '{func_name}', degenerating to string."
++                f"Parsed value '{redact_value(raw)}' of parameter '{redact_value(name)}' cannot be converted via Python `ast.literal_eval()` in tool '{redact_value(func_name)}', degenerating to string."
+             )
+             return raw
+ 
+diff --git a/python/sglang/srt/function_call/hunyuan_detector.py b/python/sglang/srt/function_call/hunyuan_detector.py
+index 145d8ebfe2dc..3ea327f09c5d 100644
+--- a/python/sglang/srt/function_call/hunyuan_detector.py
++++ b/python/sglang/srt/function_call/hunyuan_detector.py
+@@ -13,6 +13,7 @@ from sglang.srt.function_call.core_types import (
+     _GetInfoFunc,
+ )
+ from sglang.srt.function_call.utils import get_schema_properties
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -321,7 +322,7 @@ class HunyuanDetector(BaseFormatDetector):
+                 function_name = function_name.strip()
+                 if function_name not in tool_indices and not forward_unknown:
+                     logger.warning(
+-                        "Model attempted to call undefined function: %s", function_name
++                        "Model attempted to call undefined function: %s", redact_value(function_name)
+                     )
+                     continue
+ 
+@@ -425,7 +426,7 @@ class HunyuanDetector(BaseFormatDetector):
+                     and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get()
+                 ):
+                     logger.warning(
+-                        "Model attempted to call undefined function: %s", tool_name
++                        "Model attempted to call undefined function: %s", redact_value(tool_name)
+                     )
+ 
+                 self._streaming_tool_name = tool_name
+diff --git a/python/sglang/srt/function_call/inkling_detector.py b/python/sglang/srt/function_call/inkling_detector.py
+index b453ca06c5e8..8e6f116e2558 100644
+--- a/python/sglang/srt/function_call/inkling_detector.py
++++ b/python/sglang/srt/function_call/inkling_detector.py
+@@ -21,6 +21,7 @@ from sglang.srt.parser.inkling_tokenizer import (
+     INKLING_SPECIAL_TOKEN_IDS,
+     MESSAGE_MODEL,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -300,7 +301,7 @@ class InklingDetector(BaseFormatDetector):
+         name = payload.get("name")
+         args = payload.get("args")
+         if not isinstance(name, str) or not isinstance(args, Mapping):
+-            logger.warning("Invalid Inkling tool call payload: %s", payload)
++            logger.warning("Invalid Inkling tool call payload: %s", redact_value(payload))
+             return None
+ 
+         if not hasattr(self, "_tool_indices"):
+@@ -310,7 +311,7 @@ class InklingDetector(BaseFormatDetector):
+             # the harness sees a structured tool_call, returns a tool error, and
+             # the model can self-correct — instead of the serialized invocation
+             # degrading into terminal answer text.
+-            logger.warning("Surfacing Inkling call to undeclared tool: %s", name)
++            logger.warning("Surfacing Inkling call to undeclared tool: %s", redact_value(name))
+ 
+         return ToolCallItem(
+             tool_index=call_index,
+diff --git a/python/sglang/srt/function_call/internlm_detector.py b/python/sglang/srt/function_call/internlm_detector.py
+index 1889d4c8f8b8..2ea4a30123ea 100644
+--- a/python/sglang/srt/function_call/internlm_detector.py
++++ b/python/sglang/srt/function_call/internlm_detector.py
+@@ -14,6 +14,7 @@ from sglang.srt.function_call.core_types import (
+     ToolCallItem,
+     _GetInfoFunc,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -112,15 +113,15 @@ class InternlmDetector(BaseFormatDetector):
+                         parameters = {}
+ 
+                     logger.info(
+-                        f"[InternLM Tool Call] Parsed tool call #{idx + 1}: name={name}, "
+-                        f"parameters={json.dumps(parameters, ensure_ascii=False)}"
++                        f"[InternLM Tool Call] Parsed tool call #{idx + 1}: name={redact_value(name)}, "
++                        f"parameters={redact_value(json.dumps(parameters, ensure_ascii=False))}"
+                     )
+ 
+                     # Validate tool name
+                     if not (name and name in tool_indices):
+                         logger.warning(
+-                            f"[InternLM Tool Call] Model attempted to call undefined function: {name}, "
+-                            f"available_tools={list(tool_indices.keys())}"
++                            f"[InternLM Tool Call] Model attempted to call undefined function: {redact_value(name)}, "
++                            f"available_tools={redact_value(list(tool_indices.keys()))}"
+                         )
+                         if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
+                             continue  # Skip this tool call
+diff --git a/python/sglang/srt/function_call/k2_v3_detector.py b/python/sglang/srt/function_call/k2_v3_detector.py
+index 222e2002a6a9..1659cce262b3 100644
+--- a/python/sglang/srt/function_call/k2_v3_detector.py
++++ b/python/sglang/srt/function_call/k2_v3_detector.py
+@@ -20,6 +20,7 @@ from sglang.srt.function_call.utils import (
+     get_schema_properties,
+     infer_type_from_json_schema,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -446,7 +447,7 @@ class K2V3Detector(BaseFormatDetector):
+         items: list[ToolCallItem] = []
+         for name, arguments in parsed:
+             if name not in known_names and not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
+-                logger.warning("Model attempted to call undefined function: %s", name)
++                logger.warning("Model attempted to call undefined function: %s", redact_value(name))
+                 continue
+             items.append(
+                 ToolCallItem(
+diff --git a/python/sglang/srt/function_call/kimik2_detector.py b/python/sglang/srt/function_call/kimik2_detector.py
+index e312791e1763..f04c62df63bf 100644
+--- a/python/sglang/srt/function_call/kimik2_detector.py
++++ b/python/sglang/srt/function_call/kimik2_detector.py
+@@ -16,6 +16,7 @@ from sglang.srt.function_call.core_types import (
+     _GetInfoFunc,
+ )
+ from sglang.srt.function_call.utils import get_schema_properties
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -169,7 +170,7 @@ class KimiK2Detector(BaseFormatDetector):
+         try:
+             function_call_tuples = self.tool_call_regex.findall(text)
+ 
+-            logger.debug("function_call_tuples: %s", function_call_tuples)
++            logger.debug("function_call_tuples: %s", redact_value(function_call_tuples))
+ 
+             tool_calls = []
+             # ``tool_index`` is the per-response 0-based position of the call
+@@ -186,7 +187,7 @@ class KimiK2Detector(BaseFormatDetector):
+                 if function_name is None:
+                     continue
+ 
+-                logger.debug(f"function_name {function_name}")
++                logger.debug(f"function_name {redact_value(function_name)}")
+ 
+                 tool_calls.append(
+                     ToolCallItem(
+diff --git a/python/sglang/srt/function_call/lfm2_detector.py b/python/sglang/srt/function_call/lfm2_detector.py
+index 26cf3ca03094..7c7ff9636a84 100644
+--- a/python/sglang/srt/function_call/lfm2_detector.py
++++ b/python/sglang/srt/function_call/lfm2_detector.py
+@@ -34,6 +34,7 @@ from sglang.srt.function_call.core_types import (
+     _GetInfoFunc,
+ )
+ from sglang.srt.function_call.utils import safe_ast_parse
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -557,7 +558,7 @@ class Lfm2Detector(BaseFormatDetector):
+         # Validate that the function exists in the tools
+         if function_name not in tool_indices:
+             logger.warning(
+-                f"Model attempted to call undefined function: {function_name}"
++                f"Model attempted to call undefined function: {redact_value(function_name)}"
+             )
+             if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
+                 return None  # Skip unknown tools (default legacy behavior)
+@@ -567,7 +568,7 @@ class Lfm2Detector(BaseFormatDetector):
+             # values used to be dropped silently, emitting a
+             # successful-looking call with arguments missing. Reject
+             # instead (parseable sibling calls are kept).
+-            logger.warning(f"Tool call {function_name} has positional arguments")
++            logger.warning(f"Tool call {redact_value(function_name)} has positional arguments")
+             return None
+ 
+         # Parse arguments
+@@ -591,7 +592,7 @@ class Lfm2Detector(BaseFormatDetector):
+             try:
+                 arguments[keyword.arg] = self._get_parameter_value(keyword.value)
+             except ValueError as e:
+-                logger.warning(f"Failed to parse argument {keyword.arg}: {e}")
++                logger.warning(f"Failed to parse argument {redact_value(keyword.arg)}: {e}")
+                 return None
+ 
+         if restore_reserved_kwarg:
+@@ -605,7 +606,7 @@ class Lfm2Detector(BaseFormatDetector):
+             # which is not valid JSON for downstream clients.
+             parameters = json.dumps(arguments, ensure_ascii=False, allow_nan=False)
+         except (ValueError, TypeError) as e:
+-            logger.warning(f"Arguments of {function_name} are not valid JSON: {e}")
++            logger.warning(f"Arguments of {redact_value(function_name)} are not valid JSON: {e}")
+             return None
+ 
+         return ToolCallItem(
+@@ -745,7 +746,7 @@ class Lfm2Detector(BaseFormatDetector):
+                 return calls
+             # If JSON parsing failed but it looked like JSON, log the error
+             if error:
+-                logger.debug(f"JSON parsing failed: {error}, trying Pythonic format")
++                logger.debug("JSON parsing failed, trying Pythonic format")
+ 
+         # Try Pythonic format
+         calls, error = self._parse_pythonic_content(content, tools)
+@@ -753,7 +754,7 @@ class Lfm2Detector(BaseFormatDetector):
+             return calls
+ 
+         if error:
+-            logger.warning(f"Failed to parse tool calls: {error}")
++            logger.warning("Failed to parse tool calls")
+ 
+         return []
+ 
+diff --git a/python/sglang/srt/function_call/mimo_detector.py b/python/sglang/srt/function_call/mimo_detector.py
+index 1af745c82d88..7ae6f49d85f3 100644
+--- a/python/sglang/srt/function_call/mimo_detector.py
++++ b/python/sglang/srt/function_call/mimo_detector.py
+@@ -26,6 +26,7 @@ from sglang.srt.function_call.utils import (
+     get_schema_properties,
+     safe_literal_eval,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -71,9 +72,9 @@ def _convert_param_value(
+             logger.warning(
+                 "Parsed value '%s' of parameter '%s' is not an "
+                 "integer in tool '%s', degenerating to string.",
+-                param_value,
+-                param_name,
+-                func_name,
++                redact_value(param_value),
++                redact_value(param_name),
++                redact_value(func_name),
+             )
+             return param_value
+     elif param_type.startswith("num") or param_type.startswith("float"):
+@@ -88,9 +89,9 @@ def _convert_param_value(
+             logger.warning(
+                 "Parsed value '%s' of parameter '%s' is not a float "
+                 "in tool '%s', degenerating to string.",
+-                param_value,
+-                param_name,
+-                func_name,
++                redact_value(param_value),
++                redact_value(param_name),
++                redact_value(func_name),
+             )
+             return param_value
+     elif param_type in ["boolean", "bool", "binary"]:
+@@ -100,9 +101,9 @@ def _convert_param_value(
+                 "Parsed value '%s' of parameter '%s' is not a boolean "
+                 "(`true` or `false`) in tool '%s', degenerating to "
+                 "false.",
+-                param_value,
+-                param_name,
+-                func_name,
++                redact_value(param_value),
++                redact_value(param_name),
++                redact_value(func_name),
+             )
+         return param_value == "true"
+     else:
+@@ -119,9 +120,9 @@ def _convert_param_value(
+                     "Parsed value '%s' of parameter '%s' cannot be "
+                     "parsed with json.loads in tool '%s', will try "
+                     "other methods to parse it.",
+-                    param_value,
+-                    param_name,
+-                    func_name,
++                    redact_value(param_value),
++                    redact_value(param_name),
++                    redact_value(func_name),
+                 )
+         try:
+             param_value = safe_literal_eval(param_value)
+@@ -130,9 +131,9 @@ def _convert_param_value(
+                 "Parsed value '%s' of parameter '%s' cannot be "
+                 "converted via Python `ast.literal_eval()` in tool "
+                 "'%s', degenerating to string.",
+-                param_value,
+-                param_name,
+-                func_name,
++                redact_value(param_value),
++                redact_value(param_name),
++                redact_value(func_name),
+             )
+         return param_value
+ 
+@@ -183,7 +184,7 @@ class MiMoDetector(BaseFormatDetector):
+                 func_name = parsed.get("name")
+                 if func_name not in tool_indices:
+                     # Unknown function
+-                    logger.warning(f"Unknown function: {func_name}")
++                    logger.warning(f"Unknown function: {redact_value(func_name)}")
+                     if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
+                         # Return tool call block as normal text
+                         normal_text += text[last_end : match.end()]
+diff --git a/python/sglang/srt/function_call/minicpm5_detector.py b/python/sglang/srt/function_call/minicpm5_detector.py
+index c28f77a76bf3..c46602ae21c6 100644
+--- a/python/sglang/srt/function_call/minicpm5_detector.py
++++ b/python/sglang/srt/function_call/minicpm5_detector.py
+@@ -13,6 +13,7 @@ from sglang.srt.function_call.utils import (
+     infer_type_from_json_schema,
+     safe_literal_eval,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -162,16 +163,16 @@ def _parse_function_block(
+             if key in arguments:
+                 logger.warning(
+                     "Ignoring duplicate param '%s' in tool call '%s'",
+-                    key,
+-                    func_name,
++                    redact_value(key),
++                    redact_value(func_name),
+                 )
+                 continue
+ 
+             if props and key not in props and key not in required:
+                 logger.warning(
+                     "Ignoring unknown param '%s' in tool call '%s'",
+-                    key,
+-                    func_name,
++                    redact_value(key),
++                    redact_value(func_name),
+                 )
+                 continue
+ 
+@@ -182,7 +183,7 @@ def _parse_function_block(
+         if text.startswith(PARAM_OPEN, pos_in_body):
+             logger.warning(
+                 "Ignoring param without name in tool call '%s'",
+-                func_name,
++                redact_value(func_name),
+             )
+             close = text.find(PARAM_CLOSE, pos_in_body, body_end)
+             if close == -1:
+@@ -194,7 +195,7 @@ def _parse_function_block(
+ 
+     if not required.issubset(arguments):
+         logger.warning(
+-            "Dropped tool call '%s' due to missing required params", func_name
++            "Dropped tool call '%s' due to missing required params", redact_value(func_name)
+         )
+         return None, end_pos, True
+     return {"name": func_name, "parameters": arguments}, end_pos, True
+@@ -261,7 +262,7 @@ class MiniCPM5Detector(BaseFormatDetector):
+ 
+             return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
+         except Exception as e:
+-            logger.error("Error in detect_and_parse: %s", e)
++            logger.error("Error in detect_and_parse: %s", type(e).__name__)
+             return StreamingParseResult(normal_text=text)
+ 
+     def parse_streaming_increment(
+diff --git a/python/sglang/srt/function_call/minimax_m2.py b/python/sglang/srt/function_call/minimax_m2.py
+index 549f4c55deb8..6ccc28ebf9fe 100644
+--- a/python/sglang/srt/function_call/minimax_m2.py
++++ b/python/sglang/srt/function_call/minimax_m2.py
+@@ -14,6 +14,7 @@ from sglang.srt.function_call.utils import (
+     extract_types_from_schema,
+     get_schema_properties,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -219,7 +220,7 @@ class MinimaxM2Detector(BaseFormatDetector):
+                             self.tool_call_function_end_token, function_match.end()
+                         )
+                         if invoke_end != -1:
+-                            logger.warning(f"Invalid function name: {function_name}")
++                            logger.warning(f"Invalid function name: {redact_value(function_name)}")
+                             self._buf = self._buf[
+                                 invoke_end + len(self.tool_call_function_end_token) :
+                             ]
+diff --git a/python/sglang/srt/function_call/minimax_m3.py b/python/sglang/srt/function_call/minimax_m3.py
+index 4b998a72bbb7..53c94feb827d 100644
+--- a/python/sglang/srt/function_call/minimax_m3.py
++++ b/python/sglang/srt/function_call/minimax_m3.py
+@@ -11,6 +11,7 @@ from sglang.srt.function_call.core_types import (
+     _GetInfoFunc,
+ )
+ from sglang.srt.function_call.utils import get_schema_properties
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -157,7 +158,7 @@ class MinimaxM3Detector(BaseFormatDetector):
+                     call.tool_index = len(results)
+                     results.append(call)
+             except Exception:
+-                logger.warning("invalid tool call for %s dropped", func_name)
++                logger.warning("invalid tool call for %s dropped", redact_value(func_name))
+         return results
+ 
+     def parse_streaming_increment(
+diff --git a/python/sglang/srt/function_call/mistral_detector.py b/python/sglang/srt/function_call/mistral_detector.py
+index c56a7bca761b..45c5d6e31626 100644
+--- a/python/sglang/srt/function_call/mistral_detector.py
++++ b/python/sglang/srt/function_call/mistral_detector.py
+@@ -12,6 +12,7 @@ from sglang.srt.function_call.core_types import (
+     _GetInfoFunc,
+ )
+ from sglang.srt.function_call.utils import _is_complete_json
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -88,7 +89,7 @@ class MistralDetector(BaseFormatDetector):
+                 calls = self.parse_base_json(function_call_arr, tools)
+             except json.JSONDecodeError as e:
+                 logger.warning(
+-                    f"Failed to parse JSON part: {json_array_str}, JSON parse error: {str(e)}"
++                    f"Failed to parse JSON part: {redact_value(json_array_str)}, JSON parse error: {str(e)}"
+                 )
+             json_pos = tool_part.find(json_array_str) if json_array_str else -1
+             trailing_text = (
+diff --git a/python/sglang/srt/function_call/muse_glimmer_detector.py b/python/sglang/srt/function_call/muse_glimmer_detector.py
+index 9fb1908f1897..0e0696e264fa 100644
+--- a/python/sglang/srt/function_call/muse_glimmer_detector.py
++++ b/python/sglang/srt/function_call/muse_glimmer_detector.py
+@@ -27,6 +27,7 @@ from sglang.srt.function_call.muse_glimmer_format import (
+     has_atem_markers,
+     partial_marker_len,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -93,7 +94,7 @@ class MuseGlimmerDetector(BaseFormatDetector):
+         """Build one ToolCallItem, honoring the unknown-tool policy."""
+         name = _normalize_name(name, registered)
+         if name not in registered:
+-            logger.warning("Model attempted to call undefined function: %s", name)
++            logger.warning("Model attempted to call undefined function: %s", redact_value(name))
+             if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
+                 return None
+         self.current_tool_id += 1
+diff --git a/python/sglang/srt/function_call/pythonic_detector.py b/python/sglang/srt/function_call/pythonic_detector.py
+index c17c443438da..ca7449aa2584 100644
+--- a/python/sglang/srt/function_call/pythonic_detector.py
++++ b/python/sglang/srt/function_call/pythonic_detector.py
+@@ -13,6 +13,7 @@ from sglang.srt.function_call.core_types import (
+     _GetInfoFunc,
+ )
+ from sglang.srt.function_call.utils import safe_ast_parse
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -90,7 +91,7 @@ class PythonicDetector(BaseFormatDetector):
+                 # Validate that the function exists in the tools
+                 if function_name not in tool_indices:
+                     logger.warning(
+-                        f"Model attempted to call undefined function: {function_name}"
++                        f"Model attempted to call undefined function: {redact_value(function_name)}"
+                     )
+                     if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
+                         continue  # Skip unknown tools (default legacy behavior)
+@@ -111,7 +112,7 @@ class PythonicDetector(BaseFormatDetector):
+                         arguments, ensure_ascii=False, allow_nan=False
+                     )
+                 except (ValueError, TypeError) as e:
+-                    logger.warning(f"Skipping tool call {function_name}: {e}")
++                    logger.warning(f"Skipping tool call {redact_value(function_name)}: {e}")
+                     continue
+                 calls.append(
+                     ToolCallItem(
+diff --git a/python/sglang/srt/function_call/qwen25_detector.py b/python/sglang/srt/function_call/qwen25_detector.py
+index 8ee447c34cbc..9fb68dc9d58c 100644
+--- a/python/sglang/srt/function_call/qwen25_detector.py
++++ b/python/sglang/srt/function_call/qwen25_detector.py
+@@ -10,6 +10,7 @@ from sglang.srt.function_call.core_types import (
+     StructureInfo,
+     _GetInfoFunc,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -67,7 +68,7 @@ class Qwen25Detector(BaseFormatDetector):
+                 calls.extend(self.parse_base_json(parsed_call, tools))
+             except json.JSONDecodeError as e:
+                 logger.warning(
+-                    f"Failed to parse JSON part: {match_result}, JSON parse error: {str(e)}"
++                    f"Failed to parse JSON part: {redact_value(match_result)}, JSON parse error: {str(e)}"
+                 )
+                 continue
+         return StreamingParseResult(normal_text=normal_text, calls=calls)
+diff --git a/python/sglang/srt/function_call/qwen4_detector.py b/python/sglang/srt/function_call/qwen4_detector.py
+index 1dda86b0d31f..97702cfc62d4 100644
+--- a/python/sglang/srt/function_call/qwen4_detector.py
++++ b/python/sglang/srt/function_call/qwen4_detector.py
+@@ -998,7 +998,7 @@ class Qwen4Detector(BaseFormatDetector):
+                 self.streamed_args_for_tool.append(item.parameters)
+                 return item
+         # Serving logs the error with its request when it raises it.
+-        logger.debug("%s; the block is dropped", error)
++        logger.debug("A tool call block is dropped: %s", type(error).__name__)
+         self.parse_error = self.parse_error or error
+         return None
+ 
+diff --git a/python/sglang/srt/function_call/step3_detector.py b/python/sglang/srt/function_call/step3_detector.py
+index fa4122ea3def..e2da4d0a7797 100644
+--- a/python/sglang/srt/function_call/step3_detector.py
++++ b/python/sglang/srt/function_call/step3_detector.py
+@@ -14,6 +14,7 @@ from sglang.srt.function_call.utils import (
+     get_schema_properties,
+     safe_literal_eval,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -307,7 +308,7 @@ class Step3Detector(BaseFormatDetector):
+                     )
+                 else:
+                     # Invalid function name
+-                    logger.warning(f"Invalid function name: {func_name}")
++                    logger.warning(f"Invalid function name: {redact_value(func_name)}")
+                     self._reset_streaming_state()
+                     return StreamingParseResult(calls=calls)
+             else:
+diff --git a/python/sglang/srt/function_call/xing4_0_detector.py b/python/sglang/srt/function_call/xing4_0_detector.py
+index 0a9584c0b79d..dd43aa089c3b 100644
+--- a/python/sglang/srt/function_call/xing4_0_detector.py
++++ b/python/sglang/srt/function_call/xing4_0_detector.py
+@@ -23,6 +23,7 @@ from sglang.srt.function_call.core_types import (
+     ToolCallItem,
+     _GetInfoFunc,
+ )
++from sglang.srt.utils.log_redaction import redacted_traceback, redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -201,7 +202,7 @@ class Xing4_0Detector(BaseFormatDetector):
+                     continue
+                 if tool_name not in tool_indices:
+                     logger.warning(
+-                        "Model attempted to call undefined function: %s", tool_name
++                        "Model attempted to call undefined function: %s", redact_value(tool_name)
+                     )
+                     if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
+                         continue
+@@ -212,8 +213,10 @@ class Xing4_0Detector(BaseFormatDetector):
+                         parameters=json.dumps(arguments, ensure_ascii=False),
+                     )
+                 )
+-        except Exception:
+-            logger.exception("Xing4_0Detector: failed to parse tool calls")
++        except Exception as e:
++            logger.error(
++                "Xing4_0Detector: failed to parse tool calls\n%s", redacted_traceback(e)
++            )
+             return StreamingParseResult(normal_text=text)
+ 
+         return StreamingParseResult(normal_text=normal_text, calls=calls)
+diff --git a/python/sglang/srt/function_call/zyphra_xml_detector.py b/python/sglang/srt/function_call/zyphra_xml_detector.py
+index 19bd0f49c648..bb74a9537d29 100644
+--- a/python/sglang/srt/function_call/zyphra_xml_detector.py
++++ b/python/sglang/srt/function_call/zyphra_xml_detector.py
+@@ -14,6 +14,7 @@ from sglang.srt.entrypoints.openai.protocol import Tool
+ from sglang.srt.environ import ToolStrictLevel, envs
+ from sglang.srt.function_call.core_types import StreamingParseResult, ToolCallItem
+ from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -418,7 +419,7 @@ class ZyphraXmlDetector(Qwen3CoderDetector):
+             if _validate_tool_call(call, tools):
+                 calls.append(call)
+             else:
+-                logger.warning("Dropping undeclared or invalid tool call: %s", name)
++                logger.warning("Dropping undeclared or invalid tool call: %s", redact_value(name))
+         return calls if pos else None
+ 
+     def _parse(
+diff --git a/python/sglang/srt/managers/mm_schedule.py b/python/sglang/srt/managers/mm_schedule.py
+index a73e97ee6758..88a5016b4bd8 100644
+--- a/python/sglang/srt/managers/mm_schedule.py
++++ b/python/sglang/srt/managers/mm_schedule.py
+@@ -14,6 +14,7 @@ from sglang.srt.multimodal.transport.cuda_ipc import BORROW_CUDA_IPC_FEATURE_KEY
+ from sglang.srt.runtime_context import get_schedule
+ from sglang.srt.utils import is_hip, is_npu, is_xpu
+ from sglang.srt.utils.async_probe import maybe_assert_sum
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -232,7 +233,7 @@ def _discard_mismatched_cached_embedding(
+     logger.warning(
+         "Discarding cached multimodal embedding due to a token-count mismatch: "
+         "cache_key=%s, expected_tokens=%d, cached_tokens=%d. Recomputing embedding.",
+-        cache_key,
++        redact_value(cache_key),
+         expected_token_count,
+         cached_token_count,
+     )
+diff --git a/python/sglang/srt/managers/req.py b/python/sglang/srt/managers/req.py
+index 55dfb77be9d9..766e230c545e 100644
+--- a/python/sglang/srt/managers/req.py
++++ b/python/sglang/srt/managers/req.py
+@@ -87,6 +87,7 @@ from sglang.srt.utils.weight_versions import (
+     WeightVersionSpans,
+     truncate_weight_version_events,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.dllm.config import DllmConfig
+@@ -1399,7 +1400,7 @@ class Req(ReqDllmMixin):
+                         logger.warning(
+                             "req %s: invalid stop_regex %r (%s); aborting the request",
+                             self.rid,
+-                            stop_regex_str,
++                            redact_value(stop_regex_str),
+                             e,
+                         )
+                         self.finished_reason = FINISH_ABORT(
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 8af2c2a6d07f..787ba73af833 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -480,6 +480,7 @@ from sglang.srt.utils.foundry_adapter import activate_foundry, get_foundry_adapt
+ from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
+ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+ from sglang.srt.utils.weight_versions import record_weight_version_events
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ if is_mps():
+     CudaStreamContext = nullcontext
+@@ -2900,7 +2901,7 @@ class Scheduler(
+                     f"rank {rank}: {rank_errors[rank]}" for rank in failed_ranks
+                 )
+                 error_msg = f"Multimodal feature reconstruction failed ({details})"
+-                logger.error(error_msg)
++                logger.error(f"Multimodal feature reconstruction failed on ranks {failed_ranks}")
+                 if isinstance(
+                     tokenized_req.mm_inputs,
+                     (MultimodalInputs, MultimodalProcessorOutput),
+@@ -4001,7 +4002,7 @@ class Scheduler(
+                 filler_seed=recv_req.filler_seed,
+             )
+             req.tokenizer = self.tokenizer
+-            req.set_finish_with_abort(error_msg)
++            req.set_finish_with_abort(error_msg, log_msg="Invalid request: session unavailable")
+             self.init_req_max_new_tokens(req)
+             self._add_request_to_queue(req)
+             return
+@@ -4016,6 +4017,7 @@ class Scheduler(
+                 mm_input_error,
+                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                 err_type="InternalServerError",
++                log_msg="Multimodal input processing failed",
+             )
+             self.init_req_max_new_tokens(req)
+             self._add_request_to_queue(req)
+@@ -4806,6 +4808,7 @@ class Scheduler(
+                 mm_input_error,
+                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                 err_type="InternalServerError",
++                log_msg="Multimodal input processing failed",
+             )
+             self._add_request_to_queue(req)
+             return
+@@ -7369,7 +7372,7 @@ class Scheduler(
+ 
+     def handle_rpc_request(self, recv_req: RpcReqInput):
+         logger.info(
+-            f"handle_rpc_request: {recv_req.method}, param: {recv_req.parameters}"
++            f"handle_rpc_request: {recv_req.method}, param: {redact_value(recv_req.parameters)}"
+         )
+ 
+         error = None
+diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+index c571573e2a43..6055d9ab4191 100644
+--- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
++++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+@@ -969,7 +969,7 @@ class SchedulerBatchResultProcessor:
+                 # grammar. This can happen if the grammar is not set correctly or the
+                 # token is invalid.
+                 logger.error(
+-                    f"Grammar accept_token failed for req {req.rid} with token {next_token_id}: {e}"
++                    f"Grammar accept_token failed for req {req.rid}: {type(e).__name__}"
+                 )
+                 req.request_finish(
+                     FINISH_ABORT(
+@@ -1090,8 +1090,7 @@ class SchedulerBatchResultProcessor:
+             # accept_token raises ValueError if the token is not in the grammar
+             # (misconfigured grammar or invalid token); abort the request.
+             logger.error(
+-                f"Grammar accept_token failed for req {req.rid} with token "
+-                f"{tokens}: {e}"
++                f"Grammar accept_token failed for req {req.rid}: {type(e).__name__}"
+             )
+             req.request_finish(
+                 FINISH_ABORT(
+diff --git a/python/sglang/srt/managers/scheduler_components/request_receiver.py b/python/sglang/srt/managers/scheduler_components/request_receiver.py
+index be65baaaaea6..8370f38bea9b 100644
+--- a/python/sglang/srt/managers/scheduler_components/request_receiver.py
++++ b/python/sglang/srt/managers/scheduler_components/request_receiver.py
+@@ -60,6 +60,7 @@ from sglang.srt.utils import (
+     broadcast_pyobj,
+     point_to_point_pyobj,
+ )
++from sglang.srt.utils.log_redaction import redacted_traceback
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.configs.model_config import ModelConfig
+@@ -350,10 +351,11 @@ class SchedulerRequestReceiver:
+                     req.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)
+                 ):
+                     self.mm_input_validator(req.mm_inputs)
+-            except Exception:
+-                logger.exception(
+-                    "Failed to prepare multimodal features for rid=%s",
++            except Exception as e:
++                logger.error(
++                    "Failed to prepare multimodal features for rid=%s\n%s",
+                     req.rid,
++                    redacted_traceback(e),
+                 )
+                 discard_shm_features(req)
+                 failed[index] = 1
+diff --git a/python/sglang/srt/multimodal/processors/mimo_audio.py b/python/sglang/srt/multimodal/processors/mimo_audio.py
+index 16517dad9fdc..5bc63e610b86 100644
+--- a/python/sglang/srt/multimodal/processors/mimo_audio.py
++++ b/python/sglang/srt/multimodal/processors/mimo_audio.py
+@@ -196,14 +196,14 @@ class MiMoAudioPipeline:
+                         if dl_elapsed_ms > 1000.0:
+                             logger.warning(
+                                 f"Slow audio download: {dl_elapsed_ms:.2f}ms, "
+-                                f"size={len(content) / 1024:.1f}KB, url={audio}"
++                                f"size={len(content) / 1024:.1f}KB"
+                             )
+                         file = io.BytesIO(content)
+                     except Exception as e:
+                         dl_elapsed_ms = (time.perf_counter() - dl_start) * 1000
+                         logger.error(
+                             f"Failed to download audio: {dl_elapsed_ms:.2f}ms, "
+-                            f"error={type(e).__name__}: {e}, url={audio}"
++                            f"error={type(e).__name__}"
+                         )
+                         raise
+                 elif audio.startswith("file://"):
+@@ -219,16 +219,8 @@ class MiMoAudioPipeline:
+             try:
+                 samples = AudioDecoder(file).get_all_samples()
+             except RuntimeError as e:
+-                audio_source = (
+-                    audio
+-                    if isinstance(audio, str)
+-                    and (audio.startswith("http://") or audio.startswith("https://"))
+-                    else "<bytes or base64>"
+-                )
+-                logger.error(f"Failed to decode audio: {e}, source={audio_source}")
+-                raise ValueError(
+-                    f"Invalid audio format: source={audio_source}, detail={e}"
+-                ) from e
++                logger.error(f"Failed to decode audio: {type(e).__name__}")
++                raise ValueError("Invalid audio format") from None
+             waveform = samples.data
+             original_sr = samples.sample_rate
+ 
+diff --git a/python/sglang/srt/parser/deepseek_recipe_output.py b/python/sglang/srt/parser/deepseek_recipe_output.py
+index b95fa4a9716d..abac224c3edc 100644
+--- a/python/sglang/srt/parser/deepseek_recipe_output.py
++++ b/python/sglang/srt/parser/deepseek_recipe_output.py
+@@ -17,6 +17,7 @@ from sglang.srt.parser.deepseek_recipe_renderer import (
+     DeepSeekRecipe,
+     load_deepseek_recipe,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -248,7 +249,7 @@ class DeepSeekRecipeOutputParser:
+             # No callable name is `tool_choice: none`, which drops calls by design.
+             elif self._callable_names:
+                 logger.warning(
+-                    "Model attempted to call undefined function: %s", call.name
++                    "Model attempted to call undefined function: %s", redact_value(call.name)
+                 )
+             self._call_indices[call.index] = index
+         index = self._call_indices[call.index]
+diff --git a/python/sglang/srt/parser/inkling_output.py b/python/sglang/srt/parser/inkling_output.py
+index 2a2b217b7d65..e254ab1aa466 100644
+--- a/python/sglang/srt/parser/inkling_output.py
++++ b/python/sglang/srt/parser/inkling_output.py
+@@ -9,6 +9,7 @@ from typing import Any
+ import msgspec
+ 
+ from sglang.srt.parser.inkling_renderer import load_tml_renderers
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -254,7 +255,7 @@ class InklingOutputParser:
+         chat = self._tml.chat
+         content = message.content
+         if message.author.kind != chat.AuthorKind.Model:
+-            logger.debug("Dropping non-model Inkling output message: %r", message)
++            logger.debug("Dropping non-model Inkling output message: %r", redact_value(message))
+         elif isinstance(content, (chat.Text, chat.Thinking)):
+             if content.text.startswith(self._streamed):
+                 self._emit_text(
+diff --git a/python/sglang/srt/parser/response_template.py b/python/sglang/srt/parser/response_template.py
+index 6629adda5640..4bf1782766aa 100644
+--- a/python/sglang/srt/parser/response_template.py
++++ b/python/sglang/srt/parser/response_template.py
+@@ -51,6 +51,7 @@ from sglang.srt.parser.chat_parsing.response_templates import (
+     ResponseTemplateField,
+     load_response_template,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -540,7 +541,7 @@ class ResponseTemplateStreamAdapter:
+             return value
+         value = value[_RAW_MEMBERS_KEY]
+         if not isinstance(value, list):
+-            logger.warning("response_template: malformed tool call value: %r", value)
++            logger.warning("response_template: malformed tool call value: %r", redact_value(value))
+             return []
+         json_values = _json_valued(self._template.fields[_TOOL_FIELD])
+         members = []
+@@ -842,15 +843,15 @@ class ResponseTemplateToolDetector(BaseFormatDetector):
+             name = function["name"]
+             arguments = function["arguments"]
+         except (TypeError, KeyError):
+-            logger.warning("response_template: malformed tool call value: %r", value)
++            logger.warning("response_template: malformed tool call value: %r", redact_value(value))
+             return None
+ 
+         if not isinstance(name, str):
+-            logger.warning("response_template: malformed tool name: %r", name)
++            logger.warning("response_template: malformed tool name: %r", redact_value(name))
+             return None
+ 
+         if name not in tool_indices:
+-            logger.warning("Model attempted to call undefined function: %s", name)
++            logger.warning("Model attempted to call undefined function: %s", redact_value(name))
+             if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
+                 return None
+ 
+diff --git a/python/sglang/srt/rust_server/server.py b/python/sglang/srt/rust_server/server.py
+index f220cd4be8b7..963e635c55a0 100644
+--- a/python/sglang/srt/rust_server/server.py
++++ b/python/sglang/srt/rust_server/server.py
+@@ -983,7 +983,7 @@ class RustServer:
+         except MsgpackDecodeError as e:
+             # Return 400 for malformed request field (e.g. token_ids_logprob=[[0]].
+             logger.warning(
+-                "rust ingress: dropping undecodable request %s: %s", e.rid, e.reason
++                "rust ingress: dropping undecodable request %s", e.rid
+             )
+             if e.rid is not None:
+                 self.server.push_error(e.rid, f"invalid request: {e.reason}")
+diff --git a/python/sglang/srt/sampling/grammar_mask.py b/python/sglang/srt/sampling/grammar_mask.py
+index 0bb494af5802..fc3142605798 100644
+--- a/python/sglang/srt/sampling/grammar_mask.py
++++ b/python/sglang/srt/sampling/grammar_mask.py
+@@ -222,8 +222,7 @@ def _generate_token_bitmask(
+             tree_traverse_time = time.perf_counter() - s
+             if tree_traverse_time > TREE_TRAVERSE_TIME_THRESHOLD:
+                 logger.warning(
+-                    f"Bit mask generation took {tree_traverse_time} seconds with "
+-                    f"grammar: {req_grammar}"
++                    f"Bit mask generation took {tree_traverse_time} seconds"
+                 )
+ 
+     return allocate_token_bitmask, grammar
+diff --git a/python/sglang/srt/sampling/sampling_params.py b/python/sglang/srt/sampling/sampling_params.py
+index 6652ebf08be3..0c43f2e2134d 100644
+--- a/python/sglang/srt/sampling/sampling_params.py
++++ b/python/sglang/srt/sampling/sampling_params.py
+@@ -26,6 +26,7 @@ from sglang.srt.sampling.watermarking.config import (
+     WatermarkRequestConfig,
+     normalize_watermark_request,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ # sre_parse is deprecated in Python 3.11+, use re._parser instead
+ try:
+@@ -555,7 +556,7 @@ def _max_length_from_subpattern(subpattern: sre_parse.SubPattern):
+             # length
+             total += 0
+         else:
+-            logger.warning(f"Got unhandled regex token: {token}")
++            logger.warning(f"Got unhandled regex token: {redact_value(token)}")
+ 
+             total += MAX_LEN
+ 
+diff --git a/python/sglang/srt/utils/log_redaction.py b/python/sglang/srt/utils/log_redaction.py
+index 0b7ceca36dd1..d1c358f0baf2 100644
+--- a/python/sglang/srt/utils/log_redaction.py
++++ b/python/sglang/srt/utils/log_redaction.py
+@@ -28,7 +28,9 @@ Stdlib only (imported by utils/common.py and the tool-call parsers).
+ 
+ from __future__ import annotations
+ 
++import logging
+ import re
++import sys
+ import traceback
+ from typing import Any
+ 
+@@ -41,6 +43,7 @@ __all__ = [
+     "redacted_traceback",
+     "opaque_traceback",
+     "summarize_grammar_error",
++    "install_log_guard",
+ ]
+ 
+ # A Python object repr with an address. Function names can contain <lambda> or <locals>.
+@@ -216,3 +219,88 @@ def summarize_grammar_error(message: Any) -> str:
+             reason = fmt.group(1) + redact_value(fmt.group(2)) + fmt.group(3)
+         return f"JSON Schema at <pointer> is not supported by {backend}: {reason}"
+     return redact_value(message)
++
++
++def _exception_chain(*errors: Any) -> list:
++    """The given exceptions with their causes and contexts, each once."""
++    chain: list = []
++    pending = [e for e in errors if isinstance(e, BaseException)]
++    while pending:
++        error = pending.pop()
++        if all(error is not seen for seen in chain):
++            chain.append(error)
++            pending.extend(
++                e for e in (error.__cause__, error.__context__) if e is not None
++            )
++    return chain
++
++
++def _guard_record(record: logging.LogRecord) -> None:
++    active = sys.exc_info()[1]
++    exc_info = record.exc_info
++    attached = exc_info[1] if isinstance(exc_info, tuple) else None
++
++    texts = []
++    for error in _exception_chain(active, attached):
++        name = type(error).__name__
++        for render in (repr, str):
++            try:
++                text = render(error)
++            except Exception:
++                continue
++            # One or two characters would rewrite unrelated text.
++            if len(text) > 2 and text != name:
++                texts.append((text, name))
++    # Longest first: a message can contain the message of its cause.
++    texts.sort(key=lambda item: len(item[0]), reverse=True)
++
++    def clean(value: Any) -> Any:
++        if isinstance(value, BaseException):
++            return type(value).__name__
++        if isinstance(value, str):
++            for text, name in texts:
++                value = value.replace(text, name)
++        return value
++
++    record.msg = clean(record.msg)
++    if isinstance(record.args, tuple):
++        record.args = tuple(clean(arg) for arg in record.args)
++    elif isinstance(record.args, dict):
++        record.args = {key: clean(arg) for key, arg in record.args.items()}
++    if attached is not None:
++        # Formatters append exc_text on its own when exc_info is empty.
++        record.exc_text = redacted_traceback(attached)
++        record.exc_info = None
++
++
++def install_log_guard() -> None:
++    """Wrap the process-wide log record factory, once.
++
++    * an exception passed as the message or as an argument becomes its type name;
++    * ``exc_info`` becomes stack frames and type names only;
++    * inside an ``except`` block, the text of the exception being handled and of its
++      causes is replaced by the type name where it was already formatted into the
++      message (an f-string, ``str(e)``, ``traceback.format_exc()``).
++
++    Not recognized: exception text kept in a variable and logged after its ``except``
++    block ended, so such call sites log the type name themselves. ``print`` and reports
++    of uncaught exceptions do not go through logging.
++    """
++    previous = logging.getLogRecordFactory()
++    if getattr(previous, "_sglang_log_guard", False):
++        return
++
++    def factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
++        record = previous(*args, **kwargs)
++        try:
++            _guard_record(record)
++        except Exception:
++            record.msg, record.args = "<log record withheld>", ()
++            record.exc_info = record.exc_text = None
++        return record
++
++    factory._sglang_log_guard = True
++    logging.setLogRecordFactory(factory)
++
++
++install_log_guard()
+diff --git a/test/registered/unit/entrypoints/cohere/test_cohere_embedding.py b/test/registered/unit/entrypoints/cohere/test_cohere_embedding.py
+index d8cac8095d58..b954071be9ab 100644
+--- a/test/registered/unit/entrypoints/cohere/test_cohere_embedding.py
++++ b/test/registered/unit/entrypoints/cohere/test_cohere_embedding.py
+@@ -566,7 +566,7 @@ class TestCohereEmbeddingHTTP(unittest.TestCase):
+                 )
+                 self.assertEqual(log_error.call_count, failure.status_code >= 500)
+                 if log_error.called:
+-                    self.assertIn("backend detail", log_error.call_args.args[0])
++                    self.assertNotIn("backend detail", log_error.call_args.args[0])
+         self.assertFalse(self.manager.requests)
+ 
+ 

@@ -1,0 +1,817 @@
+diff --git a/python/sglang/srt/constrained/base_grammar_backend.py b/python/sglang/srt/constrained/base_grammar_backend.py
+index e25b10e212e0..6f44f42d4322 100644
+--- a/python/sglang/srt/constrained/base_grammar_backend.py
++++ b/python/sglang/srt/constrained/base_grammar_backend.py
+@@ -30,6 +30,7 @@ from sglang.srt.runtime_context import (
+     get_serving,
+ )
+ from sglang.srt.server_args import ServerArgs
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -224,7 +225,7 @@ class BaseGrammarBackend:
+         self.cache_size_bytes = 0
+ 
+     def _not_supported(self, key_type: str, key_string: str) -> BaseGrammarObject:
+-        logger.warning(f"Skip unsupported {key_type=}, {key_string=}")
++        logger.warning(f"Skip unsupported {key_type=}, key_string={redact_value(key_string)}")
+         return InvalidGrammarObject()
+ 
+     @property
+diff --git a/python/sglang/srt/constrained/llguidance_backend.py b/python/sglang/srt/constrained/llguidance_backend.py
+index 2ca60e173398..98372fc88e09 100644
+--- a/python/sglang/srt/constrained/llguidance_backend.py
++++ b/python/sglang/srt/constrained/llguidance_backend.py
+@@ -40,6 +40,7 @@ from sglang.srt.constrained.torch_ops.token_filter_torch_ops import (
+ )
+ from sglang.srt.constrained.utils import is_legacy_structural_tag
+ from sglang.srt.utils import get_int_env_var
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ _LLGUIDANCE_LOG_LEVEL = get_int_env_var("LLGUIDANCE_LOG_LEVEL", 1)
+@@ -259,7 +260,7 @@ class GuidanceBackend(BaseGrammarBackend):
+                 serialized_grammar=serialized_grammar,
+             )
+         except Exception as e:
+-            logger.error(f"Hit invalid grammar: {serialized_grammar=}, {e=}")
++            logger.error(f"Hit invalid grammar: serialized_grammar={redact_value(serialized_grammar)}, e={type(e).__name__}")
+             return InvalidGrammarObject(str(e))
+ 
+     def dispatch_json(self, key_string: str) -> BaseGrammarObject:
+@@ -272,7 +273,7 @@ class GuidanceBackend(BaseGrammarBackend):
+                 },
+             )
+         except Exception as e:
+-            logger.error(f"Hit invalid json_schema: {key_string=}, {e=}")
++            logger.error(f"Hit invalid json_schema: key_string={redact_value(key_string)}, e={type(e).__name__}")
+             return InvalidGrammarObject(str(e))
+         return self._from_serialized(serialized_grammar)
+ 
+@@ -285,7 +286,7 @@ class GuidanceBackend(BaseGrammarBackend):
+             serialized_grammar = grammar_from("ebnf", key_string)
+             return self._from_serialized(serialized_grammar)
+         except ValueError as e:
+-            logger.error(f"Hit invalid ebnf: {key_string=}, {e=}")
++            logger.error(f"Hit invalid ebnf: key_string={redact_value(key_string)}, e={type(e).__name__}")
+             return InvalidGrammarObject(str(e))
+ 
+     def dispatch_structural_tag(self, key_string: str) -> BaseGrammarObject:
+@@ -314,5 +315,5 @@ class GuidanceBackend(BaseGrammarBackend):
+             g = StructTag.to_grammar(tags)
+             return self._from_serialized(g)
+         except Exception as e:
+-            logger.error(f"Hit invalid structural_tag: {key_string=}, {e=}")
++            logger.error(f"Hit invalid structural_tag: key_string={redact_value(key_string)}, e={type(e).__name__}")
+             return InvalidGrammarObject(str(e))
+diff --git a/python/sglang/srt/constrained/outlines_backend.py b/python/sglang/srt/constrained/outlines_backend.py
+index 14ed9f4fbfa2..6d6ce5d3f368 100644
+--- a/python/sglang/srt/constrained/outlines_backend.py
++++ b/python/sglang/srt/constrained/outlines_backend.py
+@@ -31,6 +31,7 @@ from sglang.srt.constrained.base_grammar_backend import (
+ from sglang.srt.constrained.json_schema_validation import (
+     validate_outlines_json_schema,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ try:
+     from outlines.fsm.json_schema import build_regex_from_schema
+@@ -136,7 +137,7 @@ class OutlinesGrammarBackend(BaseGrammarBackend):
+                 # outlines <= 0.0.46
+                 guide = RegexGuide(regex, self.outlines_tokenizer)
+         except interegular.patterns.InvalidSyntax as e:
+-            logger.error(f"Hit invalid regex schema: {regex=}, {e=}")
++            logger.error(f"Hit invalid regex schema: regex={redact_value(regex)}, e={type(e).__name__}")
+             return InvalidGrammarObject(str(e))
+ 
+         return OutlinesGrammar(guide)
+@@ -159,7 +160,7 @@ class OutlinesGrammarBackend(BaseGrammarBackend):
+             json.decoder.JSONDecodeError,
+             ValueError,
+         ) as e:
+-            logger.error(f"Hit invalid json_schema: {key_string=}, {e=}")
++            logger.error(f"Hit invalid json_schema: key_string={redact_value(key_string)}, e={type(e).__name__}")
+             return InvalidGrammarObject(str(e))
+         return self._compile_regex(regex)
+ 
+diff --git a/python/sglang/srt/constrained/xgrammar_backend.py b/python/sglang/srt/constrained/xgrammar_backend.py
+index 14bfc14cb8a5..eccffa6e4a7f 100644
+--- a/python/sglang/srt/constrained/xgrammar_backend.py
++++ b/python/sglang/srt/constrained/xgrammar_backend.py
+@@ -58,6 +58,7 @@ from sglang.kernels.ops.grammar.token_filter_ops import set_token_filter_triton
+ from sglang.srt.constrained.torch_ops.token_filter_torch_ops import (
+     set_token_filter_torch,
+ )
++from sglang.srt.utils.log_redaction import redact_value
+ 
+ logger = logging.getLogger(__name__)
+ MAX_ROLLBACK_TOKENS = 200
+@@ -199,7 +200,7 @@ class XGrammarGrammar(BaseGrammarObject):
+         return size if isinstance(size, int) else None
+ 
+     def __repr__(self):
+-        return f"XGrammarGrammar({self.key_string=}, {self.accepted_tokens=}, {self.current_token=})"
++        return f"XGrammarGrammar(key_string={redact_value(self.key_string)}, {self.accepted_tokens=}, {self.current_token=})"
+ 
+ 
+ class TokenizerNotSupportedError(Exception):
+@@ -408,7 +409,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
+             json.decoder.JSONDecodeError,
+             UnicodeDecodeError,
+         ) as e:
+-            logger.error(f"Hit invalid json_schema: {key_string=}, {e=}")
++            logger.error(f"Hit invalid json_schema: key_string={redact_value(key_string)}, e={type(e).__name__}")
+             return InvalidGrammarObject(str(e))
+         return self._from_context(ctx, key_string, GrammarStats(dispatch_type="json"))
+ 
+@@ -418,7 +419,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
+             dispatch_type = "ebnf"
+         except RuntimeError as ebnf_error:
+             if not _XGRAMMAR_SUPPORTS_LARK:
+-                logger.error(f"Hit invalid ebnf: {key_string=}, {ebnf_error=}")
++                logger.error(f"Hit invalid ebnf: key_string={redact_value(key_string)}, e={type(ebnf_error).__name__}")
+                 return InvalidGrammarObject(str(ebnf_error))
+             try:
+                 ctx = self.grammar_compiler.compile_lark(key_string)
+@@ -428,7 +429,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
+                     f"Failed to compile grammar as EBNF ({ebnf_error}) "
+                     f"or Lark ({lark_error})"
+                 )
+-                logger.error(f"Hit invalid grammar: {key_string=}, {error_message}")
++                logger.error(f"Hit invalid grammar: key_string={redact_value(key_string)}, ebnf={type(ebnf_error).__name__}, lark={type(lark_error).__name__}")
+                 return InvalidGrammarObject(error_message)
+         return self._from_context(
+             ctx, key_string, GrammarStats(dispatch_type=dispatch_type)
+@@ -438,7 +439,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
+         try:
+             ctx = self.grammar_compiler.compile_regex(key_string)
+         except RuntimeError as e:
+-            logger.error(f"Hit invalid regex: {key_string=}, {e=}")
++            logger.error(f"Hit invalid regex: key_string={redact_value(key_string)}, e={type(e).__name__}")
+             return InvalidGrammarObject(str(e))
+         return self._from_context(ctx, key_string, GrammarStats(dispatch_type="regex"))
+ 
+@@ -469,7 +470,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
+                     key_string = json.dumps(structural_tag)
+                 ctx = self.grammar_compiler.compile_structural_tag(key_string)
+         except (RuntimeError, json.decoder.JSONDecodeError) as e:
+-            logger.error(f"Hit invalid structural_tag: {key_string=}, {e=}")
++            logger.error(f"Hit invalid structural_tag: key_string={redact_value(key_string)}, e={type(e).__name__}")
+             return InvalidGrammarObject(str(e))
+         return self._from_context(
+             ctx, key_string, GrammarStats(dispatch_type="structural_tag")
+diff --git a/python/sglang/srt/entrypoints/openai/serving_base.py b/python/sglang/srt/entrypoints/openai/serving_base.py
+index 0b67c07a50c5..208e5d25222b 100644
+--- a/python/sglang/srt/entrypoints/openai/serving_base.py
++++ b/python/sglang/srt/entrypoints/openai/serving_base.py
+@@ -18,6 +18,11 @@ from sglang.srt.observability.req_time_stats import monotonic_time
+ from sglang.srt.runtime_context import get_observability, get_serving
+ from sglang.srt.server_args import ServerArgs
+ from sglang.srt.utils.json_response import ORJSONResponse
++from sglang.srt.utils.log_redaction import (
++    redact_text,
++    redacted_exception,
++    redacted_traceback,
++)
+ 
+ if TYPE_CHECKING:
+     from sglang.srt.managers.tokenizer_manager import TokenizerManager
+@@ -157,16 +162,17 @@ class OpenAIServingBase(ABC):
+                 status_code=400,
+             )
+         except DS32EncodingError as e:
+-            logger.info(f"DS32EncodingError: {e}")
++            logger.info("DS32EncodingError")
+             return self.create_error_response(
+                 message=str(e),
+                 err_type="BadRequest",
+                 status_code=400,
+             )
+         except Exception as e:
+-            logger.exception(f"Error in request: {e}")
++            # Not logger.exception: redacted_traceback logs frames and exception types only.
++            logger.error(f"Error in request: {redacted_traceback(e)}")
+             return self.create_error_response(
+-                message=f"Internal server error: {str(e)}",
++                message=f"Internal server error: {redact_text(e)}",
+                 err_type="InternalServerError",
+                 status_code=500,
+             )
+@@ -277,7 +283,7 @@ class OpenAIServingBase(ABC):
+                 else None
+             )
+         except json.JSONDecodeError as e:
+-            logger.exception(f"Error in request: {e}")
++            logger.error(f"Error in request: invalid custom labels header: {redacted_exception(e)}")
+             raw_labels = None
+ 
+         if isinstance(raw_labels, dict):
+diff --git a/python/sglang/srt/function_call/glm47_moe_detector.py b/python/sglang/srt/function_call/glm47_moe_detector.py
+index d5f60d6bf0e6..8e397a20231d 100644
+--- a/python/sglang/srt/function_call/glm47_moe_detector.py
++++ b/python/sglang/srt/function_call/glm47_moe_detector.py
+@@ -17,6 +17,7 @@ from sglang.srt.function_call.core_types import (
+     _GetInfoFunc,
+ )
+ from sglang.srt.function_call.utils import safe_literal_eval
++from sglang.srt.utils.log_redaction import opaque_traceback
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -408,7 +409,7 @@ class Glm47MoeDetector(BaseFormatDetector):
+                 calls.extend(self.parse_base_json(match_result, tools))
+             return StreamingParseResult(normal_text=normal_text, calls=calls)
+         except Exception as e:
+-            logger.error(f"Error in detect_and_parse: {e}", exc_info=True)
++            logger.error(f"Error in detect_and_parse: {opaque_traceback(e)}")
+             # return the normal text if parsing fails
+             return StreamingParseResult(normal_text=text)
+ 
+@@ -735,7 +736,7 @@ class Glm47MoeDetector(BaseFormatDetector):
+                         arguments
+                     )
+             except Exception as e:
+-                logger.debug(f"Failed to parse arguments: {e}", exc_info=True)
++                logger.debug(f"Failed to parse arguments: {opaque_traceback(e)}")
+ 
+         self._buffer = current_text[match_end_pos:]
+ 
+@@ -850,7 +851,7 @@ class Glm47MoeDetector(BaseFormatDetector):
+                     return StreamingParseResult(normal_text=normal_text, calls=calls)
+ 
+         except Exception as e:
+-            logger.error(f"Error in parse_streaming_increment: {e}", exc_info=True)
++            logger.error(f"Error in parse_streaming_increment: {opaque_traceback(e)}")
+             return StreamingParseResult(normal_text=current_text)
+ 
+         return StreamingParseResult(normal_text=normal_text, calls=calls)
+diff --git a/python/sglang/srt/function_call/glm4_moe_detector.py b/python/sglang/srt/function_call/glm4_moe_detector.py
+index d243e89b0cda..4073da7da7a9 100644
+--- a/python/sglang/srt/function_call/glm4_moe_detector.py
++++ b/python/sglang/srt/function_call/glm4_moe_detector.py
+@@ -20,6 +20,7 @@ from sglang.srt.function_call.utils import (
+     infer_type_from_json_schema,
+     safe_literal_eval,
+ )
++from sglang.srt.utils.log_redaction import redact_value, opaque_traceback
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -409,7 +410,7 @@ class Glm4MoeDetector(BaseFormatDetector):
+                 calls.extend(self.parse_base_json(match_result, tools))
+             return StreamingParseResult(normal_text=normal_text, calls=calls)
+         except Exception as e:
+-            logger.error(f"Error in detect_and_parse: {e}", exc_info=True)
++            logger.error(f"Error in detect_and_parse: {opaque_traceback(e)}")
+             # return the normal text if parsing fails
+             return StreamingParseResult(normal_text=text)
+ 
+@@ -491,7 +492,7 @@ class Glm4MoeDetector(BaseFormatDetector):
+             except (ValueError, AttributeError):
+                 # Fallback to string if not a valid number
+                 logger.warning(
+-                    f"Failed to parse '{value}' as number, treating as string"
++                    f"Failed to parse {redact_value(value)} as number, treating as string"
+                 )
+                 return json.dumps(str(value), ensure_ascii=False)
+         else:
+@@ -787,7 +788,7 @@ class Glm4MoeDetector(BaseFormatDetector):
+                                 ] = arguments
+                         except Exception as e:
+                             logger.debug(
+-                                f"Failed to parse arguments: {e}", exc_info=True
++                                f"Failed to parse arguments: {opaque_traceback(e)}"
+                             )
+ 
+                         # Remove the completed tool call from buffer
+@@ -803,7 +804,7 @@ class Glm4MoeDetector(BaseFormatDetector):
+             return StreamingParseResult(normal_text="", calls=calls)
+ 
+         except Exception as e:
+-            logger.error(f"Error in parse_streaming_increment: {e}", exc_info=True)
++            logger.error(f"Error in parse_streaming_increment: {opaque_traceback(e)}")
+             return StreamingParseResult(normal_text=current_text)
+ 
+     def _parse_argument_pairs(
+diff --git a/python/sglang/srt/multimodal/media_io.py b/python/sglang/srt/multimodal/media_io.py
+index 027d9023b260..706381db8aa4 100644
+--- a/python/sglang/srt/multimodal/media_io.py
++++ b/python/sglang/srt/multimodal/media_io.py
+@@ -54,6 +54,7 @@ from sglang.srt.multimodal.media_budget import (
+     check_decoded_bytes,
+ )
+ from sglang.srt.utils.device import is_cuda, is_npu
++from sglang.srt.utils.log_redaction import redact_media_ref, redact_text, redact_url
+ from sglang.srt.utils.video_decoder import _BACKEND, VideoDecoderWrapper
+ 
+ logger = logging.getLogger(__name__)
+@@ -224,11 +225,11 @@ def _resolve_host_ips(
+     """
+     if "%" in hostname:
+         # A zone id only makes sense for link-local addresses.
+-        raise ValueError(f"Invalid media URL host: {hostname!r}")
++        raise ValueError("Invalid media URL host: <host>")
+     try:
+         infos = socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP)
+     except (socket.gaierror, UnicodeError) as e:
+-        raise ValueError(f"Could not resolve media URL host {hostname!r}") from e
++        raise ValueError("Could not resolve media URL host <host>") from None
+     ips: list[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]] = []
+     for info in infos:
+         sockaddr = info[4]
+@@ -239,7 +240,7 @@ def _resolve_host_ips(
+         except ValueError:
+             continue
+     if not ips:
+-        raise ValueError(f"Could not resolve media URL host {hostname!r}")
++        raise ValueError("Could not resolve media URL host <host>")
+     return ips
+ 
+ 
+@@ -265,7 +266,7 @@ def _ip_is_public(ip):
+ def approved_media_addresses(hostname: str):
+     hostname = _normalize_media_domain(hostname)
+     if _allowed_media_domains and hostname not in _allowed_media_domains:
+-        raise ValueError(f"Media URL domain is not allowed: {hostname}")
++        raise ValueError("Media URL domain is not allowed: <host>")
+     addresses = _resolve_host_ips(hostname)
+     if not (_allow_private_media_hosts or hostname in _allowed_media_domains):
+         if any(not _ip_is_public(address) for address in addresses):
+@@ -360,15 +361,15 @@ def check_remote_media_url(url: str) -> str:
+     try:
+         prepared_url = requests.Request("GET", url).prepare().url
+     except requests.exceptions.RequestException as e:
+-        raise ValueError(f"Invalid media URL: {url!r}") from e
++        raise ValueError(f"Invalid media URL: {redact_url(url)}") from None
+     if prepared_url is None:
+-        raise ValueError(f"Invalid media URL: {url!r}")
++        raise ValueError(f"Invalid media URL: {redact_url(url)}")
+     parsed = urlparse(prepared_url)
+     if parsed.scheme not in {"http", "https"} or parsed.hostname is None:
+         raise ValueError("Expected an HTTP(S) media URL")
+     host = _normalize_media_domain(parsed.hostname)
+     if _allowed_media_domains and host not in _allowed_media_domains:
+-        raise ValueError(f"Media URL domain is not allowed: {host}")
++        raise ValueError("Media URL domain is not allowed: <host>")
+     if _allow_private_media_hosts or host in _allowed_media_domains:
+         return prepared_url
+     try:
+@@ -398,9 +399,43 @@ def media_url_max_file_size_bytes() -> int:
+     return _media_url_max_file_size_bytes
+ 
+ 
++def _redacted_request_exception(
++    e: requests.exceptions.RequestException,
++) -> requests.exceptions.RequestException:
++    """``e`` re-created with its message passed through `redact_text`.
++
++    requests/urllib3 put the full URL in the message. The status wording and the
++    literal `` for url: `` stay; only the URL becomes ``<url len=N>``.
++    """
++    message = redact_text(" ".join(str(a) for a in e.args) if e.args else str(e))
++    try:
++        return type(e)(
++            message,
++            response=getattr(e, "response", None),
++            request=getattr(e, "request", None),
++        )
++    except Exception:
++        return requests.exceptions.RequestException(
++            message, response=getattr(e, "response", None)
++        )
++
++
+ @contextmanager
+ def open_remote_media(url: str, timeout: float):
+-    """Yield response headers and a size- and deadline-bounded body iterator."""
++    """Yield response headers and a size- and deadline-bounded body iterator.
++
++    Request errors carry the URL as ``<url len=N>`` only.
++    """
++    try:
++        with _open_remote_media(url, timeout) as opened:
++            yield opened
++    except requests.exceptions.RequestException as e:
++        # `from None`: a logged traceback would otherwise print the original message.
++        raise _redacted_request_exception(e) from None
++
++
++@contextmanager
++def _open_remote_media(url: str, timeout: float):
+     if timeout <= 0:
+         raise ValueError("media URL timeout must be positive")
+ 
+@@ -417,7 +452,7 @@ def open_remote_media(url: str, timeout: float):
+         remaining = deadline - time.monotonic()
+         if remaining <= 0:
+             raise requests.exceptions.Timeout(
+-                f"Timed out while downloading media URL: {url}"
++                f"Timed out while downloading media URL: {redact_url(url)}"
+             )
+ 
+         with session.get(
+@@ -431,7 +466,8 @@ def open_remote_media(url: str, timeout: float):
+             if response.status_code in _MEDIA_URL_REDIRECT_STATUS_CODES and location:
+                 if redirect_count == _MAX_MEDIA_URL_REDIRECTS:
+                     raise requests.exceptions.TooManyRedirects(
+-                        f"Media URL exceeded {_MAX_MEDIA_URL_REDIRECTS} redirects: {url}"
++                        f"Media URL exceeded {_MAX_MEDIA_URL_REDIRECTS} redirects: "
++                        f"{redact_url(url)}"
+                     )
+                 current_url = urljoin(response.url, location)
+                 continue
+@@ -623,7 +659,7 @@ _CLIENT_PATH_ERRNOS = frozenset(
+ 
+ 
+ def shorten_media_source(value: str) -> str:
+-    return value if len(value) <= 100 else value[:100] + "..."
++    return redact_media_ref(value)
+ 
+ 
+ def _open_allowlisted_path(path: str, flags: int) -> int:
+@@ -653,7 +689,7 @@ def _open_local_media_file(path: str) -> BinaryIO:
+             real_path == allowed or os.path.commonpath([real_path, allowed]) == allowed
+             for allowed in _allowed_local_media_paths
+         ):
+-            raise ValueError(f"Local media path is not within allowed paths: {path!r}")
++            raise ValueError("Local media path is not within allowed paths")
+         path = real_path
+     elif _allowed_media_domains:
+         raise ValueError(
+@@ -762,7 +798,7 @@ def load_audio(
+     elif isinstance(audio_file, str):
+         source = local_media_decoder_source(audio_file)
+     else:
+-        raise ValueError(f"Invalid audio format: {audio_file}")
++        raise ValueError(f"Invalid audio format: {redact_media_ref(audio_file)}")
+ 
+     from sglang.srt.multimodal.audio_from_video import (
+         decode_audio_container,
+@@ -809,7 +845,7 @@ def load_audio(
+             # torchcodec's bytes-buffer IO can fail on WAV files that carry
+             # large trailing metadata chunks. Fall back to soundfile, which reads the PCM payload directly.
+             logger.warning(
+-                f"torchcodec AudioDecoder failed ({e}); falling back to soundfile + torchaudio."
++                f"torchcodec AudioDecoder failed ({type(e).__name__}); falling back to soundfile + torchaudio."
+             )
+ 
+     # Fallback: soundfile + torchaudio (ARM / no FFmpeg / torchcodec failure)
+@@ -827,7 +863,7 @@ def load_audio(
+             check_decoded_bytes(resampled_frames * (1 if mono else stream.channels) * 4)
+             audio = stream.read(frames=stream.frames)
+     except sf.LibsndfileError as e:
+-        raise ValueError(f"Could not decode audio: {e}") from e
++        raise ValueError(f"Could not decode audio: {redact_text(e)}") from e
+ 
+     if mono and len(audio.shape) > 1:
+         audio = np.mean(audio, axis=1)
+@@ -991,9 +1027,9 @@ def _load_image(
+                 return decode_jpeg(image_bytes, mode="RGB", device="cuda")
+         except Exception as e:
+             if gpu_image_decode == "nvjpeg_fancy":
+-                _warn_fancy_jpeg_fallback(f"{type(e).__name__}: {e}")
++                _warn_fancy_jpeg_fallback(type(e).__name__)
+             else:
+-                _warn_gpu_jpeg_fallback(f"{type(e).__name__}: {e}")
++                _warn_gpu_jpeg_fallback(type(e).__name__)
+     elif is_npu() and gpu_image_decode is True:
+         # DVPP supports ordinary decoding; models requesting "nvjpeg_fancy" use PIL.
+         from sglang.srt.hardware_backend.npu.jpeg import (
+@@ -1006,7 +1042,7 @@ def _load_image(
+     try:
+         image = Image.open(BytesIO(image_bytes))
+     except (OSError, SyntaxError) as e:
+-        raise ImageDecodeError(f"Could not decode image: {e}") from e
++        raise ImageDecodeError(f"Could not decode image: {redact_text(e)}") from e
+     image = _fully_load_pil_image(image)
+     return _apply_exif_orientation(image) if apply_exif_orientation else image
+ 
+@@ -1020,7 +1056,7 @@ def _fully_load_pil_image(image: Image.Image) -> Image.Image:
+     try:
+         image.load()
+     except (OSError, SyntaxError) as e:
+-        raise ImageDecodeError(f"Could not decode image: {e}") from e
++        raise ImageDecodeError(f"Could not decode image: {redact_text(e)}") from e
+     return image
+ 
+ 
+@@ -1076,7 +1112,7 @@ def load_image(
+             apply_exif_orientation=apply_exif_orientation,
+         )
+     else:
+-        raise ValueError(f"Invalid image: {image_file}")
++        raise ValueError(f"Invalid image: {redact_media_ref(image_file)}")
+     if image_size is not None and isinstance(image, Image.Image):
+         image_size = (image.width, image.height)
+     return image, image_size
+@@ -1101,7 +1137,7 @@ def get_image_bytes(image_file: Union[str, bytes]) -> bytes:
+         return _decode_bare_base64(encoded)
+     if isinstance(image_file, str):
+         return _decode_bare_base64(image_file)
+-    raise NotImplementedError(f"Invalid image: {image_file}")
++    raise NotImplementedError(f"Invalid image: {redact_media_ref(image_file)}")
+ 
+ 
+ def _normalize_video_input(
+@@ -1168,7 +1204,7 @@ def load_video(video_file: Union[str, bytes, VideoData], use_gpu: bool = True):
+         raise  # missing backend / OOM is not a bad payload
+     except Exception as e:
+         # Broad on purpose: torchcodec raises RuntimeError, decord its own type.
+-        raise ValueError(f"Could not decode video: {e}") from e
++        raise ValueError(f"Could not decode video: {redact_text(e)}") from e
+ 
+ 
+ def sample_video_frames(video, *, desired_fps: int, max_frames: int) -> list[int]:
+@@ -1190,7 +1226,7 @@ def sample_video_frames(video, *, desired_fps: int, max_frames: int) -> list[int
+ 
+ def encode_video(video_path, frame_count_limit=None):
+     if not os.path.exists(video_path):
+-        logger.error(f"Video {video_path} does not exist")
++        logger.error(f"Video {redact_media_ref(video_path)} does not exist")
+         return []
+ 
+     if frame_count_limit == 0:
+diff --git a/python/sglang/srt/multimodal/multimodal_processor_mixin.py b/python/sglang/srt/multimodal/multimodal_processor_mixin.py
+index 4ef9b9f5c45e..f0681a70ddba 100644
+--- a/python/sglang/srt/multimodal/multimodal_processor_mixin.py
++++ b/python/sglang/srt/multimodal/multimodal_processor_mixin.py
+@@ -25,6 +25,11 @@ from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
+ from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
+ from sglang.srt.multimodal.transport.host_copy import copy_to_host
+ from sglang.srt.utils import logger
++from sglang.srt.utils.log_redaction import (
++    redact_media_ref,
++    redact_text,
++    redacted_traceback,
++)
+ 
+ 
+ def _tokenizer_of(processor):
+@@ -372,6 +377,8 @@ class MultimodalProcessorMixin:
+             elif modality == Modality.AUDIO:
+                 return load_audio(data, audio_sample_rate)
+ 
++        # The item and the loader's message are request content, so the error describes them.
++        # The cause chain stays; sites that log its traceback use redacted_traceback.
+         except CLIENT_MEDIA_EXCEPTIONS as e:
+             error, cause = media_load_error(ValueError, modality, data, e)
+         except Exception as e:
+@@ -551,20 +558,22 @@ class MultimodalProcessorMixin:
+                     "[load_mm_data(simple)] invalid %s data at index=%d: %s",
+                     modality.name,
+                     idx,
+-                    e,
++                    type(e).__name__,
+                 )
+                 raise ValueError(
+                     f"An exception occurred while loading {modality.name} data "
+-                    f"at index {idx}: {e}"
++                    f"at index {idx}: {redact_text(e)}"
+                 ) from e
+             except Exception as e:
+-                logger.exception(
+-                    "[load_mm_data(simple)] error loading %s data at index=%d",
++                # Not logger.exception: redacted_traceback logs frames and exception types only.
++                logger.error(
++                    "[load_mm_data(simple)] error loading %s data at index=%d\n%s",
+                     modality.name,
+                     idx,
++                    redacted_traceback(e),
+                 )
+                 raise RuntimeError(
+-                    f"An exception occurred while loading {modality.name} data at index {idx}: {e}"
++                    f"An exception occurred while loading {modality.name} data at index {idx}: {redact_text(e)}"
+                 )
+ 
+             if modality == Modality.IMAGE:
+diff --git a/python/sglang/srt/multimodal/processors/base_processor.py b/python/sglang/srt/multimodal/processors/base_processor.py
+index d32c5ba7b074..00bce95d3402 100644
+--- a/python/sglang/srt/multimodal/processors/base_processor.py
++++ b/python/sglang/srt/multimodal/processors/base_processor.py
+@@ -68,6 +68,7 @@ from sglang.srt.runtime_context import (
+ )
+ from sglang.srt.utils import envs, is_cuda_alike, logger
+ from sglang.srt.utils.device import get_device_sm, is_cuda
++from sglang.srt.utils.log_redaction import redact_text
+ from sglang.srt.utils.process import kill_itself_when_parent_died
+ 
+ 
+@@ -1218,11 +1219,11 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
+                 ) from None
+             except ValueError as e:
+                 raise ValueError(
+-                    f"An exception occurred while loading multimodal data: {e}"
++                    f"An exception occurred while loading multimodal data: {redact_text(e)}"
+                 ) from e
+             except Exception as e:
+                 raise RuntimeError(
+-                    f"An exception occurred while loading multimodal data: {e}"
++                    f"An exception occurred while loading multimodal data: {redact_text(e)}"
+                 )
+         return BaseMultiModalProcessorOutput(
+             images=images,
+diff --git a/python/sglang/srt/multimodal/processors/inkling.py b/python/sglang/srt/multimodal/processors/inkling.py
+index f1e300fb0eb8..3db1f428a076 100644
+--- a/python/sglang/srt/multimodal/processors/inkling.py
++++ b/python/sglang/srt/multimodal/processors/inkling.py
+@@ -54,6 +54,7 @@ from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID as INKLING_IMAGE_
+ from sglang.srt.parser.inkling_tokenizer import (
+     INKLING_SPECIAL_TOKEN_IDS,
+ )
++from sglang.srt.utils.log_redaction import redact_media_ref, redact_text
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -90,10 +91,9 @@ def _resolve_media_item(item):
+         if url.startswith(("http://", "https://")):
+             return download_remote_media(url, timeout=media_url_timeout(30))
+     except CLIENT_MEDIA_EXCEPTIONS as e:
+-        url_str = url
+-        if len(url_str) > 100:
+-            url_str = url_str[:100] + "..."
+-        raise ValueError(f"Error while resolving media {url_str}: {e}") from e
++        raise ValueError(
++            f"Error while resolving media {redact_media_ref(url)}: {redact_text(e)}"
++        ) from e
+     return url  # plain path / file:// -> handled by the per-modality byte loader
+ 
+ 
+diff --git a/python/sglang/srt/utils/log_redaction.py b/python/sglang/srt/utils/log_redaction.py
+new file mode 100644
+index 000000000000..1037763bbe17
+--- /dev/null
++++ b/python/sglang/srt/utils/log_redaction.py
+@@ -0,0 +1,172 @@
++"""Keep request content out of log lines and error texts.
++
++Media URLs and data: URIs a client sends, JSON schemas, tool-call values and exception
++messages never reach the engine log. The helpers here describe a value by its kind and
++length only:
++
++  * http(s)/ws(s)/ftp/file URL  -> ``<url len=N>``
++  * data: URI                   -> ``<data-url len=N>``
++  * raw bytes                   -> ``<bytes len=N>``
++  * any other value             -> ``<len=N>``
++
++`redact_text` rewrites free text for an error response: every URL and data: URI in it,
++urllib3's ``... with url: /path`` form and long base64 runs.
++`redacted_exception`, `redacted_traceback` and `opaque_traceback` give a log line the
++exception type names and stack frames only, never an exception message.
++
++Contract kept for inference-proxy (src/proxy.rs `message_is_client_fetch_4xx`): requests'
++``NNN Client Error: <reason> for url: <url>`` keeps its status wording and the literal
++`` for url: ``; only the URL itself becomes ``<url len=N>``. The proxy matches
++``for url:`` + ``4xx client error:`` and maps such a backend 500 to 400.
++
++Stdlib only (imported by utils/common.py and the tool-call parsers).
++"""
++
++from __future__ import annotations
++
++import re
++import traceback
++from typing import Any
++
++__all__ = [
++    "redact_value",
++    "redact_url",
++    "redact_media_ref",
++    "redact_text",
++    "redacted_exception",
++    "redacted_traceback",
++    "opaque_traceback",
++]
++
++# A URL with a scheme we fetch or a client could send. Stops at whitespace, quotes and the
++# closing brackets that usually wrap a URL in messages ("url='...'", "(...)", "<...>").
++_URL_RE = re.compile(r"""(?i)\b(?:https?|wss?|ftp|file)://[^\s'"<>()\[\]{}`]*""")
++# data:[<mediatype>][;base64],<payload>
++_DATA_URI_RE = re.compile(r"""(?i)\bdata:[\w.+-]*/?[\w.+-]*(?:;[\w.+=-]+)*,[^\s'"<>()\[\]{}`]*""")
++# urllib3: "HTTPSConnectionPool(host='x', port=443): Max retries exceeded with url: /p?q (Caused by"
++_WITH_URL_PATH_RE = re.compile(r"(with url: )(/[^\s'\"]*)")
++# Long base64 runs (a bare base64 image, a signature). 64+ chars, and see _looks_base64:
++# a run must mix cases and digits, so source paths in a traceback are left alone.
++_B64_RUN_RE = re.compile(r"[A-Za-z0-9+/_-]{64,}={0,2}")
++
++
++def _looks_base64(run: str) -> bool:
++    upper = sum(c.isupper() for c in run)
++    lower = sum(c.islower() for c in run)
++    digits = sum(c.isdigit() for c in run)
++    return upper >= 8 and lower >= 8 and digits >= 3
++
++
++def redact_value(value: Any) -> str:
++    """``<len=N>`` for a string or bytes, ``<TypeName>`` for anything else."""
++    if isinstance(value, (bytes, bytearray)):
++        return f"<len={len(value)}>"
++    if isinstance(value, memoryview):
++        return f"<len={value.nbytes}>"
++    if isinstance(value, str):
++        return f"<len={len(value)}>"
++    return f"<{type(value).__name__}>"
++
++
++def redact_url(url: Any) -> str:
++    """``<url len=N>``: no scheme, host, path or query."""
++    if not isinstance(url, str):
++        return "<url>"
++    return f"<url len={len(url)}>"
++
++
++def _redact_data_uri(uri: str) -> str:
++    return f"<data-url len={len(uri)}>"
++
++
++def redact_media_ref(data: Any) -> str:
++    """One multimodal input item (URL, data: URI, base64 text, path, bytes, dict...) as a
++    content-free description for an error message or log line."""
++    if isinstance(data, (bytes, bytearray, memoryview)):
++        return f"<bytes len={len(data)}>"
++    if isinstance(data, str):
++        stripped = data.strip()
++        lower = stripped[:16].lower()
++        if lower.startswith("data:"):
++            return _redact_data_uri(stripped)
++        if _URL_RE.match(stripped):
++            return redact_url(stripped)
++        if (
++            len(stripped) >= 64
++            and _B64_RUN_RE.fullmatch(stripped)
++            and _looks_base64(stripped)
++        ):
++            return f"<base64 len={len(stripped)}>"
++        return redact_value(stripped)
++    if isinstance(data, dict):
++        for key in ("url", "image_url", "video_url", "audio_url", "data"):
++            if key in data:
++                inner = data[key]
++                if isinstance(inner, dict) and "url" in inner:
++                    inner = inner["url"]
++                return f"<{type(data).__name__} {key}={redact_media_ref(inner)}>"
++        return f"<{type(data).__name__} keys={len(data)}>"
++    url = getattr(data, "url", None)
++    if isinstance(url, str):
++        return f"<{type(data).__name__} url={redact_media_ref(url)}>"
++    return f"<{type(data).__name__}>"
++
++
++def redact_text(text: Any) -> str:
++    """``text`` with every URL, data: URI, urllib3 request path and long base64 run replaced."""
++    if not isinstance(text, str):
++        try:
++            text = str(text)
++        except Exception:
++            return "<unprintable>"
++    if not text:
++        return text
++    # data: first, so its payload is not then seen as a base64 run or a URL.
++    text = _DATA_URI_RE.sub(lambda m: _redact_data_uri(m.group(0)), text)
++    text = _URL_RE.sub(lambda m: redact_url(m.group(0)), text)
++    text = _WITH_URL_PATH_RE.sub(lambda m: m.group(1) + f"<path len={len(m.group(2))}>", text)
++    text = _B64_RUN_RE.sub(
++        lambda m: (
++            f"<base64 len={len(m.group(0))}>"
++            if _looks_base64(m.group(0))
++            else m.group(0)
++        ),
++        text,
++    )
++    return text
++
++
++def redacted_exception(e: BaseException) -> str:
++    """The type name of ``e``; its message is left out."""
++    return type(e).__name__
++
++
++def _frames_and_type(e: BaseException) -> str:
++    try:
++        frames = "".join(traceback.format_tb(e.__traceback__))
++    except Exception:
++        frames = ""
++    return f"Traceback (most recent call last):\n{frames}{type(e).__name__}"
++
++
++def redacted_traceback(e: BaseException) -> str:
++    """The stack frames and type names of ``e`` and its cause/context chain, without any
++    exception message. Use instead of ``logger.exception`` / ``exc_info=True``."""
++    chain: list[BaseException] = []
++    current: BaseException | None = e
++    while current is not None and all(current is not seen for seen in chain):
++        chain.append(current)
++        if current.__cause__ is not None:
++            current = current.__cause__
++        elif current.__suppress_context__:
++            current = None
++        else:
++            current = current.__context__
++    return "\n\nThe above exception led to the following exception:\n\n".join(
++        _frames_and_type(exc) for exc in reversed(chain)
++    )
++
++
++def opaque_traceback(e: BaseException) -> str:
++    """The stack frames and type name of ``e`` alone, without its message or cause chain."""
++    return _frames_and_type(e)
