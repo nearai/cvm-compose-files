@@ -1,0 +1,99 @@
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+index cd1bc4cd2494..2b4f58b79772 100644
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -177,6 +177,30 @@ class SessionParams(msgspec.Struct, kw_only=True, array_like=True):
+     # cannot save its recurrent state at an exact depth aborts the request.
+     share_history: Optional[bool] = None
+ 
++    def __post_init__(self):
++        if self.id is not None and not isinstance(self.id, str):
++            raise TypeError(
++                f"session_params.id must be a string or None, got {type(self.id).__name__}"
++            )
++        if self.rid is not None and not isinstance(self.rid, str):
++            raise TypeError(
++                f"session_params.rid must be a string or None, got {type(self.rid).__name__}"
++            )
++        if self.offset is not None and type(self.offset) is not int:
++            raise TypeError(
++                f"session_params.offset must be an integer or None, got {type(self.offset).__name__}"
++            )
++        if self.replace is not None and not isinstance(self.replace, bool):
++            raise TypeError(
++                f"session_params.replace must be a bool or None, got {type(self.replace).__name__}"
++            )
++        if self.drop_previous_output is not None and not isinstance(
++            self.drop_previous_output, bool
++        ):
++            raise TypeError(
++                f"session_params.drop_previous_output must be a bool or None, got {type(self.drop_previous_output).__name__}"
++            )
++
+ 
+ # Type definitions for multimodal input data
+ # Individual data item types for each modality
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index c0eed33d847c..d9ab9405c937 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -2568,9 +2568,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+ 
+         # Build return object
+         if isinstance(obj, GenerateReqInput):
+-            session_params = (
+-                SessionParams(**obj.session_params) if obj.session_params else None
+-            )
++            try:
++                session_params = (
++                    SessionParams(**obj.session_params) if obj.session_params else None
++                )
++            except TypeError as e:
++                raise ValueError(f"Invalid session_params field type: {e}") from e
+ 
+             bootstrap_room = obj.bootstrap_room
+             # Neither has a decode that would look the room up.
+diff --git a/test/registered/unit/managers/test_io_struct.py b/test/registered/unit/managers/test_io_struct.py
+index a508e3d86299..06e39a6b5c6b 100644
+--- a/test/registered/unit/managers/test_io_struct.py
++++ b/test/registered/unit/managers/test_io_struct.py
+@@ -17,6 +17,7 @@ from sglang.srt.managers import io_struct
+ from sglang.srt.managers.io_struct import (
+     EmbeddingReqInput,
+     GenerateReqInput,
++    SessionParams,
+     TokenizedEmbeddingReqInput,
+     TokenizedGenerateReqInput,
+     msgpack_decode,
+@@ -1741,6 +1742,31 @@ class TestEmbeddingReqInputRid(CustomTestCase):
+                 req = EmbeddingReqInput(text=["a", "b"], rid=bad)
+                 with self.assertRaisesRegex(ValueError, msg):
+                     req.normalize_batch_and_arguments()
++class TestSessionParamsValidation(CustomTestCase):
++    def test_session_params_valid(self):
++        # All None
++        SessionParams()
++        # Fully filled valid
++        SessionParams(
++            id="sid", rid="rid", offset=5, replace=True, drop_previous_output=False
++        )
++
++    def test_session_params_invalid_types(self):
++        cases = [
++            ({"id": [123]}, "session_params.id must be a string or None"),
++            ({"rid": {}}, "session_params.rid must be a string or None"),
++            ({"offset": True}, "session_params.offset must be an integer or None"),
++            ({"offset": "100"}, "session_params.offset must be an integer or None"),
++            ({"replace": 1}, "session_params.replace must be a bool or None"),
++            (
++                {"drop_previous_output": 0},
++                "session_params.drop_previous_output must be a bool or None",
++            ),
++        ]
++        for kwargs, err_msg in cases:
++            with self.subTest(kwargs=kwargs):
++                with self.assertRaisesRegex(TypeError, err_msg):
++                    SessionParams(**kwargs)
+ 
+ 
+ if __name__ == "__main__":
