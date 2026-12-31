@@ -151,6 +151,13 @@ services:
         condition: service_completed_successfully
       qwen38-lora-adapter-downloader:
         condition: service_completed_successfully
+    # Healthy once the HTTP server answers; the start period covers model loading.
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 1200s
     deploy:
       resources:
         reservations:
@@ -321,7 +328,7 @@ services:
     depends_on:
       - nginx-qwen38
     healthcheck:
-      test: ["CMD-SHELL", "[ $$(( $$(date +%s) - $$(cat /tmp/registrar_alive 2>/dev/null || echo 0) )) -lt 180 ]"]
+      test: ["CMD-SHELL", "[ $$(( $$(date +%s) - $$(cat /tmp/registrar_registered 2>/dev/null || echo 0) )) -lt 300 ]"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -341,6 +348,8 @@ services:
         mode: 0755
     logging: *logging-conf
     labels:
+      # Hash of qwen38_registrar_script: compose restarts a service for a changed label, not for a changed config.
+      config-hash: 'b44643389d03'
       com.datadoghq.ad.logs: '[{"source":"model-proxy-registrar","service":"model-proxy-registrar","tags":["model:Qwen/Qwen3.8-27B","deployment:qwen3.8-27b-sglang-tp1","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","instance:${INSTANCE_LABEL:-unknown}","config_variant:qwen38-lora-1gpu"]}]'
 
   qwen38-abliterated-registrar:
@@ -896,7 +905,7 @@ configs:
         disabled)
           echo "MODEL_PROXY_REGISTRATION=disabled: not registering with any model-proxy"
           trap 'exit 0' TERM INT
-          while true; do date +%s > /tmp/registrar_alive; nap 60; done
+          while true; do date +%s > /tmp/registrar_registered; nap 60; done
           ;;
         staging)
           PROXY_URL="https://completions-stg.near.ai"
@@ -969,13 +978,14 @@ configs:
       echo "Registering $$MODEL at $$ENDPOINT (routing port $$TLS_PORT) with $$PROXY_URL"
 
       register_endpoint() {
-        curl -sS --max-time 10 -X POST "$$PROXY_URL/register/endpoint" \
+        curl -fsS --max-time 10 -X POST "$$PROXY_URL/register/endpoint" \
           -H "Authorization: Bearer $$TOKEN" \
           -H "Content-Type: application/json" \
-          -d "{\"endpoint\":\"$$1\",\"routing_port\":$$TLS_PORT}" || true
+          -d "{\"endpoint\":\"$$1\",\"routing_port\":$$TLS_PORT}"
       }
 
       unregister_endpoint() {
+        echo 0 > /tmp/registrar_registered
         curl -sS --max-time 10 -X POST "$$PROXY_URL/unregister/endpoint" \
           -H "Authorization: Bearer $$TOKEN" \
           -H "Content-Type: application/json" \
@@ -1095,7 +1105,6 @@ configs:
       done
 
       while true; do
-        date +%s > /tmp/registrar_alive
         # Nothing is registered, endpoint or model, until the list carries both ids.
         models_ok=false
         check_models_list && models_ok=true
@@ -1110,11 +1119,13 @@ configs:
         fi
         if [ "$$routes_ok" = true ]; then
           FAIL_COUNT=0
-          register_endpoint "$$ENDPOINT"
-          if [ "$$REGISTERED" = false ]; then
-            echo "Registered $$ENDPOINT (routing port $$TLS_PORT)"
+          if register_endpoint "$$ENDPOINT"; then
+            date +%s > /tmp/registrar_registered
+            if [ "$$REGISTERED" = false ]; then
+              echo "Registered $$ENDPOINT (routing port $$TLS_PORT)"
+            fi
+            REGISTERED=true
           fi
-          REGISTERED=true
         else
           FAIL_COUNT=$$((FAIL_COUNT + 1))
           echo "Health check failed for $$ENDPOINT (fail count: $$FAIL_COUNT)"
@@ -1127,7 +1138,6 @@ configs:
         if [ "$$models_ok" = true ]; then
           register_model "$$MODEL" "$$DOMAIN"
         fi
-        date +%s > /tmp/registrar_alive
         nap 60
       done
 
