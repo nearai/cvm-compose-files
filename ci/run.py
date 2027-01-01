@@ -64,7 +64,6 @@ class Context:
             None if head.fixture else (lambda c, d: git_history(c, d, on)))
         self.bootstrap = base is not None and not base.has("ci/lib/common.py")
         self.services_allow = load_json(head, SERVICES, {})
-        self.services_allow_base = load_json(base, SERVICES, {}) if base else {}
         self.templates = [t for t in TEMPLATES if head.has(t)]
         self._rendered, self._rendered_base, self._raw = rendered, rendered_base, raw
         self.name_status, self.commits, self.pr = list(name_status), list(commits), pr or {}
