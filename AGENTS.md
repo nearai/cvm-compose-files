@@ -16,7 +16,7 @@ build sources and model revisions, except the limits by design listed in docs/ve
 - `ci/` the gate: `run.py`, `lib/`, `checks/` (one guard each), `config/` (tool configs), `templates/`;
   and `ci/data/`, data files that ride along with the changes they record. No other subdirs.
 - `docs/` docs for outside readers, such as `docs/verifying.md`. No runbooks.
-- `.github/` `ci.yaml`, `auto-tag.yaml`, `publish-<docker dir>.yaml` workflows, PR template, `.github/SECURITY.md`.
+- `.github/` `ci.yaml`, `auto-tag.yaml`, `pr-review*.yaml` (prompts in `pr-review/`), `publish-<docker dir>.yaml` workflows, PR template, `.github/SECURITY.md`.
 - `.claude/` area rules (`rules/`), read-only review agents (`agents/`), a deny-only `settings.json`.
 - Legacy, listed in `ci/data/legacy.txt`, shrinking: deployables and a publish workflow named before the
   naming rules, and `adapters/`, kept until no release tag that may be redeployed fetches it from `main`.
@@ -129,7 +129,7 @@ Everything here is public and copied by others: files, branches, tags, PRs, revi
 - Gates: `ci/` outside `ci/data/`, `ci.yaml`, the workflow set, `AGENTS.md`, `CLAUDE.md` and `.claude/`.
 - Merging needs `all-green` and one approval from a non-author, two for a gate change; a
   `ci/data/`-only change, `expected.json` included, needs one. Settings cannot enforce that per path.
-  A new push dismisses approvals. Agents never approve, request changes, comment on or merge PRs.
+  A new push dismisses approvals. Agents never approve, block or merge PRs; only `pr-review.yaml` comments.
 - Evidence in the PR body: `ci/run.py` green; rendered-diff note for `prod/` changes; `--noop` output
   for comment-only or refactor changes; for image bumps the `main` publish run and the signature
   verification; for deletions the deployment-manager check; every new sink, port, mount, env var,
