@@ -245,10 +245,11 @@ file and the matched value. Counts per rule:
 | `portblock.vllm-cc` | 4 | vLLM engines without the confidential-compute setting |
 | `privacy.secret` | 15 | secret variables without a required-value check |
 | `public.domain` | 15 | domain names outside the public allowlist |
-| `public.host` | 13 | host names in config values, labels or service names |
+| `public.host` | 7 | host names in config values, labels or service names |
 | `serving.context` | 4 | standby layouts and a GPU-sharing engine that serve less than the model's context |
-| `stack.dcgm-name` | 22 | dcgm exporters under a name other than `dcgm` |
+| `stack.dcgm-name` | 14 | dcgm exporters under a name other than `dcgm` |
 | `stack.engine-backend` | 2 | a proxy backend list set at deploy time |
 | `stack.engine-cache-report` | 4 | engines without a prompt cache |
-| `stack.node-exporter` | 3 | files that run node-exporter |
+| `stack.engine-member` | 1 | an egress probe that also joins a network without an engine |
+| `stack.node-exporter` | 1 | files that run node-exporter |
 | `status.key-set` | 2 | candidates whose services differ from their live files |
