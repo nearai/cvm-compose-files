@@ -1,4 +1,4 @@
-# Small models pack | SGLang, vLLM | tp1, tp2x2
+# Small models pack | SGLang, vLLM | tp1, pd2
 # Small models and the GLM engines on a machine with 7 GPUs; external ports are a block starting at HOST_PORT_BASE.
 x-logging-conf: &logging-conf
   driver: "json-file"
@@ -169,139 +169,6 @@ x-downloader-common: &downloader-common
   entrypoint: ["sh", "-c"]
   restart: "no"
   logging: *logging-conf
-
-x-sg-glm53-flash-common: &sg-glm53-flash-common
-  <<: *nvidia
-  init: true
-  image: docker.io/nearaidev/sglang@sha256:1fd6a3f923253998019e25d6363396ee892436c8547575c33cb70b6876ae6b1e
-  command: >
-      sglang serve
-      --model-path /root/.cache/huggingface/hub/models--graphistry--GLM-5.3-Flash-W4AFP8/snapshots/99f1fa70408c52b007d4fd69e02e5a522422e755
-      --served-model-name z-ai/glm-5.3-flash
-      --tp-size 2
-      --ep-size 2
-      --mem-fraction-static 0.80
-      --max-running-requests 32
-      --max-queued-requests 8
-      --enable-priority-scheduling
-      --disable-priority-preemption
-      --chunked-prefill-size 8192
-      --max-prefill-tokens 32768
-      --prefill-decode-interval 1
-      --cuda-graph-max-bs-decode 32
-      --dsa-prefill-backend tilelang
-      --dsa-decode-backend tilelang
-      --kv-cache-dtype bfloat16
-      --speculative-algorithm EAGLE
-      --speculative-num-steps 5
-      --speculative-eagle-topk 1
-      --speculative-num-draft-tokens 6
-      --speculative-adaptive
-      --reasoning-parser glm45
-      --enable-strict-thinking
-      --grammar-backend xgrammar
-      --tool-call-parser glm47
-      --chat-template /root/.cache/huggingface/hub/models--zai-org--GLM-5.3-Flash/snapshots/3f1971b7b5f7a528c9c4ef6212c8785298a8c24a/chat_template.jinja
-      --context-length 1048576
-      --dist-init-addr 127.0.0.1:29510
-      --watchdog-timeout 1800
-      --host 0.0.0.0
-      --port 8000
-      --enable-metrics
-      --enable-cache-report
-      --log-requests-level 0
-      --disable-fast-image-processor
-      --limit-mm-data-per-request '{"image": 64, "video": 0, "audio": 0}'
-      --enable-hierarchical-cache
-      --hicache-write-policy write_through_selective
-      --hicache-io-backend direct
-      --hicache-mem-layout page_first_direct
-      --max-mamba-cache-size 165
-      --mamba-ssm-dtype bfloat16
-  volumes:
-    - kernel_cache:/root/.cache
-    - hugginface_cache:/root/.cache/huggingface
-    - ghost:/ghost
-  environment:
-    - HF_HUB_OFFLINE=1
-    - TRANSFORMERS_OFFLINE=1
-    - HF_HUB_DISABLE_TELEMETRY=1
-    - DO_NOT_TRACK=1
-    - NVIDIA_DRIVER_CAPABILITIES=compute,utility
-    - CUDA_DEVICE_ORDER=PCI_BUS_ID
-    - OPENBLAS_L2_SIZE=2097152
-    - NCCL_DEBUG=WARN
-    - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-    - TORCHINDUCTOR_CACHE_DIR=/root/.cache/torchinductor
-    - TRITON_CACHE_DIR=/root/.cache/triton
-    - TILELANG_CACHE_DIR=/root/.cache/tilelang
-    - SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0
-    - SGLANG_CHUNKED_PREFILL_ADMISSION_RESERVE=4096
-    - SGLANG_ADMISSION_RESERVE_MAX_FRACTION=0.75
-    - SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE=1
-    - SGLANG_HICACHE_RAM_BUDGET=${GLM53_HICACHE_RAM_BUDGET:-325GiB}
-    - SGLANG_HICACHE_CUDA_HOST_MEMORY=${GLM53_HICACHE_CUDA_HOST_MEMORY:-1}
-    - SGLANG_HICACHE_POOLED_TRANSFERS=1
-    - SGLANG_HICACHE_STAGING_PAGES=64
-    - SGLANG_DSA_INDEXER_QSPLIT=1
-    - SGLANG_GHOST_CACHE=1
-    - SGLANG_GHOST_CACHE_SAMPLE=16
-    - SGLANG_GHOST_CACHE_KEY_FILE=/ghost/key
-    - SGLANG_GHOST_CACHE_SOCKET=/ghost/aggregator.sock
-    - SGLANG_GHOST_CACHE_REPLICA=r1
-    - SGLANG_KV_TIER_METRICS=1
-    - SGLANG_PREPROCESS_WORKERS=4
-    - SGLANG_PREPROCESS_TIMEOUT_S=60
-    - SGLANG_PREPROCESS_LOG_SLOW_S=5
-    - SGLANG_TOOL_SCHEMA_MAX_DEPTH=32
-    - SGLANG_TOOL_SCHEMA_MAX_NODES=25000
-  restart: "no"
-  stop_grace_period: 5m
-  logging: *logging-conf
-
-x-sg-glm53-flash-tp2: &sg-glm53-flash-tp2
-  <<: *sg-glm53-flash-common
-  command: >
-      sglang serve
-      --model-path /root/.cache/huggingface/hub/models--graphistry--GLM-5.3-Flash-W4AFP8/snapshots/99f1fa70408c52b007d4fd69e02e5a522422e755
-      --served-model-name z-ai/glm-5.3-flash
-      --tp-size 2
-      --ep-size 2
-      --mem-fraction-static 0.86
-      --max-running-requests 64
-      --max-queued-requests 32
-      --enable-priority-scheduling
-      --disable-priority-preemption
-      --chunked-prefill-size 8192
-      --max-prefill-tokens 32768
-      --prefill-decode-interval 2
-      --cuda-graph-max-bs-decode 64
-      --dsa-prefill-backend flashmla_sparse_q8
-      --dsa-decode-backend flashmla_kv
-      --kv-cache-dtype fp8_e4m3
-      --speculative-algorithm EAGLE
-      --speculative-num-steps 4
-      --speculative-eagle-topk 1
-      --speculative-num-draft-tokens 5
-      --reasoning-parser glm45
-      --enable-strict-thinking
-      --grammar-backend xgrammar
-      --tool-call-parser glm47
-      --chat-template /root/.cache/huggingface/hub/models--zai-org--GLM-5.3-Flash/snapshots/3f1971b7b5f7a528c9c4ef6212c8785298a8c24a/chat_template.jinja
-      --context-length 1048576
-      --dist-init-addr 127.0.0.1:29510
-      --watchdog-timeout 1800
-      --host 0.0.0.0
-      --port 8000
-      --enable-metrics
-      --enable-cache-report
-      --log-requests-level 0
-      --disable-fast-image-processor
-      --limit-mm-data-per-request '{"image": 64, "video": 0, "audio": 0}'
-      --max-mamba-cache-size 380
-      --mamba-ssm-dtype bfloat16
-      --disable-overlap-schedule
-      --cuda-graph-backend-prefill disabled
 
 x-dcgm-common: &dcgm-common
   image: nvcr.io/nvidia/k8s/dcgm-exporter@sha256:ed594cf53fe6942e84b07b0740cdcbb249fa4b39cb21feeebf93881ae51f0b5e
@@ -2651,162 +2518,6 @@ services:
       nearai.otel.config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
 
 
-  # Kept only for the switch to the P/D set; removed in a follow-up.
-  model-sg-glm53-w4afp8-tp2-r1:
-    <<: *sg-glm53-flash-tp2
-    container_name: model-sg-glm53-w4afp8-tp2-r1
-    networks:
-      - engine-glm53-r1
-    depends_on:
-      nvswitch-gate:
-        condition: service_completed_successfully
-      model-downloader:
-        condition: service_completed_successfully
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["3","4"]
-              capabilities: [gpu]
-    labels:
-      com.datadoghq.ad.logs: '[{"source":"sglang","service":"sglang","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","precision:int4-weights-fp8-activations-fp8-kv","deployment:pack-small-models-7gpu","config_variant:w4afp8-qsplit-hicacheoff-mamba380-fp8kv-memopt086-mr64-c8192-admission-reserve-v10-pdi2-h200-tp2-ep2-eagle-fixed-4-1-5-strict-budget8192-obs-v1-v0523-glm53-r5-offline-img64-vid0-aud0","request_logging:disabled","engine_image:1fd6a3f92325","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8009","instance:1"]}]'
-      nearai.otel.scrape: "false"
-      nearai.otel.job: "sglang"
-      nearai.otel.service: "sglang"
-      nearai.otel.source: "sglang"
-      nearai.otel.container_name: "model-sg-glm53-w4afp8-tp2-r1"
-      nearai.otel.port: "8000"
-      nearai.otel.path: "/metrics"
-      nearai.otel.model: "z-ai/glm-5.3-flash"
-      nearai.otel.model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
-      nearai.otel.served_model: "z-ai/glm-5.3-flash"
-      nearai.otel.deployment: "pack-small-models-7gpu"
-      nearai.otel.config_variant: "w4afp8-qsplit-hicacheoff-mamba380-fp8kv-memopt086-mr64-c8192-admission-reserve-v10-pdi2-h200-tp2-ep2-eagle-fixed-4-1-5-strict-budget8192-obs-v1-v0523-glm53-r5-offline-img64-vid0-aud0"
-      nearai.otel.thinking_budget_policy: "default8192-public-to-native"
-      nearai.otel.request_logging: "disabled"
-      nearai.otel.engine_image: "1fd6a3f92325"
-      nearai.otel.instance: "1"
-      nearai.otel.env: "${ENV}"
-      nearai.otel.host: "${CVM_HOST}"
-      nearai.otel.host_machine: "${CVM_HOST}"
-      nearai.otel.cvm_name: "${CVM_NAME}"
-      nearai.otel.ip: "${HOST_IP}"
-
-  # Kept only for the switch to the P/D set; removed in a follow-up.
-  model-sg-glm53-w4afp8-tp2-r2:
-    <<: *sg-glm53-flash-tp2
-    container_name: model-sg-glm53-w4afp8-tp2-r2
-    networks:
-      - engine-glm53-r2
-    environment:
-      - HF_HUB_OFFLINE=1
-      - TRANSFORMERS_OFFLINE=1
-      - HF_HUB_DISABLE_TELEMETRY=1
-      - DO_NOT_TRACK=1
-      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
-      - CUDA_DEVICE_ORDER=PCI_BUS_ID
-      - OPENBLAS_L2_SIZE=2097152
-      - NCCL_DEBUG=WARN
-      - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-      - TORCHINDUCTOR_CACHE_DIR=/root/.cache/torchinductor
-      - TRITON_CACHE_DIR=/root/.cache/triton
-      - TILELANG_CACHE_DIR=/root/.cache/tilelang
-      - SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0
-      - SGLANG_CHUNKED_PREFILL_ADMISSION_RESERVE=4096
-      - SGLANG_ADMISSION_RESERVE_MAX_FRACTION=0.75
-      - SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE=1
-      - SGLANG_HICACHE_RAM_BUDGET=${GLM53_HICACHE_RAM_BUDGET:-325GiB}
-      - SGLANG_HICACHE_CUDA_HOST_MEMORY=${GLM53_HICACHE_CUDA_HOST_MEMORY:-1}
-      - SGLANG_HICACHE_POOLED_TRANSFERS=1
-      - SGLANG_HICACHE_STAGING_PAGES=64
-      - SGLANG_DSA_INDEXER_QSPLIT=1
-      - SGLANG_GHOST_CACHE=1
-      - SGLANG_GHOST_CACHE_SAMPLE=16
-      - SGLANG_GHOST_CACHE_KEY_FILE=/ghost/key
-      - SGLANG_GHOST_CACHE_SOCKET=/ghost/aggregator.sock
-      - SGLANG_GHOST_CACHE_REPLICA=r2
-      - SGLANG_KV_TIER_METRICS=1
-      - SGLANG_PREPROCESS_WORKERS=4
-      - SGLANG_PREPROCESS_TIMEOUT_S=60
-      - SGLANG_PREPROCESS_LOG_SLOW_S=5
-      - SGLANG_TOOL_SCHEMA_MAX_DEPTH=32
-      - SGLANG_TOOL_SCHEMA_MAX_NODES=25000
-    depends_on:
-      nvswitch-gate:
-        condition: service_completed_successfully
-      model-downloader:
-        condition: service_completed_successfully
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["5","6"]
-              capabilities: [gpu]
-    labels:
-      com.datadoghq.ad.logs: '[{"source":"sglang","service":"sglang","tags":["model:z-ai/glm-5.3-flash","model_path:graphistry/GLM-5.3-Flash-W4AFP8","served_model:z-ai/glm-5.3-flash","precision:int4-weights-fp8-activations-fp8-kv","deployment:pack-small-models-7gpu","config_variant:w4afp8-qsplit-hicacheoff-mamba380-fp8kv-memopt086-mr64-c8192-admission-reserve-v10-pdi2-h200-tp2-ep2-eagle-fixed-4-1-5-strict-budget8192-obs-v1-v0523-glm53-r5-offline-img64-vid0-aud0","request_logging:disabled","engine_image:1fd6a3f92325","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8009","instance:2"]}]'
-      nearai.otel.scrape: "false"
-      nearai.otel.job: "sglang"
-      nearai.otel.service: "sglang"
-      nearai.otel.source: "sglang"
-      nearai.otel.container_name: "model-sg-glm53-w4afp8-tp2-r2"
-      nearai.otel.port: "8000"
-      nearai.otel.path: "/metrics"
-      nearai.otel.model: "z-ai/glm-5.3-flash"
-      nearai.otel.model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
-      nearai.otel.served_model: "z-ai/glm-5.3-flash"
-      nearai.otel.deployment: "pack-small-models-7gpu"
-      nearai.otel.config_variant: "w4afp8-qsplit-hicacheoff-mamba380-fp8kv-memopt086-mr64-c8192-admission-reserve-v10-pdi2-h200-tp2-ep2-eagle-fixed-4-1-5-strict-budget8192-obs-v1-v0523-glm53-r5-offline-img64-vid0-aud0"
-      nearai.otel.thinking_budget_policy: "default8192-public-to-native"
-      nearai.otel.request_logging: "disabled"
-      nearai.otel.engine_image: "1fd6a3f92325"
-      nearai.otel.instance: "2"
-      nearai.otel.env: "${ENV}"
-      nearai.otel.host: "${CVM_HOST}"
-      nearai.otel.host_machine: "${CVM_HOST}"
-      nearai.otel.cvm_name: "${CVM_NAME}"
-      nearai.otel.ip: "${HOST_IP}"
-
-  glm53-ghost-aggregator:
-    image: docker.io/nearaidev/sglang@sha256:da8d4e4b5ec667499b58a21e56050aae9bcfc4df9669b3ac27e2e20af033d681
-    container_name: glm53-ghost-aggregator
-    networks:
-      - engine-glm53-ghost
-    runtime: runc
-    init: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    mem_limit: 3g
-    cpus: 1
-    environment:
-      - NVIDIA_VISIBLE_DEVICES=void
-      - PYTHONDONTWRITEBYTECODE=1
-      - HF_HUB_OFFLINE=1
-    entrypoint: ["python3", "-m", "sglang.srt.observability.ghost_aggregator"]
-    command: ["--socket", "/ghost/aggregator.sock", "--port", "9464", "--sample", "16", "--model-name", "z-ai/glm-5.3-flash"]
-    volumes:
-      - ghost:/ghost
-    restart: unless-stopped
-    logging: *logging-conf
-    labels:
-      com.datadoghq.ad.logs: '[{"source":"sglang-ghost-aggregator","service":"sglang-ghost-aggregator","tags":["model:z-ai/glm-5.3-flash","served_model:z-ai/glm-5.3-flash","deployment:pack-small-models-7gpu","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}"]}]'
-      nearai.otel.scrape: "true"
-      nearai.otel.job: "ghost-aggregator"
-      nearai.otel.service: "sglang-ghost-aggregator"
-      nearai.otel.source: "sglang-ghost-aggregator"
-      nearai.otel.container_name: "glm53-ghost-aggregator"
-      nearai.otel.port: "9464"
-      nearai.otel.path: "/metrics"
-      nearai.otel.model: "z-ai/glm-5.3-flash"
-      nearai.otel.served_model: "z-ai/glm-5.3-flash"
-      nearai.otel.deployment: "pack-small-models-7gpu"
-      nearai.otel.env: "${ENV}"
-      nearai.otel.host: "${CVM_HOST}"
-      nearai.otel.host_machine: "${CVM_HOST}"
-      nearai.otel.cvm_name: "${CVM_NAME}"
-      nearai.otel.ip: "${HOST_IP}"
-
   model-downloader-flux2:
     <<: *downloader-common
     container_name: model-downloader-flux2
@@ -3470,86 +3181,25 @@ services:
     labels:
       com.datadoghq.ad.logs: '[{"source":"privacy-filter","service":"privacy-filter","tags":["model:openai/privacy-filter","deployment:pack-small-models-7gpu","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","port:8007"]}]'
 
-  dcgm-privacy-filter:
+  dcgm:
     <<: *dcgm-common
-    container_name: dcgm-privacy-filter
+    container_name: dcgm
     deploy:
       resources:
         reservations:
           devices:
             - driver: nvidia
-              device_ids: ["1"]
+              device_ids: ["0","1","2","3","4","5","6"]
               capabilities: [gpu]
     labels:
-      com.datadoghq.ad.logs: '[{"source":"dcgm-exporter","service":"dcgm-exporter","tags":["model:openai/privacy-filter","deployment:pack-small-models-7gpu","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}"]}]'
+      com.datadoghq.ad.logs: '[{"source":"dcgm-exporter","service":"dcgm-exporter","tags":["deployment:pack-small-models-7gpu","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "dcgm"
       nearai.otel.service: "dcgm-exporter"
       nearai.otel.source: "dcgm-exporter"
-      nearai.otel.container_name: "dcgm-privacy-filter"
+      nearai.otel.container_name: "dcgm"
       nearai.otel.port: "9400"
       nearai.otel.path: "/metrics"
-      nearai.otel.model: "openai/privacy-filter"
-      nearai.otel.deployment: "pack-small-models-7gpu"
-      nearai.otel.env: "${ENV}"
-      nearai.otel.host: "${CVM_HOST}"
-      nearai.otel.host_machine: "${CVM_HOST}"
-      nearai.otel.cvm_name: "${CVM_NAME}"
-      nearai.otel.ip: "${HOST_IP}"
-    depends_on:
-      nvswitch-gate:
-        condition: service_completed_successfully
-
-  dcgm-qwen36-35b-a3b:
-    <<: *dcgm-common
-    container_name: dcgm-qwen36-35b-a3b
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["0"]
-              capabilities: [gpu]
-    labels:
-      com.datadoghq.ad.logs: '[{"source":"dcgm-exporter","service":"dcgm-exporter","tags":["model:Qwen/Qwen3.6-35B-A3B-FP8","deployment:pack-small-models-7gpu","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}"]}]'
-      nearai.otel.scrape: "true"
-      nearai.otel.job: "dcgm"
-      nearai.otel.service: "dcgm-exporter"
-      nearai.otel.source: "dcgm-exporter"
-      nearai.otel.container_name: "dcgm-qwen36-35b-a3b"
-      nearai.otel.port: "9400"
-      nearai.otel.path: "/metrics"
-      nearai.otel.model: "Qwen/Qwen3.6-35B-A3B-FP8"
-      nearai.otel.deployment: "pack-small-models-7gpu"
-      nearai.otel.env: "${ENV}"
-      nearai.otel.host: "${CVM_HOST}"
-      nearai.otel.host_machine: "${CVM_HOST}"
-      nearai.otel.cvm_name: "${CVM_NAME}"
-      nearai.otel.ip: "${HOST_IP}"
-    depends_on:
-      nvswitch-gate:
-        condition: service_completed_successfully
-
-  dcgm-glm53:
-    <<: *dcgm-common
-    container_name: dcgm-glm53
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["3","4","5","6"]
-              capabilities: [gpu]
-    labels:
-      com.datadoghq.ad.logs: '[{"source":"dcgm-exporter","service":"dcgm-exporter","tags":["model:z-ai/glm-5.3-flash","deployment:pack-small-models-7gpu","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","gpu_pair:4-7"]}]'
-      nearai.otel.scrape: "true"
-      nearai.otel.job: "dcgm"
-      nearai.otel.service: "dcgm-exporter"
-      nearai.otel.source: "dcgm-exporter"
-      nearai.otel.container_name: "dcgm-glm53"
-      nearai.otel.port: "9400"
-      nearai.otel.path: "/metrics"
-      nearai.otel.model: "z-ai/glm-5.3-flash"
       nearai.otel.deployment: "pack-small-models-7gpu"
       nearai.otel.env: "${ENV}"
       nearai.otel.host: "${CVM_HOST}"
@@ -3557,37 +3207,6 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.gpu_pair: "4-7"
-    depends_on:
-      nvswitch-gate:
-        condition: service_completed_successfully
-
-  dcgm-shared-gpu3:
-    <<: *dcgm-common
-    container_name: dcgm-shared-gpu3
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              device_ids: ["2"]
-              capabilities: [gpu]
-    labels:
-      com.datadoghq.ad.logs: '[{"source":"dcgm-exporter","service":"dcgm-exporter","tags":["model:shared","deployment:pack-small-models-7gpu","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}"]}]'
-      nearai.otel.scrape: "true"
-      nearai.otel.job: "dcgm"
-      nearai.otel.service: "dcgm-exporter"
-      nearai.otel.source: "dcgm-exporter"
-      nearai.otel.container_name: "dcgm-shared-gpu3"
-      nearai.otel.port: "9400"
-      nearai.otel.path: "/metrics"
-      nearai.otel.model: "shared"
-      nearai.otel.deployment: "pack-small-models-7gpu"
-      nearai.otel.env: "${ENV}"
-      nearai.otel.host: "${CVM_HOST}"
-      nearai.otel.host_machine: "${CVM_HOST}"
-      nearai.otel.cvm_name: "${CVM_NAME}"
-      nearai.otel.ip: "${HOST_IP}"
     depends_on:
       nvswitch-gate:
         condition: service_completed_successfully
@@ -3654,7 +3273,6 @@ services:
       - engine-qwen3-reranker
       - engine-whisper
       - engine-glm53-a
-      - engine-glm53-ghost
     image: otel/opentelemetry-collector-contrib@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea
     container_name: otelcol-contrib
     command: ["--config=/etc/otelcol-contrib/config.yaml"]
@@ -3688,12 +3306,6 @@ volumes:
   hugginface_cache:
   vllm_cache:
   kernel_cache:
-  ghost:
-    driver: local
-    driver_opts:
-      type: tmpfs
-      device: tmpfs
-      o: "size=1m,mode=0700"
   glm53_kernel_cache_a:
   humming_cache_a:
   qwen38_kernel_cache:
@@ -3730,12 +3342,6 @@ networks:
     internal: true
   engine-privacy-filter:
     name: engine_privacy_filter
-    internal: true
-  engine-glm53-r1:
-    name: engine_glm53_r1
-    internal: true
-  engine-glm53-r2:
-    name: engine_glm53_r2
     internal: true
   engine-glm53-a:
     name: engine_glm53_a
@@ -3932,24 +3538,6 @@ configs:
                       ppcie: "true"
                       deployment: "pack-small-models-7gpu"
                       config_variant: "vllm0340-r16-w4afp8-bf16kv-flashmla-2xpd-tp2ep2-nixl-cpuoff-mtp4-prefix-ckpt-cc-dpiece-dgate-fcfs-router-r14-ddirect-ovf-img4-vid0"
-              - job_name: ghost-aggregator-glm53-ghost-aggregator
-                scrape_interval: 15s
-                metrics_path: /metrics
-                static_configs:
-                  - targets: ['glm53-ghost-aggregator:9464']
-                    labels:
-                      service: "sglang-ghost-aggregator"
-                      source: "sglang-ghost-aggregator"
-                      container_name: "glm53-ghost-aggregator"
-                      model: "z-ai/glm-5.3-flash"
-                      served_model: "z-ai/glm-5.3-flash"
-                      deployment: "pack-small-models-7gpu"
-                      env: "${ENV}"
-                      host: "${CVM_HOST}"
-                      host_machine: "${CVM_HOST}"
-                      cvm_name: "${CVM_NAME}"
-                      ip: "${HOST_IP}"
-                      port: "9464"
               - job_name: sglang-model-sg-flux2-klein-4b-tp1
                 scrape_interval: 15s
                 metrics_path: /metrics
@@ -4037,51 +3625,16 @@ configs:
                       cvm_name: "${CVM_NAME}"
                       ip: "${HOST_IP}"
                       port: "8006"
-              - job_name: dcgm-dcgm-privacy-filter
-                scrape_interval: 15s
-                metrics_path: /metrics
-                static_configs:
-                  - targets: ['dcgm-privacy-filter:9400']
-                    labels:
-                      service: "dcgm-exporter"
-                      source: "dcgm-exporter"
-                      container_name: "dcgm-privacy-filter"
-                      model: "openai/privacy-filter"
-                      deployment: "pack-small-models-7gpu"
-                      env: "${ENV}"
-                      host: "${CVM_HOST}"
-                      host_machine: "${CVM_HOST}"
-                      cvm_name: "${CVM_NAME}"
-                      ip: "${HOST_IP}"
-                      port: "9400"
-              - job_name: dcgm-dcgm-qwen36-35b-a3b
-                scrape_interval: 15s
-                metrics_path: /metrics
-                static_configs:
-                  - targets: ['dcgm-qwen36-35b-a3b:9400']
-                    labels:
-                      service: "dcgm-exporter"
-                      source: "dcgm-exporter"
-                      container_name: "dcgm-qwen36-35b-a3b"
-                      model: "Qwen/Qwen3.6-35B-A3B-FP8"
-                      deployment: "pack-small-models-7gpu"
-                      env: "${ENV}"
-                      host: "${CVM_HOST}"
-                      host_machine: "${CVM_HOST}"
-                      cvm_name: "${CVM_NAME}"
-                      ip: "${HOST_IP}"
-                      port: "9400"
-              - job_name: dcgm-dcgm-glm53
+              - job_name: dcgm-dcgm
                 scrape_interval: 15s
                 scrape_timeout: 10s
                 metrics_path: /metrics
                 static_configs:
-                  - targets: ['dcgm-glm53:9400']
+                  - targets: ['dcgm:9400']
                     labels:
                       service: "dcgm-exporter"
                       source: "dcgm-exporter"
-                      container_name: "dcgm-glm53"
-                      model: "z-ai/glm-5.3-flash"
+                      container_name: "dcgm"
                       model_path: "graphistry/GLM-5.3-Flash-W4AFP8"
                       served_model: "z-ai/glm-5.3-flash"
                       deployment: "pack-small-models-7gpu"
@@ -4091,25 +3644,7 @@ configs:
                       cvm_name: "${CVM_NAME}"
                       ip: "${HOST_IP}"
                       port: "9400"
-                      gpu_pair: "4-7"
                       ppcie: "true"
-              - job_name: dcgm-dcgm-shared-gpu3
-                scrape_interval: 15s
-                metrics_path: /metrics
-                static_configs:
-                  - targets: ['dcgm-shared-gpu3:9400']
-                    labels:
-                      service: "dcgm-exporter"
-                      source: "dcgm-exporter"
-                      container_name: "dcgm-shared-gpu3"
-                      model: "shared"
-                      deployment: "pack-small-models-7gpu"
-                      env: "${ENV}"
-                      host: "${CVM_HOST}"
-                      host_machine: "${CVM_HOST}"
-                      cvm_name: "${CVM_NAME}"
-                      ip: "${HOST_IP}"
-                      port: "9400"
               - job_name: inference-proxy-proxy-qwen36-35b-a3b
                 scrape_interval: 15s
                 metrics_path: /metrics

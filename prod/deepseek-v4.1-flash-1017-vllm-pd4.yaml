@@ -1117,9 +1117,9 @@ services:
       nearai.otel.ppcie: "true"
       nearai.otel.config_variant: "vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r11-reuse-ids-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"
 
-  dcgm-dsv41:
+  dcgm:
     image: nvcr.io/nvidia/k8s/dcgm-exporter@sha256:ed594cf53fe6942e84b07b0740cdcbb249fa4b39cb21feeebf93881ae51f0b5e
-    container_name: dcgm-dsv41
+    container_name: dcgm
     command: ["-f", "/etc/dcgm-exporter/nearai-counters.csv"]
     configs:
       - source: dcgm_counters
@@ -1138,15 +1138,14 @@ services:
     restart: unless-stopped
     logging: *logging-conf
     labels:
-      com.datadoghq.ad.logs: '[{"source":"dcgm-exporter","service":"dcgm-exporter","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1017","deployment:deepseek-v4.1-flash-1017-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true","config_variant:vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"]}]'
+      com.datadoghq.ad.logs: '[{"source":"dcgm-exporter","service":"dcgm-exporter","tags":["deployment:deepseek-v4.1-flash-1017-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}","ppcie:true"]}]'
       nearai.otel.scrape: "true"
       nearai.otel.job: "dcgm"
       nearai.otel.service: "dcgm-exporter"
       nearai.otel.source: "dcgm-exporter"
-      nearai.otel.container_name: "dcgm-dsv41"
+      nearai.otel.container_name: "dcgm"
       nearai.otel.port: "9400"
       nearai.otel.path: "/metrics"
-      nearai.otel.model: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
       nearai.otel.deployment: "deepseek-v4.1-flash-1017-vllm-pd4"
       nearai.otel.env: "${ENV}"
       nearai.otel.host: "${CVM_HOST}"
@@ -1154,48 +1153,6 @@ services:
       nearai.otel.cvm_name: "${CVM_NAME}"
       nearai.otel.ip: "${HOST_IP}"
       nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"
-
-  node-exporter-dsv41:
-    image: prom/node-exporter@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe
-    container_name: node-exporter-dsv41
-    command:
-      - --collector.disable-defaults
-      - --collector.cpu
-      - --collector.stat
-      - --collector.loadavg
-      - --collector.meminfo
-      - --collector.vmstat
-      - --collector.pressure
-      - '--collector.vmstat.fields=^(oom_kill|pgmajfault)$$'
-      - --web.disable-exporter-metrics
-    user: "65534"
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    mem_limit: "64m"
-    environment:
-      - GOMAXPROCS=2
-    restart: unless-stopped
-    logging: *logging-conf
-    labels:
-      com.datadoghq.ad.logs: '[{"source":"node-exporter","service":"node-exporter","tags":["model:deepseek-ai/DeepSeek-V4.1-Flash-1017","deployment:deepseek-v4.1-flash-1017-vllm-pd4","env:${ENV}","host:${CVM_HOST}","ip:${HOST_IP}"]}]'
-      nearai.otel.scrape: "true"
-      nearai.otel.job: "node-exporter"
-      nearai.otel.service: "node-exporter"
-      nearai.otel.source: "node-exporter"
-      nearai.otel.container_name: "node-exporter-dsv41"
-      nearai.otel.port: "9100"
-      nearai.otel.path: "/metrics"
-      nearai.otel.model: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-      nearai.otel.deployment: "deepseek-v4.1-flash-1017-vllm-pd4"
-      nearai.otel.env: "${ENV}"
-      nearai.otel.host: "${CVM_HOST}"
-      nearai.otel.host_machine: "${CVM_HOST}"
-      nearai.otel.cvm_name: "${CVM_NAME}"
-      nearai.otel.ip: "${HOST_IP}"
-      nearai.otel.ppcie: "true"
-      nearai.otel.config_variant: "vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"
 
   engine-egress-probe:
     image: curlimages/curl@sha256:d94d07ba9e7d6de898b6d96c1a072f6f8266c687af78a74f380087a0addf5d17
@@ -2112,19 +2069,18 @@ configs:
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1017-vllm-pd4"
                       config_variant: "vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"
-              - job_name: dcgm-dcgm-dsv41
+              - job_name: dcgm-dcgm
                 scrape_interval: 30s
                 metrics_path: /metrics
                 metric_relabel_configs:
                   - regex: 'ip'
                     action: labeldrop
                 static_configs:
-                  - targets: ['dcgm-dsv41:9400']
+                  - targets: ['dcgm:9400']
                     labels:
                       service: "dcgm-exporter"
                       source: "dcgm-exporter"
-                      container_name: "dcgm-dsv41"
-                      model: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+                      container_name: "dcgm"
                       port: "9400"
                       env: "${ENV}"
                       host: "${CVM_HOST}"
@@ -2133,35 +2089,6 @@ configs:
                       ip: "${HOST_IP}"
                       ppcie: "true"
                       deployment: "deepseek-v4.1-flash-1017-vllm-pd4"
-                      config_variant: "vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"
-              - job_name: node-exporter-dsv41
-                scrape_interval: 30s
-                metrics_path: /metrics
-                metric_relabel_configs:
-                  - source_labels: [__name__]
-                    regex: 'node_cpu_seconds_total|node_procs_(running|blocked)|node_load1|node_context_switches_total|node_pressure_(cpu_waiting|memory_waiting|memory_stalled|io_waiting|io_stalled)_seconds_total|node_memory_(MemTotal|MemAvailable|Shmem)_bytes|node_vmstat_(oom_kill|pgmajfault)'
-                    action: keep
-                  - source_labels: [__name__, mode]
-                    regex: 'node_cpu_seconds_total;(idle|nice|irq|guest|guest_nice)'
-                    action: drop
-                  - regex: 'ip'
-                    action: labeldrop
-                static_configs:
-                  - targets: ['node-exporter-dsv41:9100']
-                    labels:
-                      service: "node-exporter"
-                      source: "node-exporter"
-                      container_name: "node-exporter-dsv41"
-                      model: "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-                      port: "9100"
-                      env: "${ENV}"
-                      host: "${CVM_HOST}"
-                      host_machine: "${CVM_HOST}"
-                      cvm_name: "${CVM_NAME}"
-                      ip: "${HOST_IP}"
-                      ppcie: "true"
-                      deployment: "deepseek-v4.1-flash-1017-vllm-pd4"
-                      config_variant: "vllm0340-r13-lora2-dspark5-4p4d-dep4-nixl-router-r9-cc-engram-cpu-fg-prestage-fullgraph-lorareplay-dpcadence"
               - job_name: inference-proxy-proxy-dsv41
                 scrape_interval: 15s
                 metrics_path: /metrics
