@@ -23,7 +23,7 @@ CI derives the name from the rendered file (`ci/checks/names.py`); paths in `ci/
 - Every `deployment` label and `deployment:` log tag equals the file stem.
 - Serving and pack files set no top-level `name:`; utility files set `name:` to the file stem.
 - Service keys: `model-sg-*`, `model-vllm-*`, `proxy-*`, `model-proxy-registrar*`, `model-downloader*`,
-  `nginx*`, `dcgm-*`, `sidecar-*`, `otelcol-contrib`.
+  `nginx*`, `dcgm`, `sidecar-*`, `otelcol-contrib`.
 - Engine labels: `served_model`, `model_path`, `deployment` (= file stem), `engine_image`, `instance`,
   `config_variant`; change `config_variant` when image, command or env changes, other than by a comment edit.
 - Model pin: the engine loads `models--<org>--<repo>/snapshots/<40hex>` offline; the downloader
