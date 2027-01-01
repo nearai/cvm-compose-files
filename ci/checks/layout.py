@@ -37,6 +37,8 @@ AGENT_FILE = re.compile(
 FIXED = {
     ".gitignore", ".gitattributes", ".github/pull_request_template.md", ".github/SECURITY.md",
     ".github/workflows/ci.yaml", ".github/workflows/auto-tag.yaml",
+    ".github/workflows/pr-review.yaml", ".github/workflows/pr-review-request.yaml",
+    ".github/pr-review/common.md", ".github/pr-review/config.md", ".github/pr-review/public.md",
     "ci/run.py", "ci/lib/common.py",
     "ci/checks/layout.py", "ci/checks/status.py", "ci/checks/pins.py", "ci/checks/privacy.py", "ci/checks/public.py",
     "ci/checks/frozen.py", "ci/checks/claude.py", "ci/checks/docker.py", "ci/checks/names.py", "ci/checks/stack.py", "ci/checks/portblock.py", "ci/checks/registrar.py",
@@ -333,6 +335,10 @@ CASES = [
      BASE_FILES),
     ("unknown workflow", "layout.workflow-set", dict(BASE_FILES, **{".github/workflows/extra.yaml": WF_OK}),
      BASE_FILES),
+    ("review workflow and prompts", None, dict(BASE_FILES, **{p: WF_OK if p.endswith(".yaml") else "x\n" for p in (
+        ".github/workflows/pr-review.yaml", ".github/workflows/pr-review-request.yaml",
+        ".github/pr-review/common.md", ".github/pr-review/config.md", ".github/pr-review/public.md")}), BASE_FILES),
+    ("unknown review prompt", "layout.path", dict(BASE_FILES, **{".github/pr-review/extra.md": "x\n"}), BASE_FILES),
     ("legacy grows", "layout.legacy",
      dict(BASE_FILES, **{"ci/data/legacy.txt": "prod/Another.yaml\nprod/Old-File.yaml\n", "prod/Another.yaml": "x\n"}),
      BASE_FILES),
