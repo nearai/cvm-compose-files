@@ -8,7 +8,6 @@ import copy
 import json
 import os
 import re
-import shlex
 
 from nginx import NGINX_COMMENT, PROXY_PASS
 from privacy import SENTINEL
@@ -19,7 +18,8 @@ from common import (
 RULES = [
     "stack.engine-network", "stack.engine-member", "stack.engine-backend", "stack.engine-pending",
     "stack.proxy-depends", "stack.proxy-env", "stack.registrar-auth",
-    "stack.otel-collector", "stack.otel-logs", "stack.otel-scrape", "stack.dcgm-csv", "stack.node-exporter",
+    "stack.otel-collector", "stack.otel-logs", "stack.otel-scrape", "stack.dcgm-csv", "stack.dcgm-name",
+    "stack.node-exporter",
     "stack.engine-cache-report", "stack.engine-prefix-cache", "stack.engine-metrics", "stack.engine-uva",
     "stack.engine-shared-kv", "stack.proxy-usage", "stack.proxy-model", "stack.proxy-nofile", "stack.config-variant",
 ]
@@ -61,9 +61,9 @@ OPTIONAL_SCRAPE_TAGS = ("model_path", "precision", "instance", "replica")
 
 DCGM_IMAGE = re.compile(r"^(nvcr\.io/nvidia/k8s/)?dcgm-exporter[@:]")
 DCGM_FIELD = re.compile(r"^DCGM_(FI|EXP)_[A-Z0-9_]+$")
-NODE_EXPORTER_IMAGE = re.compile(r"^(docker\.io/)?prom/node-exporter[@:]")
-# The reviewed node-exporter collectors; any other one needs a review of the series it adds.
-NODE_EXPORTER_COLLECTORS = ("cpu", "stat", "loadavg", "meminfo", "vmstat", "pressure")
+# One exporter covers all GPUs of a machine, so its service name and labels name no model.
+DCGM_NAME = "dcgm"
+NODE_EXPORTER_IMAGE = re.compile(r"^((docker|quay)\.io/)?(prom|prometheus)/node-exporter[@:]")
 
 # Serving engines: switches that billing, metrics and the cached-token report depend on, per engine kind.
 # (kind, switch, state when the command leaves it out, state it must end in, rule, key suffix, message).
@@ -125,6 +125,10 @@ def nets_of(svc):
 
 def image_of(svc):
     return _s(svc.get("image"))
+
+
+def is_shared_dcgm(name, svc):
+    return name == DCGM_NAME and bool(DCGM_IMAGE.match(image_of(svc)))
 
 
 def config_text(model, name):
@@ -575,7 +579,7 @@ def check_otel_logs(path, services, out):
         for key in REQUIRED_LOG_TAGS:
             if key not in tags:
                 out.append(Finding(path, 0, "stack.otel-logs", f"{where}: missing {key}: tag", key=f"{name}:{key}"))
-        if name != "otelcol-contrib" and "model" not in tags:
+        if name != "otelcol-contrib" and not is_shared_dcgm(name, svc) and "model" not in tags:
             out.append(Finding(path, 0, "stack.otel-logs", f"{where}: missing model: tag", key=f"{name}:model"))
         otel_source = labels.get("nearai.otel.source")
         if otel_source is not None and source != otel_source:
@@ -625,6 +629,8 @@ def check_otel_scrape(path, model, services, tags_by_service, out):
             continue
         scrape_services.add(name)
         for key in REQUIRED_OTEL_SCRAPE_LABELS:
+            if key == "nearai.otel.model" and is_shared_dcgm(name, svc):
+                continue
             if _s(labels.get(key)) == "":
                 out.append(Finding(path, 0, "stack.otel-scrape", f"{path}: services.{name}.labels: missing {key}",
                                    key=f"{name}:{key}"))
@@ -704,33 +710,16 @@ def check_dcgm_csv(path, model, services, out):
                                        key=f"{name}:{source}:{line}"))
 
 
-def _argv(value):
-    """Split a compose command or entrypoint into words, including words inside list items such as `sh -c` scripts."""
-    words = []
-    for part in ([value] if isinstance(value, str) else [_s(t) for t in as_list(value)]):
-        try:
-            words += shlex.split(part)
-        except ValueError:
-            words += part.split()
-    return words
-
-
-def check_node_exporter(path, services, out):
-    """Only the reviewed collectors run, with the defaults turned off."""
+def check_exporters(path, services, out):
+    """A DCGM exporter is the one service `dcgm`, and there is no node-exporter."""
     for name, svc in services.items():
-        if not NODE_EXPORTER_IMAGE.match(image_of(svc)):
-            continue
-        flags = _argv(svc.get("entrypoint")) + _argv(svc.get("command"))
-        if "--collector.disable-defaults" not in flags and "--collector.disable-defaults=true" not in flags:
-            out.append(Finding(path, 0, "stack.node-exporter",
-                               f"{path}: services.{name} must set --collector.disable-defaults",
-                               key=f"{name}:defaults"))
-        for flag in flags:
-            m = re.match(r"--collector\.([a-z0-9_-]+)(=.*)?$", flag)
-            if m and m.group(1) != "disable-defaults" and m.group(1) not in NODE_EXPORTER_COLLECTORS:
-                out.append(Finding(path, 0, "stack.node-exporter",
-                                   f"{path}: services.{name} enables collector {m.group(1)} outside the reviewed list",
-                                   key=f"{name}:{m.group(1)}"))
+        if DCGM_IMAGE.match(image_of(svc)) and (name != DCGM_NAME or svc.get("container_name") != DCGM_NAME):
+            out.append(Finding(path, 0, "stack.dcgm-name",
+                               f"{path}: services.{name}: a dcgm exporter is the service and container `{DCGM_NAME}`",
+                               key=name))
+        if NODE_EXPORTER_IMAGE.match(image_of(svc)):
+            out.append(Finding(path, 0, "stack.node-exporter", f"{path}: services.{name}: node-exporter is not used",
+                               key=name))
 
 
 # ---------------------------------------------------------------- serving engines
@@ -1064,7 +1053,7 @@ def check(ctx):
         check_proxy_env(path, services, out)
         check_registrar(path, model, services, out)
         check_dcgm_csv(path, model, services, out)
-        check_node_exporter(path, services, out)
+        check_exporters(path, services, out)
         if path.startswith("prod/"):
             check_proxy_serving(path, services, check_engines(path, services, out), out, model)
             check_config_variant(ctx, path, out)
@@ -1189,11 +1178,42 @@ NOT_ISOLATED = dict(FILES, **{SERVICES: json.dumps({"isolated_files": [], "servi
 HOLDER = {"image": "curlimages/curl@sha256:" + "0" * 64, "networks": {"eng": {"aliases": ["e"]}}}
 SHARED = ((("services", "e", "networks"), None), (("services", "e", "network_mode"), "service:sidecar-n"),
           (("services", "sidecar-n"), HOLDER))
-DCGM = {"image": "nvcr.io/nvidia/k8s/dcgm-exporter@sha256:" + "0" * 64, "networks": ["default"],
-        "configs": [{"source": "dcgm_csv"}]}
-NODE_EXPORTER = {"image": "prom/node-exporter@sha256:" + "0" * 64, "networks": ["default"],
-                 "command": ["--collector.disable-defaults", "--collector.cpu", "--collector.vmstat",
-                             "--collector.vmstat.fields=^(oom_kill)$$"]}
+DCGM = {"image": "nvcr.io/nvidia/k8s/dcgm-exporter@sha256:" + "0" * 64, "container_name": "dcgm",
+        "networks": ["default"], "configs": [{"source": "dcgm_csv"}]}
+DCGM_COUNTERS = (("configs", "dcgm_csv"), {"content": "DCGM_FI_DEV_GPU_TEMP, gauge, GPU temperature.\n"})
+NODE_EXPORTER = {"image": "prom/node-exporter@sha256:" + "0" * 64, "networks": ["default"]}
+DCGM_LOG = ('[{"source":"dcgm-exporter","service":"dcgm-exporter",'
+            '"tags":["deployment:d","env:prod","host:h","ip:ci-ip"]}]')
+DCGM_LABELS = dict(GOOD["services"]["e"]["labels"], **{
+    "com.datadoghq.ad.logs": DCGM_LOG, "nearai.otel.service": "dcgm-exporter",
+    "nearai.otel.source": "dcgm-exporter", "nearai.otel.container_name": "dcgm", "nearai.otel.port": "9400"})
+del DCGM_LABELS["nearai.otel.model"]
+DCGM_SCRAPE_CFG = SCRAPE_CFG.replace("exporters:\n", """        - job_name: dcgm-dcgm
+          metrics_path: /metrics
+          static_configs:
+            - targets: ['dcgm:9400']
+              labels:
+                service: "dcgm-exporter"
+                source: "dcgm-exporter"
+                container_name: "dcgm"
+                deployment: "d"
+                env: "prod"
+                host: "h"
+                host_machine: "h"
+                cvm_name: "c"
+                ip: "ci-ip"
+                port: "9400"
+exporters:
+""")
+
+
+def _scraped_exporter(name):
+    """Steps that add a scraped dcgm exporter without a model label or tag."""
+    labels = dict(DCGM_LABELS, **{"nearai.otel.container_name": name})
+    return (DCGM_COUNTERS, (("services", name), dict(DCGM, container_name=name, labels=labels)),
+            (("configs", "otelcol_app_config", "content"),
+             DCGM_SCRAPE_CFG.replace("'dcgm:9400'", f"'{name}:9400'").replace('"dcgm"', f'"{name}"')))
+
 VLLM_IMG = "nearaidev/vllm@sha256:" + "0" * 64
 VLLM_CMD = ["m", "--served-model-name", "m", "--enable-prompt-tokens-details",
             "--lora-modules", '{"name":"m-lora","path":"/a"}']
@@ -1350,31 +1370,12 @@ CASES = [
     _case("DCGM csv line without a field name", "stack.dcgm-csv",
           _mut((("configs", "dcgm_csv"), {"content": "GPU_TEMP, gauge, GPU temperature.\n"}),
                (("services", "dcgm"), DCGM))),
-    _case("node-exporter with the reviewed collectors", None,
-          _mut((("services", "node-exporter"), NODE_EXPORTER))),
-    _case("node-exporter with another collector", "stack.node-exporter",
-          _mut((("services", "node-exporter"), dict(NODE_EXPORTER, command=NODE_EXPORTER["command"]
-                                                    + ["--collector.systemd"])))),
-    _case("node-exporter with defaults disabled by value", None,
-          _mut((("services", "node-exporter"),
-                dict(NODE_EXPORTER, command=["--collector.disable-defaults=true"] + NODE_EXPORTER["command"][1:])))),
-    _case("node-exporter with defaults disabled set to false", "stack.node-exporter",
-          _mut((("services", "node-exporter"),
-                dict(NODE_EXPORTER, command=["--collector.disable-defaults=false"] + NODE_EXPORTER["command"][1:])))),
-    _case("node-exporter with a collector turned off", None,
-          _mut((("services", "node-exporter"), dict(NODE_EXPORTER, command=NODE_EXPORTER["command"]
-                                                    + ["--no-collector.hwmon"])))),
-    _case("node-exporter string command with an extra collector", "stack.node-exporter",
-          _mut((("services", "node-exporter"),
-                dict(NODE_EXPORTER, command="--collector.disable-defaults --collector.cpu --collector.systemd")))),
-    _case("node-exporter with its defaults on", "stack.node-exporter",
-          _mut((("services", "node-exporter"), dict(NODE_EXPORTER, command=["--collector.cpu"])))),
-    _case("node-exporter entrypoint with an extra collector", "stack.node-exporter",
-          _mut((("services", "node-exporter"),
-                dict(NODE_EXPORTER, entrypoint=["/bin/node_exporter", "--collector.systemd"])))),
-    _case("node-exporter shell entrypoint with an extra collector", "stack.node-exporter",
-          _mut((("services", "node-exporter"),
-                dict(NODE_EXPORTER, entrypoint=["/bin/sh", "-c", "exec /bin/node_exporter --collector.systemd \"$$@\"", "--"])))),
+    _case("one dcgm exporter without a model label or tag", None, _mut(*_scraped_exporter("dcgm"))),
+    _case("dcgm exporter service under another name", "stack.dcgm-name",
+          _mut(DCGM_COUNTERS, (("services", "dcgm-m"), DCGM))),
+    _case("dcgm exporter container under another name", "stack.dcgm-name",
+          _mut(DCGM_COUNTERS, (("services", "dcgm"), dict(DCGM, container_name="dcgm-m")))),
+    _case("node-exporter", "stack.node-exporter", _mut((("services", "node-exporter"), NODE_EXPORTER))),
     _case("vLLM engine with the serving flags", None, _serving(), SERVING_FILES),
     _case("SGLang engine with the serving flags", None,
           _serving(engine=SG_ENGINE), SERVING_FILES),
