@@ -246,6 +246,7 @@ file and the matched value. Counts per rule:
 | `privacy.secret` | 15 | secret variables without a required-value check |
 | `public.domain` | 15 | domain names outside the public allowlist |
 | `public.host` | 7 | host names in config values, labels or service names |
+| `public.ignore` | 1 | inline linter ignores on workflow triggers |
 | `serving.context` | 4 | standby layouts and a GPU-sharing engine that serve less than the model's context |
 | `stack.dcgm-name` | 14 | dcgm exporters under a name other than `dcgm` |
 | `stack.engine-backend` | 2 | a proxy backend list set at deploy time |
